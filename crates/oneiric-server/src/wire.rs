@@ -7,8 +7,8 @@
 
 use oneiric_core::{
     AlwaysAllow, Answer, ApprovalDecision, Command, Event, GitAction, GitRun, GitRunState, GitStep,
-    PermissionMode, Project, ProjectId, RequestKind, Thread, ThreadId, ThreadStatus, Worktree,
-    WorktreeState,
+    IssueRef, PermissionMode, Project, ProjectId, RequestKind, SetupFailure, SetupStepKind,
+    SetupStepState, StartFrom, Thread, ThreadId, ThreadStatus, Worktree, WorktreeState,
 };
 use oneiric_engine::{Change, CommittedEvent};
 use oneiric_protocol::git::{WireGitAction, WireGitRun, WireGitRunState, WireGitStep};
@@ -16,11 +16,13 @@ use oneiric_protocol::providers::{
     WireFoundBy, WireMissing, WireModel, WireProgram, WireProviderStatus, WireSignIn, WireVersion,
 };
 use oneiric_protocol::settings::{SettingOverride, SettingStatus};
+use oneiric_protocol::start::{WireIssueRef, WireStartFrom};
 use oneiric_protocol::usage::{WireProvider, WireUsage, WireUsageStatus, WireUsageWindow};
 use oneiric_protocol::{
     self as protocol, ServerMessage, WireAlwaysAllow, WireAnswer, WireApproval,
-    WireApprovalDecision, WireCommand, WireMachine, WirePermissionMode, WireProject, WireQuestion,
-    WireQuestionOption, WireQueuedMessage, WireRequestKind, WireThread, WireThreadStatus,
+    WireApprovalDecision, WireCommand, WireContextUse, WireMachine, WirePermissionMode,
+    WireProject, WireQuestion, WireQuestionOption, WireQueuedMessage, WireRequestKind,
+    WireSetupStep, WireSetupStepKind, WireSetupStepState, WireThread, WireThreadStatus,
     WireWorktree, WireWorktreeStatus,
 };
 use oneiric_provider_claude::{
@@ -29,34 +31,64 @@ use oneiric_provider_claude::{
 };
 use oneiric_settings::Loaded;
 
+pub(crate) mod composer;
 pub(crate) mod transcript;
 
-pub(crate) fn command(command: WireCommand) -> Command {
+/// `command` as the domain has it. The setup script a new worktree runs
+/// (ADR 0021) is the one `settings` give now, so a new thread in a worktree
+/// and a retried setup carry it.
+pub(crate) fn command(command: WireCommand, settings: &Loaded) -> Command {
     match command {
         WireCommand::CreateProject { root, name } => Command::CreateProject { root, name },
         WireCommand::RenameProject { project_id, name } => Command::RenameProject {
             project_id: project_id_from_wire(project_id),
             name,
         },
-        WireCommand::CreateThread { title, project_id } => Command::CreateThread {
+        WireCommand::CreateThread {
+            title,
+            project_id,
+            model,
+            issue,
+            setup,
+        } => Command::CreateThread {
             title,
             project_id: project_id.map(project_id_from_wire),
+            model,
+            issue: issue.map(|WireIssueRef { number, title }| IssueRef { number, title }),
+            setup: composer::setup_from_wire(setup),
         },
-        WireCommand::CreateThreadInWorktree { title, project_id } => {
-            Command::CreateThreadInWorktree {
-                title,
-                project_id: project_id_from_wire(project_id),
-            }
-        }
+        WireCommand::CreateThreadInWorktree {
+            title,
+            project_id,
+            start,
+            model,
+            setup,
+        } => Command::CreateThreadInWorktree {
+            title,
+            project_id: project_id_from_wire(project_id),
+            start: start.map_or(StartFrom::CurrentCommit, start_from_wire),
+            setup_script: crate::setup::script(settings),
+            model,
+            setup: composer::setup_from_wire(setup),
+        },
+        WireCommand::RetryWorktreeSetup { thread_id } => Command::RetryWorktree {
+            thread_id: thread_id_from_wire(thread_id),
+            setup_script: crate::setup::script(settings),
+        },
+        WireCommand::SkipWorktreeSetup { thread_id } => Command::SkipWorktreeSetup {
+            thread_id: thread_id_from_wire(thread_id),
+        },
         WireCommand::CreateTerminalThread {
             title,
             project_id,
             worktree,
+            start,
             command,
         } => Command::CreateTerminalThread {
             title,
             project_id: project_id.map(project_id_from_wire),
-            worktree,
+            worktree: worktree.then(|| start.map_or(StartFrom::CurrentCommit, start_from_wire)),
+            setup_script: crate::setup::script(settings),
             command,
         },
         WireCommand::RenameThread { thread_id, title } => Command::RenameThread {
@@ -96,9 +128,13 @@ pub(crate) fn command(command: WireCommand) -> Command {
         WireCommand::DeleteThread { thread_id } => Command::DeleteThread {
             thread_id: thread_id_from_wire(thread_id),
         },
-        WireCommand::SendMessage { thread_id, text } => Command::SendMessage {
-            thread_id: thread_id_from_wire(thread_id),
+        WireCommand::SendMessage {
+            thread_id,
             text,
+            attachments,
+        } => Command::SendMessage {
+            thread_id: thread_id_from_wire(thread_id),
+            message: composer::message_from_wire(text, attachments),
         },
         WireCommand::ResolveApproval {
             thread_id,
@@ -149,13 +185,25 @@ pub(crate) fn command(command: WireCommand) -> Command {
             thread_id: thread_id_from_wire(thread_id),
             auto_resume,
         },
+        WireCommand::SetThreadModel { thread_id, model } => Command::SetThreadModel {
+            thread_id: thread_id_from_wire(thread_id),
+            model,
+        },
+        WireCommand::SetThreadEffort { thread_id, effort } => Command::SetThreadEffort {
+            thread_id: thread_id_from_wire(thread_id),
+            effort,
+        },
+        WireCommand::SetPermissionMode { thread_id, mode } => Command::SetPermissionMode {
+            thread_id: thread_id_from_wire(thread_id),
+            mode: permission_mode_from_wire(mode),
+        },
     }
 }
 
 // The core's ids and the protocol's carry the same number. Both types are
 // foreign here, so these are functions, not `From` impls.
 
-fn project_id_from_wire(id: protocol::ProjectId) -> ProjectId {
+pub(crate) fn project_id_from_wire(id: protocol::ProjectId) -> ProjectId {
     ProjectId::new(id.get())
 }
 
@@ -228,15 +276,26 @@ pub(crate) fn thread(thread: &Thread) -> WireThread {
             .map(|message| WireQueuedMessage {
                 message_id: message.id,
                 text: message.text.clone(),
+                attachments: composer::attachments(&message.attachments),
                 sending: message.sending,
             })
             .collect(),
         queue_paused: thread.queue_paused,
         auto_resume: thread.auto_resume,
+        model: thread.model.clone(),
+        effort: thread.effort.clone(),
+        context: thread.context.map(|context| WireContextUse {
+            tokens: context.tokens,
+            window: context.window,
+        }),
         retry_turns: thread.retryable.keys().copied().collect(),
         permission_mode: thread.permission_mode.map(wire_permission_mode),
-        worktree: thread.worktree.as_ref().map(|w| Box::new(worktree(w))),
+        worktree: thread
+            .worktree
+            .as_ref()
+            .map(|w| Box::new(worktree(w, thread))),
         git: thread.git.as_ref().map(|run| Box::new(git_run(run))),
+        seed: thread.seed.clone(),
         terminal: thread.terminal.clone(),
     }
 }
@@ -249,6 +308,7 @@ fn git_action_from_wire(action: WireGitAction) -> GitAction {
         WireGitAction::Pull => GitAction::Pull,
         WireGitAction::Fetch => GitAction::Fetch,
         WireGitAction::Uncommit => GitAction::Uncommit,
+        WireGitAction::UndoTurn { turn } => GitAction::UndoTurn { turn },
     }
 }
 
@@ -263,6 +323,7 @@ pub(crate) fn git_run(run: &GitRun) -> WireGitRun {
             GitAction::Pull => WireGitAction::Pull,
             GitAction::Fetch => WireGitAction::Fetch,
             GitAction::Uncommit => WireGitAction::Uncommit,
+            GitAction::UndoTurn { turn } => WireGitAction::UndoTurn { turn },
         },
         started_at_ms: run.started_at.as_millis(),
         steps: run
@@ -284,6 +345,7 @@ pub(crate) fn git_run(run: &GitRun) -> WireGitRun {
                 GitStep::Fetched { remote } => WireGitStep::Fetched {
                     remote: remote.clone(),
                 },
+                GitStep::TurnUndone { files } => WireGitStep::TurnUndone { files: *files },
                 GitStep::Uncommitted { sha, subject } => WireGitStep::Uncommitted {
                     sha: sha.clone(),
                     subject: subject.clone(),
@@ -300,17 +362,93 @@ pub(crate) fn git_run(run: &GitRun) -> WireGitRun {
     }
 }
 
-fn worktree(worktree: &Worktree) -> WireWorktree {
+/// What a worktree starts from, as a client asked for it.
+fn start_from_wire(start: WireStartFrom) -> StartFrom {
+    match start {
+        WireStartFrom::CurrentCommit => StartFrom::CurrentCommit,
+        WireStartFrom::DefaultBranch => StartFrom::DefaultBranch,
+        WireStartFrom::BaseBranch { name } => StartFrom::BaseBranch { name },
+        WireStartFrom::Branch { name } => StartFrom::Branch { name },
+        WireStartFrom::PullRequest { number, branch } => StartFrom::PullRequest { number, branch },
+        WireStartFrom::Issue {
+            number,
+            title,
+            seed,
+            base,
+        } => StartFrom::Issue {
+            number,
+            title,
+            seed,
+            base,
+        },
+    }
+}
+
+fn worktree(worktree: &Worktree, thread: &Thread) -> WireWorktree {
     WireWorktree {
         branch: worktree.branch.clone(),
         status: match &worktree.state {
-            WorktreeState::Creating => WireWorktreeStatus::Creating,
+            // Its files being copied in is still being made, to clients;
+            // its steps say which part runs.
+            WorktreeState::Creating | WorktreeState::Copying { .. } => WireWorktreeStatus::Creating,
+            WorktreeState::SettingUp { path, script } => WireWorktreeStatus::SettingUp {
+                path: path.clone(),
+                script: script.clone(),
+            },
             WorktreeState::Ready { path } => WireWorktreeStatus::Ready { path: path.clone() },
-            WorktreeState::Failed { message } => WireWorktreeStatus::Failed {
+            WorktreeState::Failed { message, path } => WireWorktreeStatus::Failed {
                 message: message.clone(),
+                path: path.clone(),
             },
         },
+        setup_failure: worktree.setup_failure.as_ref().map(setup_failure),
+        setup: worktree_setup(worktree, thread),
     }
+}
+
+fn setup_failure(failure: &SetupFailure) -> protocol::WireSetupFailure {
+    protocol::WireSetupFailure {
+        message: failure.message.clone(),
+        output: failure.output.clone(),
+    }
+}
+
+/// `worktree`'s setup steps, while there are any to show (ADR 0021).
+fn worktree_setup(worktree: &Worktree, thread: &Thread) -> Option<protocol::WireWorktreeSetup> {
+    let steps = worktree.setup_steps();
+    if steps.is_empty() {
+        return None;
+    }
+    Some(protocol::WireWorktreeSetup {
+        steps: steps
+            .into_iter()
+            .map(|step| {
+                let (state, failure) = match &step.state {
+                    SetupStepState::Pending => (WireSetupStepState::Pending, None),
+                    SetupStepState::Running => (WireSetupStepState::Running, None),
+                    SetupStepState::Done => (WireSetupStepState::Done, None),
+                    SetupStepState::Failed(failure) => {
+                        (WireSetupStepState::Failed, Some(setup_failure(failure)))
+                    }
+                };
+                WireSetupStep {
+                    step: match step.kind {
+                        SetupStepKind::Create => WireSetupStepKind::CreateWorktree,
+                        SetupStepKind::Copy => WireSetupStepKind::CopyFiles,
+                        SetupStepKind::Script => WireSetupStepKind::RunScript,
+                    },
+                    state,
+                    failure,
+                }
+            })
+            .collect(),
+        script: match &worktree.state {
+            WorktreeState::SettingUp { script, .. } => Some(script.clone()),
+            _ => worktree.setup_script.clone(),
+        },
+        can_retry: thread.can_retry_setup(),
+        can_skip: worktree.can_skip(),
+    })
 }
 
 /// What "always allow" grants, as clients show it.
@@ -364,6 +502,10 @@ pub(crate) fn wire_permission_mode(mode: PermissionMode) -> WirePermissionMode {
     match mode {
         PermissionMode::Default => WirePermissionMode::Default,
         PermissionMode::AcceptEdits => WirePermissionMode::AcceptEdits,
+        PermissionMode::Plan => WirePermissionMode::Plan,
+        PermissionMode::Auto => WirePermissionMode::Auto,
+        PermissionMode::DontAsk => WirePermissionMode::DontAsk,
+        PermissionMode::BypassPermissions => WirePermissionMode::BypassPermissions,
     }
 }
 
@@ -371,6 +513,10 @@ fn permission_mode_from_wire(mode: WirePermissionMode) -> PermissionMode {
     match mode {
         WirePermissionMode::Default => PermissionMode::Default,
         WirePermissionMode::AcceptEdits => PermissionMode::AcceptEdits,
+        WirePermissionMode::Plan => PermissionMode::Plan,
+        WirePermissionMode::Auto => PermissionMode::Auto,
+        WirePermissionMode::DontAsk => PermissionMode::DontAsk,
+        WirePermissionMode::BypassPermissions => PermissionMode::BypassPermissions,
     }
 }
 
@@ -423,7 +569,7 @@ pub(crate) fn change(change: &Change) -> ServerMessage {
         },
         Change::ThreadUpserted { seq, thread: row } => ServerMessage::ThreadUpserted {
             seq: *seq,
-            thread: thread(row),
+            thread: Box::new(self::thread(row)),
         },
         Change::ProjectRemoved { seq, project_id } => ServerMessage::ProjectRemoved {
             seq: *seq,
@@ -515,6 +661,7 @@ fn provider_status(report: &StatusReport) -> WireProviderStatus {
                 value: model.value.clone(),
                 label: model.display_name.clone(),
                 description: model.description.clone(),
+                efforts: model.efforts.clone(),
                 default: model.default,
             })
             .collect(),
@@ -618,6 +765,11 @@ mod tests {
 
     use super::*;
 
+    /// `wire` as the domain has it, with no settings.
+    fn to_domain(wire: WireCommand) -> Command {
+        command(wire, &Loaded::default())
+    }
+
     #[test]
     fn usage_goes_out_as_the_provider_worked_it_out() {
         let window = |id: &str, percent: f32, status| PlanWindow {
@@ -678,6 +830,10 @@ mod tests {
     #[test]
     fn a_thread_leaves_as_its_row() {
         let row = Thread {
+            context: None,
+            effort: None,
+            model: None,
+            reading_issue: false,
             id: ThreadId::new(2),
             project_id: Some(ProjectId::new(4)),
             title: "t".into(),
@@ -695,6 +851,7 @@ mod tests {
             permission_mode: None,
             worktree: None,
             git: None,
+            seed: None,
             terminal: None,
         };
         assert_eq!(
@@ -704,7 +861,10 @@ mod tests {
             }),
             ServerMessage::ThreadUpserted {
                 seq: 9,
-                thread: WireThread {
+                thread: Box::new(WireThread {
+                    context: None,
+                    effort: None,
+                    model: None,
                     thread_id: protocol::ThreadId::new(2),
                     project_id: Some(protocol::ProjectId::new(4)),
                     title: "t".into(),
@@ -719,8 +879,9 @@ mod tests {
                     permission_mode: None,
                     worktree: None,
                     git: None,
+                    seed: None,
                     terminal: None,
-                },
+                }),
             }
         );
     }
@@ -728,6 +889,10 @@ mod tests {
     #[test]
     fn a_threads_status_leaves_on_its_row() {
         let waiting = Thread {
+            context: None,
+            effort: None,
+            model: None,
+            reading_issue: false,
             id: ThreadId::new(2),
             project_id: None,
             title: "t".into(),
@@ -735,6 +900,7 @@ mod tests {
             archived_at: None,
             turns: 1,
             turn: Some(oneiric_core::CurrentTurn {
+                attachments: Vec::new(),
                 turn: 1,
                 text: Some("hi".into()),
                 started_at: Timestamp::from_millis(6),
@@ -752,6 +918,7 @@ mod tests {
             permission_mode: None,
             worktree: None,
             git: None,
+            seed: None,
             terminal: None,
         };
         assert_eq!(
@@ -762,6 +929,7 @@ mod tests {
         );
         let running = Thread {
             turn: Some(oneiric_core::CurrentTurn {
+                attachments: Vec::new(),
                 turn: 1,
                 text: Some("hi".into()),
                 started_at: Timestamp::from_millis(6),
@@ -774,6 +942,7 @@ mod tests {
         assert_eq!(thread(&running).status, WireThreadStatus::Running);
         let asking = Thread {
             turn: Some(oneiric_core::CurrentTurn {
+                attachments: Vec::new(),
                 turn: 1,
                 text: Some("hi".into()),
                 started_at: Timestamp::from_millis(6),
@@ -834,7 +1003,7 @@ mod tests {
     #[test]
     fn an_answer_to_an_approval_arrives_as_the_users_decision() {
         assert_eq!(
-            command(WireCommand::ResolveApproval {
+            to_domain(WireCommand::ResolveApproval {
                 thread_id: protocol::ThreadId::new(4),
                 request_id: "r1".into(),
                 decision: WireApprovalDecision::Allow,
@@ -850,13 +1019,14 @@ mod tests {
     #[test]
     fn a_message_arrives_as_typed() {
         assert_eq!(
-            command(WireCommand::SendMessage {
+            to_domain(WireCommand::SendMessage {
+                attachments: Vec::new(),
                 thread_id: protocol::ThreadId::new(4),
                 text: " hi ".into(),
             }),
             Command::SendMessage {
                 thread_id: ThreadId::new(4),
-                text: " hi ".into(),
+                message: " hi ".into(),
             }
         );
     }
@@ -864,7 +1034,7 @@ mod tests {
     #[test]
     fn a_stop_names_its_thread() {
         assert_eq!(
-            command(WireCommand::StopTurn {
+            to_domain(WireCommand::StopTurn {
                 thread_id: protocol::ThreadId::new(4),
             }),
             Command::StopTurn {
@@ -905,7 +1075,7 @@ mod tests {
     #[test]
     fn commands_arrive_as_domain_commands() {
         assert_eq!(
-            command(WireCommand::RenameThread {
+            to_domain(WireCommand::RenameThread {
                 thread_id: protocol::ThreadId::new(3),
                 title: "x".into()
             }),
@@ -915,11 +1085,17 @@ mod tests {
             }
         );
         assert_eq!(
-            command(WireCommand::CreateThread {
+            to_domain(WireCommand::CreateThread {
+                setup: Default::default(),
+                issue: None,
+                model: None,
                 title: "x".into(),
                 project_id: Some(protocol::ProjectId::new(2)),
             }),
             Command::CreateThread {
+                setup: Default::default(),
+                issue: None,
+                model: None,
                 title: "x".into(),
                 project_id: Some(ProjectId::new(2)),
             }
@@ -940,12 +1116,13 @@ mod tests {
             panic!("not settings");
         };
         assert_eq!(problems, Vec::<String>::new());
-        let [level, rest @ ..] = &status[..] else {
-            panic!("{status:?}");
-        };
+        let level = status
+            .iter()
+            .find(|s| s.key == "log.level")
+            .unwrap_or_else(|| panic!("{status:?}"));
         let keys: Vec<&str> = status.iter().map(|s| s.key.as_str()).collect();
         assert_eq!(keys, oneiric_settings::setting_keys());
-        for other in rest {
+        for other in status.iter().filter(|s| s.key != "log.level") {
             assert!(!other.set_in_file && other.problems.is_empty(), "{other:?}");
             assert_eq!(other.overridden_by, None);
         }

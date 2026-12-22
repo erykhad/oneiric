@@ -25,6 +25,7 @@ use oneiric_ui::views::settings::{
 use oneiric_ui::views::{self, WorkspaceEvent, WorkspaceView};
 
 use crate::connection::{CommandSender, Connection, Update};
+use crate::pasted;
 use crate::preferences::{Preferences, Save, SaveError};
 
 /// The keystroke that opens the settings, as platforms have it.
@@ -117,6 +118,12 @@ impl AppView {
                 if let Some(thread_id) = workspace.update(cx, |view, cx| view.follow_terminals(cx))
                 {
                     this.commands.watch_terminals(thread_id);
+                }
+                // And whatever showed the Pull requests panel, or opened
+                // one of them (or hid it, or went back).
+                if let Some(followed) = workspace.update(cx, |view, _| view.follow_pull_requests())
+                {
+                    this.commands.watch_pull_requests(followed);
                 }
             }),
             // Quitting waits for the last save (within GPUI's shutdown
@@ -320,8 +327,14 @@ impl AppView {
             } => {
                 // What a thread following the setting does, for its menus.
                 let auto_resume = settings.providers.claude.auto_resume;
+                let model = settings.providers.claude.model.clone();
+                let mode = settings.providers.claude.permission_mode;
+                let commit_guard = settings.git.confirm_default_branch_commit;
                 self.workspace.update(cx, |view, cx| {
                     view.set_auto_resume_setting(Some(auto_resume), cx);
+                    view.set_model_setting(model, cx);
+                    view.set_mode_setting(mode, cx);
+                    view.set_commit_guard_setting(commit_guard, cx);
                 });
                 self.settings.update(cx, |model, cx| {
                     model.show(settings, version, status, problems);
@@ -359,13 +372,37 @@ impl AppView {
             Update::CommitDraft { thread_id, draft } => self.workspace.update(cx, |view, cx| {
                 view.commit_draft(thread_id, draft, window, cx);
             }),
+            Update::StartPoints { search, found } => self
+                .workspace
+                .update(cx, |view, cx| view.start_points(search, found, cx)),
+            Update::FilesFound { id, found } => self
+                .workspace
+                .update(cx, |view, cx| view.files_found(id, found, cx)),
+            Update::CommandsListed { id, found } => self
+                .workspace
+                .update(cx, |view, cx| view.commands_listed(id, found, cx)),
+            Update::ImageSaved { id, saved } => self
+                .workspace
+                .update(cx, |view, cx| view.image_saved(id, saved, cx)),
             Update::Usage(usage) => self
                 .workspace
                 .update(cx, |view, cx| view.set_usage(usage, cx)),
-            Update::Providers(providers) => self.settings.update(cx, |model, cx| {
-                model.show_providers(providers);
-                cx.notify();
-            }),
+            Update::Providers(providers) => {
+                self.workspace
+                    .update(cx, |view, cx| view.set_providers(&providers, cx));
+                self.settings.update(cx, |model, cx| {
+                    model.show_providers(providers);
+                    cx.notify();
+                });
+            }
+            Update::Github(github) => {
+                self.workspace
+                    .update(cx, |view, cx| view.set_github(&github, cx));
+                self.settings.update(cx, |model, cx| {
+                    model.show_github(github);
+                    cx.notify();
+                });
+            }
             Update::TranscriptPage {
                 thread_id,
                 before,
@@ -419,6 +456,31 @@ impl AppView {
             } => self
                 .workspace
                 .update(cx, |view, cx| view.task_changed(thread_id, seq, task, cx)),
+            Update::PullRequests { thread_id, list } => self
+                .workspace
+                .update(cx, |view, cx| view.pull_requests(thread_id, list, cx)),
+            Update::PullRequestActed { key, id, outcome } => {
+                self.workspace.update(cx, |view, cx| {
+                    view.pull_request_acted(key, id, outcome, cx);
+                })
+            }
+            Update::PullRequestOptions { id, options } => self.workspace.update(cx, |view, cx| {
+                view.pull_request_options(id, options, window, cx);
+            }),
+            Update::PullRequestChanges {
+                thread_id,
+                number,
+                changes,
+            } => self.workspace.update(cx, |view, cx| {
+                view.pull_request_changes(thread_id, number, *changes, cx);
+            }),
+            Update::PullRequest {
+                thread_id,
+                number,
+                view,
+            } => self.workspace.update(cx, |workspace, cx| {
+                workspace.pull_request(thread_id, number, *view, cx);
+            }),
             Update::SubagentTranscript {
                 thread_id,
                 task_id,
@@ -511,6 +573,61 @@ impl AppView {
             WorkspaceEvent::DraftCommitMessage { thread_id } => {
                 self.commands.draft_commit_message(*thread_id);
             }
+            WorkspaceEvent::RefreshPullRequests => self.commands.refresh_pull_requests(),
+            WorkspaceEvent::ActOnPullRequest(request) => {
+                if let Err(reason) = self.commands.act_on_pull_request(request.clone()) {
+                    let (key, id) = ((request.thread_id, request.number), request.id);
+                    workspace.update(cx, |view, cx| {
+                        view.pull_request_acted(key, id, CommandOutcome::NotSent(reason), cx);
+                    });
+                }
+            }
+            WorkspaceEvent::ReadPullRequestOptions(request) => {
+                if let Err(reason) = self.commands.read_pull_request_options(request.clone()) {
+                    let options = Err(CommandOutcome::NotSent(reason));
+                    workspace.update(cx, |view, cx| {
+                        view.pull_request_options(request.id, options, window, cx);
+                    });
+                }
+            }
+            WorkspaceEvent::FindStartPoints {
+                search,
+                project_id,
+                kind,
+                query,
+            } => {
+                self.commands
+                    .find_start_points(*search, *project_id, *kind, query.clone());
+            }
+            WorkspaceEvent::FindFiles { id, place, query } => {
+                self.commands.find_files(*id, *place, query.clone());
+            }
+            WorkspaceEvent::ListCommands { id, place } => {
+                self.commands.list_commands(*id, *place);
+            }
+            WorkspaceEvent::SaveImage {
+                id,
+                media_type,
+                bytes,
+            } => {
+                let (id, media_type, bytes) = (*id, media_type.clone(), bytes.clone());
+                let commands = self.commands.clone();
+                let workspace = workspace.downgrade();
+                cx.spawn(async move |_, cx| {
+                    let ready = cx
+                        .background_spawn(async move { pasted::ready(media_type, bytes) })
+                        .await;
+                    match ready {
+                        Ok((media_type, bytes)) => commands.save_image(id, media_type, bytes),
+                        Err(problem) => {
+                            let _ = workspace
+                                .update(cx, |view, cx| view.image_saved(id, Err(problem), cx));
+                        }
+                    }
+                })
+                .detach();
+            }
+            WorkspaceEvent::Reconnect => self.commands.reconnect(),
             WorkspaceEvent::ReadTranscript { thread_id, before } => {
                 self.commands.read_transcript(*thread_id, *before);
             }

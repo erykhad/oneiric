@@ -23,9 +23,17 @@
 //! conversation, then each change. One that asks for a commit message for
 //! a thread gets it (or why there is none) when the user's `claude` has
 //! drafted it ([`oneiric_provider_claude::CommitDrafter`], ADR 0016), while
-//! everything else keeps arriving. One that follows a thread's terminals
-//! gets their list and screens, then what they write ([`Terminals`], ADR
-//! 0020). The connection only translates frames; [`wire`] maps
+//! everything else keeps arriving. One that asks to watch GitHub gets
+//! whether the user's `gh` is installed and signed in and every thread's
+//! pull request, at once and after every change ([`github`]: one query
+//! for every thread, every minute while anyone watches, and when a client
+//! asks; ADR 0020). One that follows a thread's pull requests gets
+//! those of the branches it works on, and the one it opens in full, read
+//! for it alone ([`pull_requests`]: at once, every minute while it follows
+//! them, and when it refreshes), and can comment on one, merge it or close
+//! it (ADR 0023). One that follows a thread's terminals gets their list
+//! and screens, then what they write ([`Terminals`], ADR 0026). The
+//! connection only translates frames; [`wire`] maps
 //! domain types to wire types.
 //!
 //! Effects run on [`DaemonExecutor`]: a thread's worktree through the
@@ -50,18 +58,24 @@ use oneiric_engine::{EngineError, EngineHandle, TaskChange, TranscriptChange};
 use oneiric_protocol::settings::{ClaudePermissionMode, SettingOverride};
 use oneiric_protocol::{ClientMessage, PROTOCOL_VERSION, ServerMessage};
 use oneiric_provider_claude::{
-    ClaudeConfig, CommitDrafter, ConfigFeed, PermissionMode, StatusFeed, StatusReport, UsageFeed,
-    UsageReport,
+    ClaudeConfig, CommandLister, CommitDrafter, ConfigFeed, PermissionMode, StatusFeed,
+    StatusReport, UsageFeed, UsageReport,
 };
 use oneiric_settings::{Loaded, SettingsWriter, WriteError};
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::JoinSet;
 
+mod attachments;
 mod claude;
 mod commit;
+mod composer;
 mod git_actions;
 mod git_status;
+mod github;
+mod pull_requests;
+mod setup;
+mod start_from;
 mod terminals;
 #[cfg(feature = "test-support")]
 pub mod test_support;
@@ -70,6 +84,7 @@ mod wire;
 mod worktrees;
 
 pub use claude::{ClaudeExecutor, IDLE_STOP_AFTER};
+pub use github::{GithubServices, PULL_REQUESTS_INTERVAL};
 pub use terminals::Terminals;
 pub use transcript::{LiveStreaming, StreamingFeed};
 pub use worktrees::DaemonExecutor;
@@ -81,6 +96,11 @@ struct Shared {
     engine: EngineHandle,
     settings: DaemonSettings,
     claude: ClaudeServices,
+    github: github::GithubFeed,
+    /// The user's `gh`, for listing what a worktree may start from.
+    gh: std::sync::Arc<dyn oneiric_github::Gh>,
+    /// The commands and skills Claude offers, kept for every connection.
+    commands: composer::Commands,
     streaming: StreamingFeed,
     terminals: Terminals,
     /// Becomes `true` when the server shuts down.
@@ -122,13 +142,16 @@ impl DaemonSettings {
 }
 
 /// What the daemon has the user's `claude` do besides a thread's turns:
-/// read the plan usage while clients watch it, check its setup, and draft
-/// commit messages.
+/// read the plan usage while clients watch it, check its setup, draft
+/// commit messages, and say which commands and skills it offers.
 #[derive(Clone)]
 pub struct ClaudeServices {
     pub usage: UsageFeed,
     pub providers: StatusFeed,
     pub drafter: std::sync::Arc<dyn CommitDrafter>,
+    pub commands: std::sync::Arc<dyn CommandLister>,
+    /// Where the images users paste for it are kept (an absolute path).
+    pub images: std::path::PathBuf,
 }
 
 /// What the adapter needs of `loaded`: the path the settings give claude
@@ -184,12 +207,14 @@ fn claude_config(mut changes: watch::Receiver<Loaded>) -> ConfigFeed {
 }
 
 /// Serve until the listener fails. `streaming` is what the executor's
-/// turns stream ([`ClaudeExecutor::streaming`]).
+/// turns stream ([`ClaudeExecutor::streaming`]); `github` is what reads
+/// the threads' pull requests while clients watch them.
 pub async fn serve(
     listener: TcpListener,
     engine: EngineHandle,
     settings: DaemonSettings,
     claude: ClaudeServices,
+    github: GithubServices,
     streaming: StreamingFeed,
     terminals: Terminals,
 ) -> std::io::Result<()> {
@@ -198,6 +223,7 @@ pub async fn serve(
         engine,
         settings,
         claude,
+        github,
         streaming,
         terminals,
         std::future::pending(),
@@ -208,21 +234,32 @@ pub async fn serve(
 /// Serve until `shutdown` completes: then stop accepting and close every
 /// open connection (clients reconnect and resume, as from any lost
 /// connection).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each is a service of its own the daemon starts"
+)]
 pub async fn serve_until(
     listener: TcpListener,
     engine: EngineHandle,
     settings: DaemonSettings,
     claude: ClaudeServices,
+    github: GithubServices,
     streaming: StreamingFeed,
     terminals: Terminals,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
     let (closing, closed) = watch::channel(false);
     terminals.follow(engine.clone());
+    let gh = std::sync::Arc::clone(&github.gh);
+    let github = github::monitor(github, engine.clone());
+    let commands = composer::Commands::new(std::sync::Arc::clone(&claude.commands));
     let app = Router::new().route("/ws", get(upgrade)).with_state(Shared {
         engine,
         settings,
         claude,
+        github,
+        gh,
+        commands,
         streaming,
         terminals,
         shutdown: closed,
@@ -242,6 +279,11 @@ async fn until_closing(shutdown: &mut watch::Receiver<bool>) {
     }
 }
 
+/// The largest message a client may send: room for the largest image kept,
+/// in base64, so one too large is refused in words rather than by closing
+/// the connection.
+const MAX_MESSAGE: usize = 2 * composer::MAX_IMAGE;
+
 async fn upgrade(
     ws: WebSocketUpgrade,
     headers: HeaderMap,
@@ -251,11 +293,13 @@ async fn upgrade(
         tracing::warn!(reason, "refused websocket upgrade");
         return (StatusCode::FORBIDDEN, reason).into_response();
     }
-    ws.on_upgrade(move |socket| async move {
-        if let Err(err) = Connection::new(socket, shared).run().await {
-            tracing::debug!(%err, "connection closed with error");
-        }
-    })
+    ws.max_message_size(MAX_MESSAGE)
+        .max_frame_size(MAX_MESSAGE)
+        .on_upgrade(move |socket| async move {
+            if let Err(err) = Connection::new(socket, shared).run().await {
+                tracing::debug!(%err, "connection closed with error");
+            }
+        })
 }
 
 #[derive(Debug)]
@@ -291,6 +335,21 @@ struct Connection {
     providers_feed: StatusFeed,
     /// Claude's setup and its changes, once the client asked for them.
     providers: Option<watch::Receiver<StatusReport>>,
+    github_feed: github::GithubFeed,
+    /// GitHub as the daemon reads it, once the client asked for it.
+    github: Option<watch::Receiver<github::GithubReport>>,
+    /// The pull requests the client follows (`watch_pull_requests`).
+    pull_requests: Option<pull_requests::Following>,
+    /// What the follower reads, to send on.
+    pull_requests_read: mpsc::UnboundedSender<pull_requests::Read>,
+    pull_requests_reads: mpsc::UnboundedReceiver<pull_requests::Read>,
+    /// Replies to what the client did to pull requests, each from a task
+    /// of its own that outlives the connection, and whether to read them
+    /// again for it.
+    pull_request_done: pull_requests::Done,
+    pull_request_dones: mpsc::UnboundedReceiver<(ServerMessage, bool)>,
+    /// Files being marked as viewed, or not, once any was: in order.
+    pull_request_marks: Option<mpsc::UnboundedSender<(u64, pull_requests::Act)>>,
     streaming_feed: StreamingFeed,
     /// The thread whose transcript the client follows, if any.
     transcript: Option<Following>,
@@ -299,10 +358,17 @@ struct Connection {
     /// Reading the followed thread's git status.
     git: GitReads,
     drafter: std::sync::Arc<dyn CommitDrafter>,
-    /// Commit messages being drafted for this client, each ending in its
-    /// reply; dropped (and their `claude` killed) with the connection.
+    /// The user's `gh`, which lists what a worktree may start from.
+    github_gh: std::sync::Arc<dyn oneiric_github::Gh>,
+    /// The commands and skills Claude offers in a folder.
+    commands: composer::Commands,
+    /// Where pasted images are kept.
+    images: std::path::PathBuf,
+    /// Commit messages being drafted for this client, and start points
+    /// being listed, each ending in its reply; dropped (and their
+    /// `claude` or `gh` killed) with the connection.
     drafts: JoinSet<ServerMessage>,
-    /// The request each draft in `drafts` answers, so one whose task
+    /// The request each task in `drafts` answers, so one whose task
     /// panicked still gets a reply.
     draft_requests: std::collections::HashMap<tokio::task::Id, u64>,
     /// Changes and change sources being read for this client, each ending
@@ -367,6 +433,8 @@ struct FollowingSubagent {
 
 impl Connection {
     fn new(socket: WebSocket, shared: Shared) -> Self {
+        let (pull_requests_read, pull_requests_reads) = mpsc::unbounded_channel();
+        let (pull_request_done, pull_request_dones) = mpsc::unbounded_channel();
         Self {
             socket,
             engine: shared.engine,
@@ -378,6 +446,17 @@ impl Connection {
             usage: None,
             providers_feed: shared.claude.providers,
             providers: None,
+            github_feed: shared.github,
+            github: None,
+            pull_requests: None,
+            pull_requests_read,
+            pull_requests_reads,
+            pull_request_done,
+            pull_request_dones,
+            pull_request_marks: None,
+            github_gh: shared.gh,
+            commands: shared.commands,
+            images: shared.claude.images,
             streaming_feed: shared.streaming,
             transcript: None,
             subagent: None,
@@ -446,6 +525,13 @@ impl Connection {
                         Err(_) => self.providers = None,
                     }
                 }
+                changed = changed(&mut self.github) => {
+                    match changed {
+                        Ok(()) => self.send_github().await?,
+                        // The monitor stopped.
+                        Err(_) => self.github = None,
+                    }
+                }
                 followed = transcript_changed(&mut self.transcript) => {
                     self.transcript_changed(followed).await?;
                 }
@@ -479,6 +565,25 @@ impl Connection {
                 }
                 Some(read) = self.git.finished.recv() => {
                     self.git_status_read(read).await?;
+                }
+                Some((reply, reread)) = self.pull_request_dones.recv() => {
+                    self.send(&reply).await?;
+                    // Done or refused, the client sees how it now stands.
+                    if reread {
+                        self.github_feed.refresh();
+                        if let Some(following) = &self.pull_requests {
+                            following.acted();
+                        }
+                    }
+                }
+                Some(read) = self.pull_requests_reads.recv() => {
+                    if self
+                        .pull_requests
+                        .as_ref()
+                        .is_some_and(|following| following.current(&read))
+                    {
+                        self.send(&read.message).await?;
+                    }
                 }
             }
         }
@@ -529,7 +634,8 @@ impl Connection {
                 request_id,
                 command,
             }) => {
-                let reply = match self.engine.execute(wire::command(command)).await {
+                let command = wire::command(command, &self.settings.borrow());
+                let reply = match self.engine.execute(command).await {
                     Ok(events) => ServerMessage::Accepted {
                         request_id,
                         created_thread: wire::created_thread(&events),
@@ -587,6 +693,89 @@ impl Connection {
             }
             Ok(ClientMessage::CheckProviders) => {
                 self.providers_feed.check_again();
+                self.github_feed.refresh();
+                Ok(())
+            }
+            Ok(ClientMessage::WatchGithub) => {
+                self.github = Some(self.github_feed.watch());
+                self.send_github().await
+            }
+            Ok(ClientMessage::RefreshPullRequests) => {
+                self.github_feed.refresh();
+                if let Some(following) = &self.pull_requests {
+                    following.refresh();
+                }
+                Ok(())
+            }
+            Ok(ClientMessage::ActOnPullRequest {
+                request_id,
+                thread_id,
+                repository,
+                number,
+                action,
+            }) => {
+                let act = pull_requests::Act {
+                    thread_id: wire::thread_from_wire(thread_id),
+                    repository,
+                    number,
+                    action,
+                };
+                let (feed, engine) = (self.github_feed.clone(), self.engine.clone());
+                let done = self.pull_request_done.clone();
+                if act.is_mark() {
+                    let marks = self
+                        .pull_request_marks
+                        .get_or_insert_with(|| pull_requests::act_in_order(feed, engine, done));
+                    let _ = marks.send((request_id, act));
+                } else {
+                    pull_requests::act_apart(feed, engine, request_id, act, done);
+                }
+                Ok(())
+            }
+            Ok(ClientMessage::ReadPullRequestOptions {
+                request_id,
+                thread_id,
+                repository,
+                number,
+                field,
+            }) => {
+                let options = pull_requests::options(
+                    self.github_feed.clone(),
+                    self.engine.clone(),
+                    request_id,
+                    wire::thread_from_wire(thread_id),
+                    repository,
+                    number,
+                    field,
+                );
+                self.reads
+                    .spawn(pull_requests::always_replying(request_id, options));
+                Ok(())
+            }
+            Ok(ClientMessage::WatchPullRequests {
+                thread_id,
+                number,
+                changes,
+            }) => {
+                let open = pull_requests::Open::new(number, changes);
+                let thread_id = thread_id.map(wire::thread_from_wire);
+                match (&self.pull_requests, thread_id) {
+                    (_, None) => self.pull_requests = None,
+                    (Some(following), Some(thread_id)) if following.thread_id == thread_id => {
+                        following.open(open);
+                    }
+                    (_, Some(thread_id)) => {
+                        // The last follower stops before this one starts.
+                        self.pull_requests = None;
+                        self.pull_requests = Some(pull_requests::follow(
+                            self.github_feed.clone(),
+                            self.engine.clone(),
+                            thread_id,
+                            open,
+                            self.pull_requests_read.clone(),
+                        ));
+                    }
+                }
                 Ok(())
             }
             Ok(ClientMessage::WatchTranscript { thread_id }) => match thread_id {
@@ -733,6 +922,61 @@ impl Connection {
                 self.edit_scripts(request_id, wire::thread_from_wire(thread_id))
                     .await
             }
+            Ok(ClientMessage::FindStartPoints {
+                request_id,
+                project_id,
+                kind,
+                query,
+            }) => {
+                let root = self
+                    .engine
+                    .project_root(wire::project_id_from_wire(project_id))
+                    .await
+                    .map_err(ConnectionError::Engine)?;
+                let gh = self.github_gh.clone();
+                let task = self.drafts.spawn(async move {
+                    start_from::reply(request_id, start_from::find(root, kind, query, gh).await)
+                });
+                self.draft_requests.insert(task.id(), request_id);
+                Ok(())
+            }
+            Ok(ClientMessage::FindFiles {
+                request_id,
+                place,
+                query,
+            }) => {
+                let folder = composer::folder(&self.engine, place)
+                    .await
+                    .map_err(ConnectionError::Engine)?;
+                let task = self
+                    .drafts
+                    .spawn(composer::files(request_id, folder, query));
+                self.draft_requests.insert(task.id(), request_id);
+                Ok(())
+            }
+            Ok(ClientMessage::ListSlashCommands { request_id, place }) => {
+                let folder = composer::folder(&self.engine, place)
+                    .await
+                    .map_err(ConnectionError::Engine)?;
+                let commands = self.commands.clone();
+                let task = self
+                    .drafts
+                    .spawn(async move { commands.reply(request_id, folder).await });
+                self.draft_requests.insert(task.id(), request_id);
+                Ok(())
+            }
+            Ok(ClientMessage::SaveImage {
+                request_id,
+                media_type,
+                data,
+            }) => {
+                let images = self.images.clone();
+                let task = self
+                    .drafts
+                    .spawn(composer::save_image(request_id, images, media_type, data));
+                self.draft_requests.insert(task.id(), request_id);
+                Ok(())
+            }
             Ok(ClientMessage::Hello { .. }) => {
                 self.send(&ServerMessage::Error {
                     message: "hello may only be sent once".into(),
@@ -811,6 +1055,19 @@ impl Connection {
             .providers
             .as_mut()
             .map(|providers| wire::providers(&providers.borrow_and_update()));
+        match message {
+            Some(message) => self.send(&message).await,
+            None => Ok(()),
+        }
+    }
+
+    /// Send GitHub as the monitor last read it; a change before this is
+    /// covered.
+    async fn send_github(&mut self) -> Result<(), ConnectionError> {
+        let message = self
+            .github
+            .as_mut()
+            .map(|github| github::message(&github.borrow_and_update()));
         match message {
             Some(message) => self.send(&message).await,
             None => Ok(()),

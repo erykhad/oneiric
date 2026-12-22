@@ -127,6 +127,91 @@ expression: json_schema()
           }
         ]
       },
+      "WireAttachment": {
+        "description": "Something the user attached to a message.",
+        "oneOf": [
+          {
+            "description": "A file or folder on the daemon's machine: an absolute path, or one\nrelative to the thread's working folder. The agent gets its\ncontents (a folder's: what is in it).",
+            "properties": {
+              "kind": {
+                "const": "file",
+                "type": "string"
+              },
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "path"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "An image on the daemon's machine (an absolute path: a picked\nfile's, or an `image_saved`'s), which the agent sees.",
+            "properties": {
+              "kind": {
+                "const": "image",
+                "type": "string"
+              },
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "path"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Issue `number` of the project's GitHub repository, read through\n`gh` when the message is sent.",
+            "properties": {
+              "kind": {
+                "const": "issue",
+                "type": "string"
+              },
+              "number": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "title": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "number",
+              "title"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Pull request `number` of the project's GitHub repository, read as\nan issue is.",
+            "properties": {
+              "kind": {
+                "const": "pull_request",
+                "type": "string"
+              },
+              "number": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "title": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "number",
+              "title"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "WireChangesSource": {
         "description": "Whose changes the Changes tab lists (ADR 0018), as Zed's mode menu\nchooses them, with commits and turns besides.",
         "oneOf": [
@@ -244,8 +329,54 @@ expression: json_schema()
             "type": "object"
           },
           {
-            "description": "Start a thread in the project `project_id`, or in none when absent.",
+            "description": "Start a thread in the project `project_id`, or in none when absent.\nWith an `issue` of the project's GitHub repository (read through\n`gh`), the issue goes before the first message the user sends (the\nrow's `seed` until then); one sent before it is read waits in the\nqueue. An `issue` with no project is rejected.",
             "properties": {
+              "effort": {
+                "description": "How hard its model thinks, as `set_thread_effort`'s.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "issue": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/WireIssueRef"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "message": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/WireUserMessage"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Its first message, sent as soon as it can run. With it `title` may\nbe empty: the daemon names the thread after the message."
+              },
+              "model": {
+                "description": "The model its agent runs, as `set_thread_model`'s.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "permission_mode": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/WirePermissionMode"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The permission mode it keeps, as `set_permission_mode`'s; left out,\nit follows the user's setting."
+              },
               "project_id": {
                 "anyOf": [
                   {
@@ -271,10 +402,56 @@ expression: json_schema()
             "type": "object"
           },
           {
-            "description": "Start a thread in the project `project_id` that works in a git\nworktree of its own, on a new branch, outside the project's folder.\nThe thread's row shows the worktree being made, then ready or\nfailed; messages sent before it is ready wait in the queue.",
+            "description": "Start a thread in the project `project_id` that works in a git\nworktree of its own, outside the project's folder, starting from\n`start` (left out: the folder's current commit, on a new branch).\nThe thread's row shows the worktree being made, then ready or\nfailed; messages sent before it is ready wait in the queue.",
             "properties": {
+              "effort": {
+                "description": "How hard its model thinks, as `set_thread_effort`'s.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "message": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/WireUserMessage"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Its first message, sent as soon as it can run. With it `title` may\nbe empty: the daemon names the thread after the message."
+              },
+              "model": {
+                "description": "The model its agent runs, as `set_thread_model`'s.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "permission_mode": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/WirePermissionMode"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The permission mode it keeps, as `set_permission_mode`'s; left out,\nit follows the user's setting."
+              },
               "project_id": {
                 "$ref": "#/$defs/ProjectId"
+              },
+              "start": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/WireStartFrom"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "title": {
                 "type": "string"
@@ -292,7 +469,41 @@ expression: json_schema()
             "type": "object"
           },
           {
-            "description": "Start a thread whose agent is a program in a terminal (`claude`,\n`codex`), run in the user's shell in the thread's folder, or the\nshell alone when `command` is empty. It takes no messages; the user\ntypes into its terminal. With `worktree`, and in a project, it works\nin a git worktree of its own, as `create_thread_in_worktree`'s does.",
+            "description": "Retry the step of setting up the thread's worktree that failed\n(its `setup.can_retry`): making it, copying files into it, or its\nsetup script, as the settings give it now. Accepted with no change\nwhen nothing failed.",
+            "properties": {
+              "thread_id": {
+                "$ref": "#/$defs/ThreadId"
+              },
+              "type": {
+                "const": "retry_worktree_setup",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "thread_id"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Go on without the thread's failed setup script (its\n`setup.can_skip`): the warning clears and the first queued message\nis sent. Accepted with no change when no script failed.",
+            "properties": {
+              "thread_id": {
+                "$ref": "#/$defs/ThreadId"
+              },
+              "type": {
+                "const": "skip_worktree_setup",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "thread_id"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Start a thread whose agent is a program in a terminal (`claude`,\n`codex`), run in the user's shell in the thread's folder, or the\nshell alone when `command` is empty. It takes no messages; the user\ntypes into its terminal. With `worktree`, and in a project, it works\nin a git worktree of its own, starting from `start`, as\n`create_thread_in_worktree`'s does.",
             "properties": {
               "command": {
                 "type": "string"
@@ -301,6 +512,16 @@ expression: json_schema()
                 "anyOf": [
                   {
                     "$ref": "#/$defs/ProjectId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "start": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/WireStartFrom"
                   },
                   {
                     "type": "null"
@@ -483,8 +704,14 @@ expression: json_schema()
             "type": "object"
           },
           {
-            "description": "Send `text` to the thread's agent, starting a turn: its row's\n`status` goes to `running` and back to `idle` when the turn ends.\nWhile a turn runs it is queued instead (the row's `queue`), and\nsent when the turn completes. Sent as typed; one with nothing but\nwhitespace is rejected. Either way a paused queue resumes.",
+            "description": "Send `text` to the thread's agent, starting a turn: its row's\n`status` goes to `running` and back to `idle` when the turn ends.\nWhile a turn runs it is queued instead (the row's `queue`), and\nsent when the turn completes. Sent as typed; one with nothing but\nwhitespace and nothing attached is rejected. Either way a paused\nqueue resumes.",
             "properties": {
+              "attachments": {
+                "items": {
+                  "$ref": "#/$defs/WireAttachment"
+                },
+                "type": "array"
+              },
               "text": {
                 "type": "string"
               },
@@ -680,6 +907,106 @@ expression: json_schema()
               "thread_id"
             ],
             "type": "object"
+          },
+          {
+            "description": "Choose the model the thread's agent runs, by the `value` its\nprovider's status lists it under (`providers`' `models`), or `null`\nto follow the user's setting (`providers.claude.model`). It takes\neffect with the thread's next turn.",
+            "properties": {
+              "model": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "thread_id": {
+                "$ref": "#/$defs/ThreadId"
+              },
+              "type": {
+                "const": "set_thread_model",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "thread_id"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Choose how hard the thread's model thinks, by a level its provider's\nstatus lists for the model (`efforts`), or `null` for as hard as the\nagent has it by itself. It takes effect with the thread's next turn.",
+            "properties": {
+              "effort": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "thread_id": {
+                "$ref": "#/$defs/ThreadId"
+              },
+              "type": {
+                "const": "set_thread_effort",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "thread_id"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Choose the permission mode the thread keeps as its own. It applies\nat once, to a turn running now too, except bypassing permissions,\nwhich its agent takes only from its next turn on.",
+            "properties": {
+              "mode": {
+                "$ref": "#/$defs/WirePermissionMode"
+              },
+              "thread_id": {
+                "$ref": "#/$defs/ThreadId"
+              },
+              "type": {
+                "const": "set_permission_mode",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "thread_id",
+              "mode"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "WireDetailField": {
+        "description": "A detail that is picked from a list.",
+        "oneOf": [
+          {
+            "enum": [
+              "reviewers",
+              "assignees",
+              "labels",
+              "milestone"
+            ],
+            "type": "string"
+          },
+          {
+            "const": "issues",
+            "description": "The issues it closes when it merges, by closing keywords in its\ndescription.",
+            "type": "string"
+          }
+        ]
+      },
+      "WireDiffSide": {
+        "oneOf": [
+          {
+            "const": "old",
+            "description": "Before the change: a deleted line.",
+            "type": "string"
+          },
+          {
+            "const": "new",
+            "description": "After it.",
+            "type": "string"
           }
         ]
       },
@@ -715,8 +1042,119 @@ expression: json_schema()
             "const": "uncommit",
             "description": "Undo the last commit, keeping its changes.",
             "type": "string"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Put the files turn `turn` changed back as they were when it began.\nIt fails, touching nothing, when one was changed again since.",
+            "properties": {
+              "undo_turn": {
+                "properties": {
+                  "turn": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "turn"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "undo_turn"
+            ],
+            "type": "object"
           }
         ]
+      },
+      "WireGithubRepository": {
+        "description": "A repository on GitHub.",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "owner": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "owner",
+          "name"
+        ],
+        "type": "object"
+      },
+      "WireIssueRef": {
+        "description": "An issue a thread in its project's own checkout starts from\n(`create_thread`'s `issue`), as a `find_start_points` listed it.",
+        "properties": {
+          "number": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "number",
+          "title"
+        ],
+        "type": "object"
+      },
+      "WireLineRange": {
+        "description": "Lines of a pull request's diff.",
+        "properties": {
+          "end": {
+            "$ref": "#/$defs/WireLineSpot",
+            "description": "The last line."
+          },
+          "path": {
+            "type": "string"
+          },
+          "start": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WireLineSpot"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The first, when there are several."
+          }
+        },
+        "required": [
+          "path",
+          "end"
+        ],
+        "type": "object"
+      },
+      "WireLineSpot": {
+        "description": "A line by its number on one side of the diff.",
+        "properties": {
+          "line": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "side": {
+            "$ref": "#/$defs/WireDiffSide"
+          }
+        },
+        "required": [
+          "side",
+          "line"
+        ],
+        "type": "object"
+      },
+      "WireMergeMethod": {
+        "enum": [
+          "merge",
+          "squash",
+          "rebase"
+        ],
+        "type": "string"
       },
       "WireOpenTerminal": {
         "description": "What to open a terminal for.",
@@ -777,7 +1215,7 @@ expression: json_schema()
         ]
       },
       "WirePermissionMode": {
-        "description": "A permission mode a thread is switched to from oneiric: the one an\naccepted plan leaves plan mode in, or accepting edits from \"always\nallow\".",
+        "description": "A permission mode a thread keeps as its own: the one the user picked,\nthe one an accepted plan leaves plan mode in (`default` or\n`accept_edits`), or accepting edits from \"always allow\".",
         "oneOf": [
           {
             "const": "default",
@@ -788,8 +1226,565 @@ expression: json_schema()
             "const": "accept_edits",
             "description": "File edits go ahead without asking.",
             "type": "string"
+          },
+          {
+            "const": "plan",
+            "description": "The agent reads and plans, and changes nothing until its plan is\naccepted.",
+            "type": "string"
+          },
+          {
+            "const": "auto",
+            "description": "The agent decides which calls to ask about.",
+            "type": "string"
+          },
+          {
+            "const": "dont_ask",
+            "description": "What the agent's own settings do not allow is denied without\nasking.",
+            "type": "string"
+          },
+          {
+            "const": "bypass_permissions",
+            "description": "Every call goes ahead without asking.",
+            "type": "string"
           }
         ]
+      },
+      "WirePlace": {
+        "description": "Whose folder a composer's question is about.",
+        "oneOf": [
+          {
+            "description": "A thread's working folder.",
+            "properties": {
+              "in": {
+                "const": "thread",
+                "type": "string"
+              },
+              "thread_id": {
+                "$ref": "#/$defs/ThreadId"
+              }
+            },
+            "required": [
+              "in",
+              "thread_id"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A project's folder, for a thread not made yet.",
+            "properties": {
+              "in": {
+                "const": "project",
+                "type": "string"
+              },
+              "project_id": {
+                "$ref": "#/$defs/ProjectId"
+              }
+            },
+            "required": [
+              "in",
+              "project_id"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The home folder, for a thread to be in no project.",
+            "properties": {
+              "in": {
+                "const": "home",
+                "type": "string"
+              }
+            },
+            "required": [
+              "in"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "WirePullRequestAction": {
+        "description": "What a client does to a pull request, on the user's GitHub login.",
+        "oneOf": [
+          {
+            "description": "Comment `body`, in GitHub's Markdown, on its conversation. A blank\none is refused.",
+            "properties": {
+              "body": {
+                "type": "string"
+              },
+              "kind": {
+                "const": "comment",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "body"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Close it without merging, then comment `body` unless it is blank.",
+            "properties": {
+              "body": {
+                "type": "string"
+              },
+              "kind": {
+                "const": "close",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "body"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Merge it now; refused if `head_oid` (its `merging`'s) is no longer\nits newest commit.",
+            "properties": {
+              "head_oid": {
+                "type": "string"
+              },
+              "kind": {
+                "const": "merge",
+                "type": "string"
+              },
+              "method": {
+                "$ref": "#/$defs/WireMergeMethod"
+              }
+            },
+            "required": [
+              "kind",
+              "method",
+              "head_oid"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Have GitHub merge it by itself once it can.",
+            "properties": {
+              "head_oid": {
+                "type": "string"
+              },
+              "kind": {
+                "const": "merge_when_ready",
+                "type": "string"
+              },
+              "method": {
+                "$ref": "#/$defs/WireMergeMethod"
+              }
+            },
+            "required": [
+              "kind",
+              "method",
+              "head_oid"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Do not have GitHub merge it by itself after all.",
+            "properties": {
+              "kind": {
+                "const": "cancel_merge_when_ready",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Make `body` its description; refused if that is no longer `was`,\nthe one the client showed.",
+            "properties": {
+              "body": {
+                "type": "string"
+              },
+              "kind": {
+                "const": "describe",
+                "type": "string"
+              },
+              "was": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "body",
+              "was"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Add `add` to a detail and take `remove` out, each an option's `id`\n(`pull_request_options`). A milestone is one or none.",
+            "properties": {
+              "add": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "field": {
+                "$ref": "#/$defs/WireDetailField"
+              },
+              "kind": {
+                "const": "set_details",
+                "type": "string"
+              },
+              "remove": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "kind",
+              "field",
+              "add",
+              "remove"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Answer review thread `thread`. A blank one is refused.",
+            "properties": {
+              "body": {
+                "type": "string"
+              },
+              "kind": {
+                "const": "reply",
+                "type": "string"
+              },
+              "thread": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "thread",
+              "body"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Resolve review thread `thread`, or open it again.",
+            "properties": {
+              "kind": {
+                "const": "resolve",
+                "type": "string"
+              },
+              "resolved": {
+                "type": "boolean"
+              },
+              "thread": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "thread",
+              "resolved"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Comment on lines of its diff (`pull_request_changes`, as of\n`head_oid`): at once, or, with `in_review`, as part of the user's\nreview, started if there is none. At once is refused while one is.",
+            "properties": {
+              "body": {
+                "type": "string"
+              },
+              "head_oid": {
+                "type": "string"
+              },
+              "in_review": {
+                "type": "boolean"
+              },
+              "kind": {
+                "const": "comment_on_lines",
+                "type": "string"
+              },
+              "lines": {
+                "$ref": "#/$defs/WireLineRange"
+              }
+            },
+            "required": [
+              "kind",
+              "lines",
+              "body",
+              "head_oid",
+              "in_review"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Start a review with nothing in it yet.",
+            "properties": {
+              "head_oid": {
+                "type": "string"
+              },
+              "kind": {
+                "const": "start_review",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "head_oid"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Submit the user's review, or, with none started, one that says only\nthis.",
+            "properties": {
+              "body": {
+                "type": "string"
+              },
+              "event": {
+                "$ref": "#/$defs/WireReviewEvent"
+              },
+              "head_oid": {
+                "type": "string"
+              },
+              "kind": {
+                "const": "submit_review",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "event",
+              "body",
+              "head_oid"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Throw the user's unsubmitted review away, its comments too.",
+            "properties": {
+              "kind": {
+                "const": "discard_review",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Change a comment of the user's in a review thread.",
+            "properties": {
+              "body": {
+                "type": "string"
+              },
+              "comment": {
+                "type": "string"
+              },
+              "kind": {
+                "const": "edit_review_comment",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "comment",
+              "body"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "comment": {
+                "type": "string"
+              },
+              "kind": {
+                "const": "delete_review_comment",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "comment"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Mark a file it changes as viewed, or not.",
+            "properties": {
+              "kind": {
+                "const": "mark_viewed",
+                "type": "string"
+              },
+              "path": {
+                "type": "string"
+              },
+              "viewed": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "kind",
+              "path",
+              "viewed"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "WireReviewEvent": {
+        "description": "What a review says of the pull request.",
+        "enum": [
+          "approve",
+          "request_changes",
+          "comment"
+        ],
+        "type": "string"
+      },
+      "WireStartFrom": {
+        "description": "What a thread's worktree starts from (`create_thread_in_worktree`'s\n`start`).",
+        "oneOf": [
+          {
+            "description": "The project folder's current commit, on a new branch.",
+            "properties": {
+              "from": {
+                "const": "current_commit",
+                "type": "string"
+              }
+            },
+            "required": [
+              "from"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The default branch's latest commit, fetched from `origin` first,\non a new branch (the current commit when there is no `origin`).",
+            "properties": {
+              "from": {
+                "const": "default_branch",
+                "type": "string"
+              }
+            },
+            "required": [
+              "from"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The latest commit of the branch `name`, on a new branch: `origin`'s\nif it has one, fetched first, unless the local one has commits of\nits own.",
+            "properties": {
+              "from": {
+                "const": "base_branch",
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "from",
+              "name"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The existing branch `name`, checked out as it is: the local one,\nelse `origin`'s, which it then tracks.",
+            "properties": {
+              "from": {
+                "const": "branch",
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "from",
+              "name"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Open pull request `number`, whose head is `origin`'s branch\n`branch`: fetched and checked out tracking it, so a push updates\nthe pull request.",
+            "properties": {
+              "branch": {
+                "type": "string"
+              },
+              "from": {
+                "const": "pull_request",
+                "type": "string"
+              },
+              "number": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "from",
+              "number",
+              "branch"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Issue `number`, titled `title`, on a new branch named after it: from\nthe branch `base`, as `base_branch`, or as `default_branch` when it\nis left out. With `seed`, the issue (read through `gh`)\ngoes before the first message the user sends (the row's `seed`\nuntil then).",
+            "properties": {
+              "base": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "from": {
+                "const": "issue",
+                "type": "string"
+              },
+              "number": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "seed": {
+                "default": false,
+                "type": "boolean"
+              },
+              "title": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "from",
+              "number",
+              "title"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "WireStartKind": {
+        "description": "What a `find_start_points` lists.",
+        "enum": [
+          "branch",
+          "pull_request",
+          "issue"
+        ],
+        "type": "string"
+      },
+      "WireUserMessage": {
+        "description": "A message of the user's. It has words or attachments, or both.",
+        "properties": {
+          "attachments": {
+            "items": {
+              "$ref": "#/$defs/WireAttachment"
+            },
+            "type": "array"
+          },
+          "text": {
+            "default": "",
+            "type": "string"
+          }
+        },
+        "type": "object"
       }
     },
     "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -896,7 +1891,7 @@ expression: json_schema()
         "type": "object"
       },
       {
-        "description": "Check every provider's setup again: find its program, read its\nversion and ask it about its sign-in. Watching clients get the\nresult as it changes (first with `checking: true`). Nothing else\nreplies.",
+        "description": "Check every provider's setup again: find its program, read its\nversion and ask it about its sign-in; `gh` and `git` too, as\n`refresh_pull_requests` does. Watching clients get the result as it\nchanges (first with `checking: true`). Nothing else replies.",
         "properties": {
           "type": {
             "const": "check_providers",
@@ -905,6 +1900,140 @@ expression: json_schema()
         },
         "required": [
           "type"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "Send GitHub as the daemon sees it through the user's `gh` (whether\nit is installed and signed in, and every thread's pull request; the\nuser's `git` too) now and whenever it changes (`github`). The\ndaemon reads the pull requests, in one query for every thread, only\nwhile some client watches: when the first does, then every minute.\nSending it again sends it again.",
+        "properties": {
+          "type": {
+            "const": "watch_github",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "Check `gh` and `git` and read every thread's pull request again\nnow, for a client's refresh. Watching clients get the result as it\nchanges (first with `checking: true`). The pull requests this\nclient follows (`watch_pull_requests`) are read again too. Nothing\nelse replies.",
+        "properties": {
+          "type": {
+            "const": "refresh_pull_requests",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "Follow thread `thread_id`'s Pull requests panel: the pull requests\nopened from the branches it works on (`pull_requests`), and, with\n`number`, that pull request in full (`pull_request`). Read\nthrough the user's `gh` at once, then every minute while followed,\nand at once on `refresh_pull_requests`. One thread at a time:\nanother replaces it, and a new `number` (or none) with the same\nthread changes only the pull request followed; `null` stops. With\n`changes`, that pull request's diffs come too\n(`pull_request_changes`): at once, when its commits change, and on\n`refresh_pull_requests`.",
+        "properties": {
+          "changes": {
+            "type": "boolean"
+          },
+          "number": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "thread_id": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/ThreadId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "type": {
+            "const": "watch_pull_requests",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "Read what detail `field` of pull request `number` of `repository`,\nthread `thread_id`'s, can be set to. The reply is\n`pull_request_options`, or `rejected` or `failed` as\n`act_on_pull_request`'s.",
+        "properties": {
+          "field": {
+            "$ref": "#/$defs/WireDetailField"
+          },
+          "number": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "repository": {
+            "$ref": "#/$defs/WireGithubRepository"
+          },
+          "request_id": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "thread_id": {
+            "$ref": "#/$defs/ThreadId"
+          },
+          "type": {
+            "const": "read_pull_request_options",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "request_id",
+          "thread_id",
+          "repository",
+          "number",
+          "field"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "Do `action` to pull request `number` of `repository`, the one\nthread `thread_id`'s branches are pushed to, through the user's own\n`gh`.\nDone on GitHub at once and not logged (ADR 0023). The reply is\n`accepted` once GitHub has done it, `rejected` (a blank comment, a\nthread whose branches are not on GitHub, or by now go to another\nrepository) or `failed` (GitHub\nrefused, or `gh` could not ask it, in its own words); the pull\nrequests are read again either way. It goes on if the client goes\naway: one that lost its connection reads the pull request to see\nwhat became of it.",
+        "properties": {
+          "action": {
+            "$ref": "#/$defs/WirePullRequestAction"
+          },
+          "number": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "repository": {
+            "$ref": "#/$defs/WireGithubRepository"
+          },
+          "request_id": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "thread_id": {
+            "$ref": "#/$defs/ThreadId"
+          },
+          "type": {
+            "const": "act_on_pull_request",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "request_id",
+          "thread_id",
+          "repository",
+          "number",
+          "action"
         ],
         "type": "object"
       },
@@ -1411,6 +2540,114 @@ expression: json_schema()
           "thread_id"
         ],
         "type": "object"
+      },
+      {
+        "description": "List what a thread in project `project_id` can start its worktree\nfrom (ADR 0022): its branches, or its open pull requests or issues\non GitHub (through the user's `gh`), whose names or titles match\n`query` (all, when empty), at most 20. The reply is\n`start_points` (with `no_repository` when the project's folder has\nnone), `rejected` (no such project) or `failed` (git or `gh` could\nnot list them: not on GitHub, not signed in, …, in `reason`). Each reply answers its own request; a\nclient typing a search keeps only the latest's.",
+        "properties": {
+          "kind": {
+            "$ref": "#/$defs/WireStartKind"
+          },
+          "project_id": {
+            "$ref": "#/$defs/ProjectId"
+          },
+          "query": {
+            "default": "",
+            "type": "string"
+          },
+          "request_id": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": {
+            "const": "find_start_points",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "request_id",
+          "project_id",
+          "kind"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "Find files and folders in `place`'s folder to attach or mention\n(ADR 0025): those git keeps, or all but hidden ones where there is\nno repository, whose path matches `query` (each of its words, in\nany case), best first, at most 50. The reply is `files`, `rejected`\n(no such thread or project) or `failed`.",
+        "properties": {
+          "place": {
+            "$ref": "#/$defs/WirePlace"
+          },
+          "query": {
+            "default": "",
+            "type": "string"
+          },
+          "request_id": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": {
+            "const": "find_files",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "request_id",
+          "place"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "List the commands and skills a message in `place` can start with,\nas its agent offers them there. It may take seconds: the agent is\nasked, unless it was a moment ago. The reply is `slash_commands`,\n`rejected` (no such thread or project) or `failed` (the agent could\nnot say).",
+        "properties": {
+          "place": {
+            "$ref": "#/$defs/WirePlace"
+          },
+          "request_id": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": {
+            "const": "list_slash_commands",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "request_id",
+          "place"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "Keep an image the user pasted, so it can be attached: `data` is its\nbytes in base64, at most 10 MB of them, of `media_type`\n(`image/png`, `image/jpeg`, `image/gif` or `image/webp`). The reply\nis `image_saved`, `rejected` (not such an image, or too large) or\n`failed`.",
+        "properties": {
+          "data": {
+            "type": "string"
+          },
+          "media_type": {
+            "type": "string"
+          },
+          "request_id": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": {
+            "const": "save_image",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "request_id",
+          "media_type",
+          "data"
+        ],
+        "type": "object"
       }
     ],
     "title": "ClientMessage"
@@ -1471,7 +2708,7 @@ expression: json_schema()
           },
           "model": {
             "default": null,
-            "description": "The model new threads start with, by the name claude gives it\n(opus, sonnet). Unset, claude picks its own default (your own Claude\nsettings may choose it). Applies the next time a thread's claude\nstarts.",
+            "description": "The model new threads start with, by the name claude gives it\n(opus, sonnet). Unset, claude picks its own default (your own Claude\nsettings may choose it). Applies with a thread's next message,\nunless the thread has a model of its own.",
             "title": "Default model",
             "type": [
               "string",
@@ -1496,6 +2733,29 @@ expression: json_schema()
             "default": "default",
             "description": "Which tool calls need your approval. Applies the next time a\nthread's claude starts (a new thread, or one resumed after it was\nidle), until threads keep a mode of their own.",
             "title": "Default permission mode",
+            "x-oneiric-scope": "user"
+          }
+        },
+        "type": "object"
+      },
+      "GitSettings": {
+        "properties": {
+          "confirmDefaultBranchCommit": {
+            "default": true,
+            "description": "Ask before the git button commits to the default branch in a\nproject's own folder.",
+            "title": "Confirm before committing to the default branch",
+            "type": "boolean",
+            "x-oneiric-scope": "user"
+          },
+          "setupScript": {
+            "default": null,
+            "description": "A command, such as pnpm install, run in each new worktree once its\n.worktreeinclude files are copied in. Messages wait until it ends.",
+            "title": "Setup script",
+            "type": [
+              "string",
+              "null"
+            ],
+            "x-oneiric-control": "command",
             "x-oneiric-scope": "user"
           }
         },
@@ -1603,6 +2863,14 @@ expression: json_schema()
       "Settings": {
         "description": "Every setting, as all layers add up to.",
         "properties": {
+          "git": {
+            "$ref": "#/$defs/GitSettings",
+            "default": {
+              "confirmDefaultBranchCommit": true,
+              "setupScript": null
+            },
+            "description": "Git: threads' worktrees and the git button."
+          },
           "log": {
             "$ref": "#/$defs/LogSettings",
             "default": {
@@ -1750,6 +3018,254 @@ expression: json_schema()
         "format": "uint64",
         "minimum": 0,
         "type": "integer"
+      },
+      "WireActivity": {
+        "description": "One item of a pull request's timeline. Each carries who and when, if\nGitHub says (`at_ms` in milliseconds since the Unix epoch).",
+        "oneOf": [
+          {
+            "properties": {
+              "at_ms": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "author": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "body": {
+                "description": "In GitHub's Markdown.",
+                "type": "string"
+              },
+              "kind": {
+                "const": "comment",
+                "type": "string"
+              },
+              "url": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "body",
+              "url"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "at_ms": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "author": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "body": {
+                "description": "In GitHub's Markdown; empty when it says nothing beyond its\nverdict.",
+                "type": "string"
+              },
+              "comments": {
+                "description": "How many inline comments it has.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "kind": {
+                "const": "review",
+                "type": "string"
+              },
+              "threads": {
+                "description": "The threads it started, by their ids.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "url": {
+                "type": "string"
+              },
+              "verdict": {
+                "$ref": "#/$defs/WireVerdict"
+              }
+            },
+            "required": [
+              "kind",
+              "verdict",
+              "body",
+              "comments",
+              "url"
+            ],
+            "type": "object"
+          },
+          {
+            "$ref": "#/$defs/WirePullRequestCommit",
+            "properties": {
+              "kind": {
+                "const": "commit",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "actor": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "at_ms": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "kind": {
+                "const": "review_requested",
+                "type": "string"
+              },
+              "reviewer": {
+                "description": "A login or a team's name.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "actor": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "at_ms": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "kind": {
+                "const": "ready_for_review",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "actor": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "at_ms": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "into": {
+                "description": "The branch it merged into.",
+                "type": "string"
+              },
+              "kind": {
+                "const": "merged",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "into"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "actor": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "at_ms": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "kind": {
+                "const": "closed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "actor": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "at_ms": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "kind": {
+                "const": "reopened",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          }
+        ]
       },
       "WireAlwaysAllow": {
         "description": "What \"always allow\" grants for a request, as the agent suggests it.",
@@ -1945,6 +3461,91 @@ expression: json_schema()
             },
             "required": [
               "plan_sent_back"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "WireAttachment": {
+        "description": "Something the user attached to a message.",
+        "oneOf": [
+          {
+            "description": "A file or folder on the daemon's machine: an absolute path, or one\nrelative to the thread's working folder. The agent gets its\ncontents (a folder's: what is in it).",
+            "properties": {
+              "kind": {
+                "const": "file",
+                "type": "string"
+              },
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "path"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "An image on the daemon's machine (an absolute path: a picked\nfile's, or an `image_saved`'s), which the agent sees.",
+            "properties": {
+              "kind": {
+                "const": "image",
+                "type": "string"
+              },
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "path"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Issue `number` of the project's GitHub repository, read through\n`gh` when the message is sent.",
+            "properties": {
+              "kind": {
+                "const": "issue",
+                "type": "string"
+              },
+              "number": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "title": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "number",
+              "title"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Pull request `number` of the project's GitHub repository, read as\nan issue is.",
+            "properties": {
+              "kind": {
+                "const": "pull_request",
+                "type": "string"
+              },
+              "number": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "title": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "number",
+              "title"
             ],
             "type": "object"
           }
@@ -2236,6 +3837,82 @@ expression: json_schema()
           }
         ]
       },
+      "WireCheck": {
+        "description": "One check of the head commit: a check run or a commit status.",
+        "properties": {
+          "group": {
+            "description": "The workflow or app it belongs to, if known.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "state": {
+            "$ref": "#/$defs/WireCheckState"
+          },
+          "url": {
+            "description": "Where its details are.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "name",
+          "state"
+        ],
+        "type": "object"
+      },
+      "WireCheckState": {
+        "oneOf": [
+          {
+            "enum": [
+              "passed",
+              "failed",
+              "skipped",
+              "neutral",
+              "cancelled"
+            ],
+            "type": "string"
+          },
+          {
+            "const": "pending",
+            "description": "Queued, running or expected.",
+            "type": "string"
+          }
+        ]
+      },
+      "WireChecks": {
+        "description": "The head commit's checks and statuses, rolled up.",
+        "enum": [
+          "passing",
+          "failing",
+          "pending"
+        ],
+        "type": "string"
+      },
+      "WireCommandOrigin": {
+        "description": "Where a [`WireSlashCommand`] comes from.",
+        "oneOf": [
+          {
+            "enum": [
+              "project",
+              "user",
+              "built_in"
+            ],
+            "type": "string"
+          },
+          {
+            "const": "synced",
+            "description": "Synced from the user's account with the agent's maker.",
+            "type": "string"
+          }
+        ]
+      },
       "WireCommit": {
         "description": "A commit, as the Changes panel names it.",
         "properties": {
@@ -2303,6 +3980,180 @@ expression: json_schema()
               "name"
             ],
             "type": "object"
+          }
+        ]
+      },
+      "WireContextUse": {
+        "description": "How much of a model's context a conversation takes.",
+        "properties": {
+          "tokens": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "window": {
+            "description": "How many tokens the context holds.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "tokens",
+          "window"
+        ],
+        "type": "object"
+      },
+      "WireDetailOption": {
+        "properties": {
+          "chosen": {
+            "description": "It is set now.",
+            "type": "boolean"
+          },
+          "color": {
+            "description": "A label's colour: six hex digits, no `#`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "detail": {
+            "description": "A person's name, a label's description, an issue's number.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "description": "What `set_details` names.",
+            "type": "string"
+          },
+          "name": {
+            "description": "A login, a team's or label's name, a title.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "chosen"
+        ],
+        "type": "object"
+      },
+      "WireDetailOptions": {
+        "description": "What a detail of a pull request can be set to.",
+        "properties": {
+          "more": {
+            "description": "The repository has more than are listed.",
+            "type": "boolean"
+          },
+          "options": {
+            "description": "Those set now first.",
+            "items": {
+              "$ref": "#/$defs/WireDetailOption"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "options",
+          "more"
+        ],
+        "type": "object"
+      },
+      "WireDiffHunk": {
+        "description": "A run of changed lines and the lines around them.",
+        "properties": {
+          "context": {
+            "description": "What git says the lines are in (\"fn main() {\"); empty when it says\nnothing.",
+            "type": "string"
+          },
+          "lines": {
+            "items": {
+              "$ref": "#/$defs/WireDiffLine"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "context",
+          "lines"
+        ],
+        "type": "object"
+      },
+      "WireDiffHunk2": {
+        "description": "Lines of a file a change touched.",
+        "properties": {
+          "lines": {
+            "description": "Its lines, each starting with ` ` (kept), `-` (removed) or `+`\n(added).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "new_start": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "old_start": {
+            "description": "The number of its first line before the change, and after it.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "old_start",
+          "new_start",
+          "lines"
+        ],
+        "type": "object"
+      },
+      "WireDiffLine": {
+        "properties": {
+          "kind": {
+            "$ref": "#/$defs/WireLineKind"
+          },
+          "new": {
+            "description": "Its number after the change; left out for one deleted.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "old": {
+            "description": "Its number before the change; left out for one added.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "text"
+        ],
+        "type": "object"
+      },
+      "WireDiffSide": {
+        "oneOf": [
+          {
+            "const": "old",
+            "description": "Before the change: a deleted line.",
+            "type": "string"
+          },
+          {
+            "const": "new",
+            "description": "After it.",
+            "type": "string"
           }
         ]
       },
@@ -2529,6 +4380,13 @@ expression: json_schema()
             "description": "The text it puts there, shortened.",
             "type": "string"
           },
+          "hunks": {
+            "description": "Where in the file it went, once known: its lines with a few around\nthem, to show in place of `removed` and `added`. Left out for a new\nfile, and for a change too long to send so.",
+            "items": {
+              "$ref": "#/$defs/WireDiffHunk2"
+            },
+            "type": "array"
+          },
           "lines_added": {
             "format": "uint32",
             "minimum": 0,
@@ -2552,6 +4410,35 @@ expression: json_schema()
         ],
         "type": "object"
       },
+      "WireFileDiff": {
+        "properties": {
+          "file": {
+            "$ref": "#/$defs/WireChangedFile"
+          },
+          "hunks": {
+            "items": {
+              "$ref": "#/$defs/WireDiffHunk"
+            },
+            "type": "array"
+          },
+          "missing": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WireNoDiff"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Why there are no hunks, when lines changed or may have."
+          }
+        },
+        "required": [
+          "file",
+          "hunks"
+        ],
+        "type": "object"
+      },
       "WireFoundBy": {
         "description": "How the program was found.",
         "oneOf": [
@@ -2569,6 +4456,138 @@ expression: json_schema()
             "const": "install_folder",
             "description": "Where the provider's own installer puts it (Claude's:\n`~/.local/bin`).",
             "type": "string"
+          }
+        ]
+      },
+      "WireFoundFile": {
+        "description": "A file or folder a `find_files` found.",
+        "properties": {
+          "folder": {
+            "description": "Left out when false.",
+            "type": "boolean"
+          },
+          "path": {
+            "description": "Relative to the folder searched, with `/` separators.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "type": "object"
+      },
+      "WireGhCli": {
+        "description": "The user's `gh`, as last checked.",
+        "oneOf": [
+          {
+            "description": "Not checked yet.",
+            "properties": {
+              "state": {
+                "const": "unchecked",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "No `gh` on the daemon's `PATH`, and why, for people.",
+            "properties": {
+              "reason": {
+                "type": "string"
+              },
+              "state": {
+                "const": "missing",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state",
+              "reason"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Found, at this absolute path.",
+            "properties": {
+              "path": {
+                "type": "string"
+              },
+              "sign_in": {
+                "$ref": "#/$defs/WireGhSignIn"
+              },
+              "state": {
+                "const": "found",
+                "type": "string"
+              },
+              "version": {
+                "description": "As `gh --version` says it; `null` if it could not be read.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "state",
+              "path",
+              "sign_in"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "WireGhSignIn": {
+        "description": "What `gh auth status` says about github.com. oneiric never signs in\nitself nor reads `gh`'s token: the user runs `gh auth login`.",
+        "oneOf": [
+          {
+            "description": "Signed in as this account.",
+            "properties": {
+              "login": {
+                "type": "string"
+              },
+              "state": {
+                "const": "signed_in",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state",
+              "login"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "No account for github.com, or its token no longer works.",
+            "properties": {
+              "state": {
+                "const": "signed_out",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Asking failed, and why, for people.",
+            "properties": {
+              "reason": {
+                "type": "string"
+              },
+              "state": {
+                "const": "failed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state",
+              "reason"
+            ],
+            "type": "object"
           }
         ]
       },
@@ -2604,6 +4623,88 @@ expression: json_schema()
             "const": "uncommit",
             "description": "Undo the last commit, keeping its changes.",
             "type": "string"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Put the files turn `turn` changed back as they were when it began.\nIt fails, touching nothing, when one was changed again since.",
+            "properties": {
+              "undo_turn": {
+                "properties": {
+                  "turn": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "turn"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "undo_turn"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "WireGitProgram": {
+        "description": "The user's `git`, as the daemon last checked it: found on its `PATH`\nand its version, for the settings window's Source Control section. The\ndaemon checks it with `gh` (sent in [`crate::github::WireGithub`]).",
+        "oneOf": [
+          {
+            "description": "Not checked yet.",
+            "properties": {
+              "state": {
+                "const": "unchecked",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "No `git` on the daemon's `PATH`, and why, for people.",
+            "properties": {
+              "reason": {
+                "type": "string"
+              },
+              "state": {
+                "const": "missing",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state",
+              "reason"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Found, at this absolute path.",
+            "properties": {
+              "path": {
+                "type": "string"
+              },
+              "state": {
+                "const": "found",
+                "type": "string"
+              },
+              "version": {
+                "description": "As `git --version` says it after \"git version\"\n(`2.47.1.windows.1`); `null` if it could not be read.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "state",
+              "path"
+            ],
+            "type": "object"
           }
         ]
       },
@@ -2862,8 +4963,105 @@ expression: json_schema()
               "subject"
             ],
             "type": "object"
+          },
+          {
+            "description": "`files` files were put back as they were before the turn.",
+            "properties": {
+              "files": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "step": {
+                "const": "turn_undone",
+                "type": "string"
+              }
+            },
+            "required": [
+              "step",
+              "files"
+            ],
+            "type": "object"
           }
         ]
+      },
+      "WireGithub": {
+        "description": "GitHub as last read: `gh`'s setup and every thread's pull request.",
+        "properties": {
+          "checked_at_ms": {
+            "description": "When `gh` was last checked, in milliseconds since the Unix epoch;\n`null` before the first check has ended.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "checking": {
+            "description": "A check a client waits for is running (the first, or one asked\nfor); the rest is what the last one found. The minute's rounds do\nnot set it.",
+            "type": "boolean"
+          },
+          "cli": {
+            "$ref": "#/$defs/WireGhCli"
+          },
+          "git": {
+            "$ref": "#/$defs/WireGitProgram",
+            "default": {
+              "state": "unchecked"
+            },
+            "description": "The user's `git`, checked whenever `gh` is; `unchecked` from a\ndaemon that does not send it."
+          },
+          "problem": {
+            "description": "Why the last read of the pull requests failed, for people.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "pull_requests": {
+            "description": "The pull request of each thread whose branch has one, by thread;\na thread left out has none (or its branch is not on GitHub).",
+            "items": {
+              "$ref": "#/$defs/WireThreadPullRequest"
+            },
+            "type": "array"
+          },
+          "read_at_ms": {
+            "description": "When the pull requests were last read, in milliseconds since the\nUnix epoch; `null` before they have been.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "stale": {
+            "description": "The last read of the pull requests failed: they are as read at\n`read_at_ms`, and `problem` says why.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "checking",
+          "cli",
+          "pull_requests",
+          "stale"
+        ],
+        "type": "object"
+      },
+      "WireGithubRepository": {
+        "description": "A repository on GitHub.",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "owner": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "owner",
+          "name"
+        ],
+        "type": "object"
       },
       "WireHistoryCommit": {
         "description": "One commit of the history.",
@@ -2895,6 +5093,69 @@ expression: json_schema()
           "subject",
           "author",
           "committed_at_ms"
+        ],
+        "type": "object"
+      },
+      "WireIssueRef": {
+        "properties": {
+          "number": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "title": {
+            "description": "Empty while GitHub has not linked it.",
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "number",
+          "title",
+          "url"
+        ],
+        "type": "object"
+      },
+      "WireLabel": {
+        "properties": {
+          "color": {
+            "description": "Its colour: six hex digits, no `#`.",
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "color"
+        ],
+        "type": "object"
+      },
+      "WireLineKind": {
+        "enum": [
+          "context",
+          "added",
+          "deleted"
+        ],
+        "type": "string"
+      },
+      "WireListedPullRequest": {
+        "description": "A pull request of the thread's.",
+        "properties": {
+          "checked_out": {
+            "description": "Its branch is the one checked out where the thread works.",
+            "type": "boolean"
+          },
+          "pull_request": {
+            "$ref": "#/$defs/WirePullRequestSummary"
+          }
+        },
+        "required": [
+          "checked_out",
+          "pull_request"
         ],
         "type": "object"
       },
@@ -2941,6 +5202,202 @@ expression: json_schema()
         ],
         "type": "object"
       },
+      "WireMergeBlock": {
+        "description": "Why a pull request should not or cannot be merged now.",
+        "oneOf": [
+          {
+            "description": "The user may not write to its repository.",
+            "properties": {
+              "reason": {
+                "const": "not_permitted",
+                "type": "string"
+              }
+            },
+            "required": [
+              "reason"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "reason": {
+                "const": "draft",
+                "type": "string"
+              }
+            },
+            "required": [
+              "reason"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Pull request `number`, which it is based on, should merge first:\nmerged before it, this one goes into that one's branch. With\n`mergeable`, GitHub lets it all the same.",
+            "properties": {
+              "mergeable": {
+                "type": "boolean"
+              },
+              "number": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "reason": {
+                "const": "stacked_on",
+                "type": "string"
+              }
+            },
+            "required": [
+              "reason",
+              "number",
+              "mergeable"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "reason": {
+                "const": "conflicts",
+                "type": "string"
+              }
+            },
+            "required": [
+              "reason"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Its branch must be brought up to date with its base first.",
+            "properties": {
+              "reason": {
+                "const": "behind",
+                "type": "string"
+              }
+            },
+            "required": [
+              "reason"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Its repository's rules (reviews, checks) are not met.",
+            "properties": {
+              "reason": {
+                "const": "requirements",
+                "type": "string"
+              }
+            },
+            "required": [
+              "reason"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "GitHub has not worked it out yet; the daemon asks again soon.",
+            "properties": {
+              "reason": {
+                "const": "checking",
+                "type": "string"
+              }
+            },
+            "required": [
+              "reason"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "It is merged already.",
+            "properties": {
+              "reason": {
+                "const": "merged",
+                "type": "string"
+              }
+            },
+            "required": [
+              "reason"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "It is closed.",
+            "properties": {
+              "reason": {
+                "const": "closed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "reason"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "WireMergeMethod": {
+        "enum": [
+          "merge",
+          "squash",
+          "rebase"
+        ],
+        "type": "string"
+      },
+      "WireMergeWhenReady": {
+        "description": "Whether GitHub merges a pull request by itself once it can\n(auto-merge).",
+        "oneOf": [
+          {
+            "enum": [
+              "on",
+              "off"
+            ],
+            "type": "string"
+          },
+          {
+            "const": "not_allowed",
+            "description": "Its repository does not allow it.",
+            "type": "string"
+          },
+          {
+            "const": "unavailable",
+            "description": "There is nothing to wait for, or the user may not ask for it.",
+            "type": "string"
+          }
+        ]
+      },
+      "WireMerging": {
+        "description": "How a pull request may be merged.",
+        "properties": {
+          "blocked": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WireMergeBlock"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Why it cannot be merged now; left out when it can."
+          },
+          "head_oid": {
+            "description": "Its newest commit: what a merge names, so one pushed since the\nclient read it is not merged unseen.",
+            "type": "string"
+          },
+          "methods": {
+            "description": "The methods its repository allows, the user's own default first.",
+            "items": {
+              "$ref": "#/$defs/WireMergeMethod"
+            },
+            "type": "array"
+          },
+          "when_ready": {
+            "$ref": "#/$defs/WireMergeWhenReady"
+          }
+        },
+        "required": [
+          "head_oid",
+          "methods",
+          "when_ready"
+        ],
+        "type": "object"
+      },
       "WireMissing": {
         "description": "Why no program can be run.",
         "oneOf": [
@@ -2981,6 +5438,13 @@ expression: json_schema()
               "null"
             ]
           },
+          "efforts": {
+            "description": "How hard it can be told to think, least first (`low` to `max`), as\n`set_thread_effort` takes it; left out when it takes no level.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "label": {
             "description": "What the program calls it, for people (`Opus`).",
             "type": "string"
@@ -2996,8 +5460,23 @@ expression: json_schema()
         ],
         "type": "object"
       },
+      "WireNoDiff": {
+        "description": "Why a file's diff is not there.",
+        "oneOf": [
+          {
+            "const": "no_lines",
+            "description": "It is binary, or empty.",
+            "type": "string"
+          },
+          {
+            "const": "too_large",
+            "description": "It is too large; GitHub's page may show it.",
+            "type": "string"
+          }
+        ]
+      },
       "WirePermissionMode": {
-        "description": "A permission mode a thread is switched to from oneiric: the one an\naccepted plan leaves plan mode in, or accepting edits from \"always\nallow\".",
+        "description": "A permission mode a thread keeps as its own: the one the user picked,\nthe one an accepted plan leaves plan mode in (`default` or\n`accept_edits`), or accepting edits from \"always allow\".",
         "oneOf": [
           {
             "const": "default",
@@ -3007,6 +5486,26 @@ expression: json_schema()
           {
             "const": "accept_edits",
             "description": "File edits go ahead without asking.",
+            "type": "string"
+          },
+          {
+            "const": "plan",
+            "description": "The agent reads and plans, and changes nothing until its plan is\naccepted.",
+            "type": "string"
+          },
+          {
+            "const": "auto",
+            "description": "The agent decides which calls to ask about.",
+            "type": "string"
+          },
+          {
+            "const": "dont_ask",
+            "description": "What the agent's own settings do not allow is denied without\nasking.",
+            "type": "string"
+          },
+          {
+            "const": "bypass_permissions",
+            "description": "Every call goes ahead without asking.",
             "type": "string"
           }
         ]
@@ -3170,6 +5669,605 @@ expression: json_schema()
         ],
         "type": "object"
       },
+      "WirePullRequest": {
+        "description": "The pull request of a branch: its open one, else its latest.",
+        "properties": {
+          "base_branch": {
+            "description": "The branch it would merge into.",
+            "type": "string"
+          },
+          "checks": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WireChecks"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What its head commit's checks add up to; left out with no checks."
+          },
+          "head_branch": {
+            "description": "Its branch, as named on GitHub.",
+            "type": "string"
+          },
+          "number": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "review": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WireReviewDecision"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What its reviews add up to; left out when its repository asks for\nnone."
+          },
+          "state": {
+            "$ref": "#/$defs/WirePullRequestState"
+          },
+          "title": {
+            "type": "string"
+          },
+          "url": {
+            "description": "Its page on GitHub.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "number",
+          "title",
+          "url",
+          "state",
+          "base_branch",
+          "head_branch"
+        ],
+        "type": "object"
+      },
+      "WirePullRequestChanges": {
+        "description": "What a pull request changes, line by line, to a client that asks for it\n(`watch_pull_requests` with `changes`).",
+        "properties": {
+          "files": {
+            "description": "The first three hundred.",
+            "items": {
+              "$ref": "#/$defs/WireFileDiff"
+            },
+            "type": "array"
+          },
+          "head_oid": {
+            "description": "The commit it is as of, which a comment on its lines names.",
+            "type": "string"
+          },
+          "more": {
+            "description": "It may change more files than are listed.",
+            "type": "boolean"
+          },
+          "problem": {
+            "description": "The last read failed, and why, for people; the rest is as read\nbefore.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "viewed": {
+            "description": "Those of them the user has marked as viewed, by path, when there are\nmore than the pull request itself lists; for those it lists, its\nown `viewed` is newer.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "head_oid",
+          "files",
+          "more",
+          "viewed"
+        ],
+        "type": "object"
+      },
+      "WirePullRequestCommit": {
+        "description": "A commit of a pull request.",
+        "properties": {
+          "at_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "author": {
+            "description": "The author's login, else the name in the commit.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "headline": {
+            "type": "string"
+          },
+          "oid": {
+            "type": "string"
+          },
+          "short_oid": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "oid",
+          "short_oid",
+          "headline"
+        ],
+        "type": "object"
+      },
+      "WirePullRequestList": {
+        "description": "A thread's pull requests, as the panel lists them: those opened from\nthe branches it works on. For a thread with its own worktree these are\nall the branches checked out there so far; for one in its project's\nfolder, which other threads share, the branch checked out now.",
+        "properties": {
+          "problem": {
+            "description": "The last read failed, and why, for people; the list is as read at\n`read_at_ms`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "pull_requests": {
+            "description": "Newest first, open, merged and closed alike.",
+            "items": {
+              "$ref": "#/$defs/WireListedPullRequest"
+            },
+            "type": "array"
+          },
+          "read_at_ms": {
+            "description": "When they were last read, in milliseconds since the Unix epoch;\n`null` before they have been.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "repository": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WireGithubRepository"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The GitHub repository its branches are pushed to; left out when\nthey are not (no project, no git, no remote on github.com, a\ndetached head), and then the list is empty."
+          }
+        },
+        "required": [
+          "pull_requests"
+        ],
+        "type": "object"
+      },
+      "WirePullRequestOverview": {
+        "description": "A pull request in full.",
+        "properties": {
+          "activity": {
+            "description": "Its timeline, oldest first: the newest hundred items.",
+            "items": {
+              "$ref": "#/$defs/WireActivity"
+            },
+            "type": "array"
+          },
+          "additions": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "assignees": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "author": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "base_branch": {
+            "type": "string"
+          },
+          "body": {
+            "description": "Its description, in GitHub's Markdown.",
+            "type": "string"
+          },
+          "can_edit": {
+            "description": "The user may change its description and what it closes.",
+            "type": "boolean"
+          },
+          "can_triage": {
+            "description": "The user may change its people, labels and milestone.",
+            "type": "boolean"
+          },
+          "changed_files": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "check_runs": {
+            "items": {
+              "$ref": "#/$defs/WireCheck"
+            },
+            "type": "array"
+          },
+          "checks": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WireChecks"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Its head commit's checks, rolled up; left out with no checks."
+          },
+          "closing_issues": {
+            "description": "The issues it closes when it merges, those its description names\nbefore GitHub has linked them among them.",
+            "items": {
+              "$ref": "#/$defs/WireIssueRef"
+            },
+            "type": "array"
+          },
+          "closing_waits_for": {
+            "description": "The branch it must be based on before all of those are closed, when\nthat is not the one it is based on.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "comments": {
+            "description": "How many comments it has, its reviews' included, as GitHub counts\nthem.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "commit_log": {
+            "description": "Its commits, oldest first: the newest hundred.",
+            "items": {
+              "$ref": "#/$defs/WirePullRequestCommit"
+            },
+            "type": "array"
+          },
+          "commits": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "created_at_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "deletions": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "earlier_activity": {
+            "description": "Older timeline items were left out (GitHub's page shows them).",
+            "type": "boolean"
+          },
+          "files": {
+            "description": "The files it changes against its base: the first hundred.",
+            "items": {
+              "$ref": "#/$defs/WireChangedFile"
+            },
+            "type": "array"
+          },
+          "head_branch": {
+            "type": "string"
+          },
+          "labels": {
+            "items": {
+              "$ref": "#/$defs/WireLabel"
+            },
+            "type": "array"
+          },
+          "mergeable": {
+            "description": "Whether it merges into its base cleanly; left out while GitHub\nworks it out, and once it is merged or closed.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "merging": {
+            "$ref": "#/$defs/WireMerging"
+          },
+          "milestone": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "number": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "own": {
+            "description": "It is the user's own, which GitHub lets nobody approve themselves.",
+            "type": "boolean"
+          },
+          "pending_review": {
+            "description": "How many comments the user's review holds, while one is started and\nnot submitted; only they see it.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "repository": {
+            "$ref": "#/$defs/WireGithubRepository",
+            "description": "The repository it is in, which an action on it names."
+          },
+          "review": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WireReviewDecision"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "reviewers": {
+            "description": "Who reviewed it (each one's latest verdict), then who is asked to.",
+            "items": {
+              "$ref": "#/$defs/WireReviewer"
+            },
+            "type": "array"
+          },
+          "stack": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WirePullRequestStack"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The stack it sits in, while it is open and not alone."
+          },
+          "state": {
+            "$ref": "#/$defs/WirePullRequestState"
+          },
+          "threads": {
+            "description": "Its review threads: the first hundred, the user's own unsubmitted\nones too.",
+            "items": {
+              "$ref": "#/$defs/WireReviewThread"
+            },
+            "type": "array"
+          },
+          "title": {
+            "type": "string"
+          },
+          "unresolved_from": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "unresolved_threads": {
+            "description": "How many of those others see are not resolved, and the logins that\nstarted them, each once.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "url": {
+            "type": "string"
+          },
+          "viewed": {
+            "description": "Those of them the user has marked as viewed since they last\nchanged.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "repository",
+          "number",
+          "title",
+          "url",
+          "state",
+          "additions",
+          "deletions",
+          "changed_files",
+          "commits",
+          "comments",
+          "base_branch",
+          "head_branch",
+          "merging",
+          "can_edit",
+          "can_triage",
+          "own",
+          "threads",
+          "unresolved_threads",
+          "unresolved_from",
+          "reviewers",
+          "assignees",
+          "labels",
+          "closing_issues",
+          "body",
+          "check_runs",
+          "commit_log",
+          "files",
+          "viewed",
+          "activity",
+          "earlier_activity"
+        ],
+        "type": "object"
+      },
+      "WirePullRequestStack": {
+        "description": "Open pull requests, each merging into the branch of the one before.",
+        "properties": {
+          "base": {
+            "description": "The branch the lowest merges into.",
+            "type": "string"
+          },
+          "pull_requests": {
+            "description": "From the lowest up, the pull request the stack is for among them.",
+            "items": {
+              "$ref": "#/$defs/WireStackedPullRequest"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "base",
+          "pull_requests"
+        ],
+        "type": "object"
+      },
+      "WirePullRequestState": {
+        "oneOf": [
+          {
+            "enum": [
+              "open",
+              "merged",
+              "closed"
+            ],
+            "type": "string"
+          },
+          {
+            "const": "draft",
+            "description": "Open, as a draft.",
+            "type": "string"
+          }
+        ]
+      },
+      "WirePullRequestSummary": {
+        "description": "A pull request as a list row shows it.",
+        "properties": {
+          "author": {
+            "description": "Its author's login; left out for a deleted account.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "base_branch": {
+            "type": "string"
+          },
+          "checks": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WireChecks"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "comments": {
+            "description": "How many comments its conversation has.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "created_at_ms": {
+            "description": "When it was opened, in milliseconds since the Unix epoch.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "failing_checks": {
+            "description": "How many of its head commit's checks failed.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "head_branch": {
+            "type": "string"
+          },
+          "number": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "review": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WireReviewDecision"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "state": {
+            "$ref": "#/$defs/WirePullRequestState"
+          },
+          "title": {
+            "type": "string"
+          },
+          "url": {
+            "description": "Its page on GitHub.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "number",
+          "title",
+          "url",
+          "state",
+          "failing_checks",
+          "comments",
+          "base_branch",
+          "head_branch"
+        ],
+        "type": "object"
+      },
+      "WirePullRequestView": {
+        "description": "One pull request as the panel shows it open.",
+        "properties": {
+          "problem": {
+            "description": "The last read failed (or found no such pull request), and why, for\npeople.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "pull_request": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WirePullRequestOverview"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "It, as last read; left out before it has been, or when GitHub has\nno pull request by that number."
+          },
+          "read_at_ms": {
+            "description": "When it was last read, in milliseconds since the Unix epoch;\n`null` before it has been.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
       "WireQuestion": {
         "description": "A question the agent asks, with the options it offers; the user may\nalso answer in words of their own.",
         "properties": {
@@ -3217,6 +6315,13 @@ expression: json_schema()
       "WireQueuedMessage": {
         "description": "A message waiting in a thread's queue.",
         "properties": {
+          "attachments": {
+            "description": "What the user attached to it.",
+            "items": {
+              "$ref": "#/$defs/WireAttachment"
+            },
+            "type": "array"
+          },
           "message_id": {
             "description": "Its number in the thread's queue, never used again in it.",
             "format": "uint64",
@@ -3373,6 +6478,116 @@ expression: json_schema()
           }
         ]
       },
+      "WireReviewDecision": {
+        "enum": [
+          "approved",
+          "changes_requested",
+          "review_required"
+        ],
+        "type": "string"
+      },
+      "WireReviewThread": {
+        "description": "A thread a review started on lines of a file.",
+        "properties": {
+          "can_reply": {
+            "type": "boolean"
+          },
+          "can_resolve": {
+            "description": "The user may resolve it, or open it again.",
+            "type": "boolean"
+          },
+          "comments": {
+            "description": "Oldest first: the first thirty.",
+            "items": {
+              "$ref": "#/$defs/WireThreadComment"
+            },
+            "type": "array"
+          },
+          "excerpt": {
+            "description": "The lines it was started on, and some before them.",
+            "items": {
+              "$ref": "#/$defs/WireDiffLine"
+            },
+            "type": "array"
+          },
+          "id": {
+            "description": "What replying to it and resolving it name.",
+            "type": "string"
+          },
+          "line": {
+            "description": "The last line it is on, in the file now; left out once that line is\ngone.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "more_comments": {
+            "description": "How many comments were left out.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "on_file": {
+            "description": "It is about the whole file, so it has no line.",
+            "type": "boolean"
+          },
+          "path": {
+            "type": "string"
+          },
+          "resolved": {
+            "type": "boolean"
+          },
+          "resolved_by": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "side": {
+            "$ref": "#/$defs/WireDiffSide"
+          },
+          "start_line": {
+            "description": "The first, when it is on several.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "path",
+          "on_file",
+          "side",
+          "resolved",
+          "can_reply",
+          "can_resolve",
+          "excerpt",
+          "comments",
+          "more_comments"
+        ],
+        "type": "object"
+      },
+      "WireReviewer": {
+        "properties": {
+          "name": {
+            "description": "A login, or a team's name.",
+            "type": "string"
+          },
+          "verdict": {
+            "$ref": "#/$defs/WireVerdict"
+          }
+        },
+        "required": [
+          "name",
+          "verdict"
+        ],
+        "type": "object"
+      },
       "WireScript": {
         "description": "A script of a project, from its `oneiric.json`.",
         "properties": {
@@ -3388,6 +6603,81 @@ expression: json_schema()
           "command"
         ],
         "type": "object"
+      },
+      "WireSetupFailure": {
+        "description": "Why a worktree's setup script failed (the `git.setupScript` setting).",
+        "properties": {
+          "message": {
+            "description": "What went wrong, for people: its exit code, a timeout, or why it\ncould not start.",
+            "type": "string"
+          },
+          "output": {
+            "description": "The end of what it printed, stdout and stderr together.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "message",
+          "output"
+        ],
+        "type": "object"
+      },
+      "WireSetupStep": {
+        "description": "One step of setting up a new worktree.",
+        "properties": {
+          "failure": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WireSetupFailure"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Why it failed, and for the script the end of what it printed;\nonly when it failed."
+          },
+          "state": {
+            "$ref": "#/$defs/WireSetupStepState"
+          },
+          "step": {
+            "$ref": "#/$defs/WireSetupStepKind"
+          }
+        },
+        "required": [
+          "step",
+          "state"
+        ],
+        "type": "object"
+      },
+      "WireSetupStepKind": {
+        "description": "Which step of setting up a new worktree.",
+        "oneOf": [
+          {
+            "const": "create_worktree",
+            "description": "`git worktree add`.",
+            "type": "string"
+          },
+          {
+            "const": "copy_files",
+            "description": "Copying in the untracked files `.worktreeinclude` names.",
+            "type": "string"
+          },
+          {
+            "const": "run_script",
+            "description": "Running the user's setup script (`git.setupScript`).",
+            "type": "string"
+          }
+        ]
+      },
+      "WireSetupStepState": {
+        "description": "How a step of setting up a new worktree stands.",
+        "enum": [
+          "pending",
+          "running",
+          "done",
+          "failed"
+        ],
+        "type": "string"
       },
       "WireSignIn": {
         "description": "What the provider's program says about its sign-in.",
@@ -3475,6 +6765,33 @@ expression: json_schema()
           }
         ]
       },
+      "WireSlashCommand": {
+        "description": "A command or skill a message can start with: `/name`, then what it\ntakes.",
+        "properties": {
+          "argument_hint": {
+            "description": "What it takes, as the agent words it (`<words>`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "description": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "origin": {
+            "$ref": "#/$defs/WireCommandOrigin"
+          }
+        },
+        "required": [
+          "name",
+          "description",
+          "origin"
+        ],
+        "type": "object"
+      },
       "WireSourceChanges": {
         "description": "The files of a source other than the working tree.",
         "oneOf": [
@@ -3523,6 +6840,23 @@ expression: json_schema()
           }
         ]
       },
+      "WireStackedPullRequest": {
+        "properties": {
+          "number": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "number",
+          "title"
+        ],
+        "type": "object"
+      },
       "WireStaging": {
         "description": "How much of a file's change is staged (in git's index), to be\ncommitted.",
         "oneOf": [
@@ -3541,6 +6875,90 @@ expression: json_schema()
             "const": "partial",
             "description": "Some of it: the index and the working tree both differ.",
             "type": "string"
+          }
+        ]
+      },
+      "WireStartPoint": {
+        "description": "Something a thread's worktree can start from, found by a\n`find_start_points`.",
+        "oneOf": [
+          {
+            "description": "A branch to check out or to branch from: local, or only\n`origin`'s.",
+            "properties": {
+              "kind": {
+                "const": "branch",
+                "type": "string"
+              },
+              "local": {
+                "type": "boolean"
+              },
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "name",
+              "local"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "An open pull request; its head branch `branch` is checked out.\nOne `from_fork` has its head in a fork, which cannot be checked\nout yet.",
+            "properties": {
+              "branch": {
+                "type": "string"
+              },
+              "from_fork": {
+                "type": "boolean"
+              },
+              "kind": {
+                "const": "pull_request",
+                "type": "string"
+              },
+              "number": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "title": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "number",
+              "title",
+              "branch",
+              "from_fork"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "An open issue, and the new branch a thread started from it works\non.",
+            "properties": {
+              "branch": {
+                "type": "string"
+              },
+              "kind": {
+                "const": "issue",
+                "type": "string"
+              },
+              "number": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "title": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "number",
+              "title",
+              "branch"
+            ],
+            "type": "object"
           }
         ]
       },
@@ -3890,6 +7308,26 @@ expression: json_schema()
           }
         ]
       },
+      "WireTestRun": {
+        "description": "How many tests a command ran.",
+        "properties": {
+          "failed": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "passed": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "passed",
+          "failed"
+        ],
+        "type": "object"
+      },
       "WireThread": {
         "description": "A thread as clients show it.",
         "properties": {
@@ -3917,10 +7355,28 @@ expression: json_schema()
               "null"
             ]
           },
+          "context": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WireContextUse"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "How much of its model's context its conversation took at the end\nof its last turn that said. Left out until one has."
+          },
           "created_at_ms": {
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
+          },
+          "effort": {
+            "description": "How hard its model thinks: the thread's own choice. Left out while\nit thinks as hard as the agent has it by itself.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "git": {
             "anyOf": [
@@ -3933,6 +7389,13 @@ expression: json_schema()
             ],
             "description": "The git action it runs, or the last one it ran (ADR 0017)."
           },
+          "model": {
+            "description": "The model its agent runs, by the name its provider gives it: the\nthread's own choice. Left out while the thread follows the user's\nsetting (`providers.claude.model`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "permission_mode": {
             "anyOf": [
               {
@@ -3942,7 +7405,7 @@ expression: json_schema()
                 "type": "null"
               }
             ],
-            "description": "The permission mode the thread keeps as its own, which each start\nof its agent sets: an accepted plan's, or accepting edits from\n\"always allow\". Left out while it starts in the user's setting's\n(`providers.claude.permissionMode`)."
+            "description": "The permission mode the thread keeps as its own, which each start\nof its agent sets: the one the user picked, an accepted plan's, or\naccepting edits from \"always allow\". Left out while it starts in the user's setting's\n(`providers.claude.permissionMode`)."
           },
           "project_id": {
             "anyOf": [
@@ -3974,6 +7437,13 @@ expression: json_schema()
               "type": "integer"
             },
             "type": "array"
+          },
+          "seed": {
+            "description": "What goes before the first message the user sends it, in its\nfirst turn: the issue it started from (ADR 0022). Left\nout once that turn has started, or if it has none.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "status": {
             "$ref": "#/$defs/WireThreadStatus",
@@ -4008,6 +7478,57 @@ expression: json_schema()
           "thread_id",
           "title",
           "created_at_ms"
+        ],
+        "type": "object"
+      },
+      "WireThreadComment": {
+        "description": "A comment in a review thread.",
+        "properties": {
+          "at_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "author": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "body": {
+            "description": "In GitHub's Markdown.",
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "pending": {
+            "description": "It is part of the user's review not yet submitted.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "body"
+        ],
+        "type": "object"
+      },
+      "WireThreadPullRequest": {
+        "description": "A thread's pull request.",
+        "properties": {
+          "pull_request": {
+            "$ref": "#/$defs/WirePullRequest"
+          },
+          "thread_id": {
+            "$ref": "#/$defs/ThreadId"
+          }
+        },
+        "required": [
+          "thread_id",
+          "pull_request"
         ],
         "type": "object"
       },
@@ -4128,6 +7649,13 @@ expression: json_schema()
             ],
             "description": "For a change to a file: what it replaces and with what."
           },
+          "detail": {
+            "description": "What came of it in a few words (`64 lines`, `6 passed`, `exit code\n1`), if the daemon can say.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "id": {
             "description": "The agent's id for the call.",
             "type": "string"
@@ -4140,7 +7668,7 @@ expression: json_schema()
             ]
           },
           "started_at_ms": {
-            "description": "When it started; left out for one from before that was kept.",
+            "description": "When it was made; left out for one from before calls were timed.",
             "format": "uint64",
             "minimum": 0,
             "type": [
@@ -4162,6 +7690,17 @@ expression: json_schema()
           "target": {
             "description": "What it acts on, in one line: a file, a command, a pattern.",
             "type": "string"
+          },
+          "tests": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WireTestRun"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The tests it ran, for a command whose output sums them up."
           },
           "tool": {
             "description": "The tool, as the agent names it (`Bash`, `Edit`).",
@@ -4231,6 +7770,13 @@ expression: json_schema()
       "WireTurn": {
         "description": "One turn of a thread: the user's message, what the agent showed, and\nhow it ended.",
         "properties": {
+          "attachments": {
+            "description": "What the user attached to the message; left out with nothing.",
+            "items": {
+              "$ref": "#/$defs/WireAttachment"
+            },
+            "type": "array"
+          },
           "ending": {
             "anyOf": [
               {
@@ -4282,6 +7828,13 @@ expression: json_schema()
             "minimum": 0,
             "type": "integer"
           },
+          "model": {
+            "description": "The model that answered, in the words to show (`Opus 5.5`), if the\nagent said.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "outcome": {
             "$ref": "#/$defs/WireTurnOutcome"
           },
@@ -4306,6 +7859,13 @@ expression: json_schema()
       "WireTurnHeader": {
         "description": "A turn's own fields.",
         "properties": {
+          "attachments": {
+            "description": "What the user attached to the message; left out with nothing.",
+            "items": {
+              "$ref": "#/$defs/WireAttachment"
+            },
+            "type": "array"
+          },
           "ending": {
             "anyOf": [
               {
@@ -4599,6 +8159,17 @@ expression: json_schema()
         ],
         "type": "object"
       },
+      "WireVerdict": {
+        "description": "A reviewer's latest verdict, or that one is asked for.",
+        "enum": [
+          "requested",
+          "approved",
+          "changes_requested",
+          "commented",
+          "dismissed"
+        ],
+        "type": "string"
+      },
       "WireVersion": {
         "description": "The program's version against the range the adapter was tested with.",
         "oneOf": [
@@ -4684,8 +8255,30 @@ expression: json_schema()
         "description": "A thread's own git worktree.",
         "properties": {
           "branch": {
-            "description": "The branch it was made on.",
+            "description": "The branch it works on.",
             "type": "string"
+          },
+          "setup": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WireWorktreeSetup"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Its setup as steps, to show above the thread's composer while it\nis made and set up, or a step failed; left out once it is ready\nwith no failed setup script."
+          },
+          "setup_failure": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WireSetupFailure"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Why its setup script failed, until the thread's next turn starts;\nleft out if it did not. The thread can still run."
           },
           "status": {
             "$ref": "#/$defs/WireWorktreeStatus"
@@ -4694,6 +8287,39 @@ expression: json_schema()
         "required": [
           "branch",
           "status"
+        ],
+        "type": "object"
+      },
+      "WireWorktreeSetup": {
+        "description": "A new worktree's setup, step by step, and what the user can do about\na step that failed.",
+        "properties": {
+          "can_retry": {
+            "description": "A step failed: `retry_worktree_setup` starts again from it.",
+            "type": "boolean"
+          },
+          "can_skip": {
+            "description": "The setup script failed: `skip_worktree_setup` goes on without it.",
+            "type": "boolean"
+          },
+          "script": {
+            "description": "The setup script's command line, when there is one.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "steps": {
+            "description": "In order. The script's step is there only when there is a script.",
+            "items": {
+              "$ref": "#/$defs/WireSetupStep"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "steps",
+          "can_retry",
+          "can_skip"
         ],
         "type": "object"
       },
@@ -4710,6 +8336,27 @@ expression: json_schema()
             },
             "required": [
               "state"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Made at `path`, where the user's setup script `script` runs now;\nmessages still wait in the thread's queue.",
+            "properties": {
+              "path": {
+                "type": "string"
+              },
+              "script": {
+                "type": "string"
+              },
+              "state": {
+                "const": "setting_up",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state",
+              "path",
+              "script"
             ],
             "type": "object"
           },
@@ -4731,10 +8378,16 @@ expression: json_schema()
             "type": "object"
           },
           {
-            "description": "It could not be made, for the reason `message`; the thread takes no\nmessage.",
+            "description": "It could not be made, for the reason `message`; the thread takes no\nmessage. `path` is where git made it, when only copying files into\nit failed: deleting the thread removes that folder and its branch.",
             "properties": {
               "message": {
                 "type": "string"
+              },
+              "path": {
+                "type": [
+                  "string",
+                  "null"
+                ]
               },
               "state": {
                 "const": "failed",
@@ -4793,7 +8446,7 @@ expression: json_schema()
         "type": "object"
       },
       {
-        "description": "The command was committed (or the setting written). A\n`create_thread` names the thread it created, so the client that\nasked can open it.",
+        "description": "The command was committed (or the setting written, or the pull\nrequest acted on). A\n`create_thread` names the thread it created, so the client that\nasked can open it.",
         "properties": {
           "created_thread": {
             "anyOf": [
@@ -5080,6 +8733,118 @@ expression: json_schema()
         "required": [
           "type",
           "providers"
+        ],
+        "type": "object"
+      },
+      {
+        "$ref": "#/$defs/WireGithub",
+        "description": "GitHub as the daemon last read it through the user's `gh`, to a\nclient watching it: it replaces what the client knew. Observed, not\nlogged, so it carries no `seq`.",
+        "properties": {
+          "type": {
+            "const": "github",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "The pull requests of the thread a client follows with\n`watch_pull_requests`, as just read: they replace what it had.\nObserved, not logged, so it carries no `seq`.",
+        "properties": {
+          "list": {
+            "$ref": "#/$defs/WirePullRequestList"
+          },
+          "thread_id": {
+            "$ref": "#/$defs/ThreadId"
+          },
+          "type": {
+            "const": "pull_requests",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "thread_id",
+          "list"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "The pull request a client follows with `watch_pull_requests`, as\njust read: it replaces what it had.",
+        "properties": {
+          "number": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "thread_id": {
+            "$ref": "#/$defs/ThreadId"
+          },
+          "type": {
+            "const": "pull_request",
+            "type": "string"
+          },
+          "view": {
+            "$ref": "#/$defs/WirePullRequestView"
+          }
+        },
+        "required": [
+          "type",
+          "thread_id",
+          "number",
+          "view"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "What the pull request a client follows with `watch_pull_requests`\nand `changes` changes, as just read: it replaces what it had.",
+        "properties": {
+          "changes": {
+            "$ref": "#/$defs/WirePullRequestChanges"
+          },
+          "number": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "thread_id": {
+            "$ref": "#/$defs/ThreadId"
+          },
+          "type": {
+            "const": "pull_request_changes",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "thread_id",
+          "number",
+          "changes"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "The reply to `read_pull_request_options`.",
+        "properties": {
+          "options": {
+            "$ref": "#/$defs/WireDetailOptions"
+          },
+          "request_id": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": {
+            "const": "pull_request_options",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "request_id",
+          "options"
         ],
         "type": "object"
       },
@@ -5424,6 +9189,116 @@ expression: json_schema()
           "request_id",
           "subject",
           "body"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "What a `find_start_points` found, best match first. `base` is\nwhere a new branch starts by default: `origin`'s default branch\n(`origin/main`), when the project knows it without asking `origin`,\nor with no `origin` the branch or commit checked out. `no_repository` (left\nout when false): the project's folder is in no git repository, or\ngit is not installed, so it has nothing to start from and no\nworktree can be made of it.",
+        "properties": {
+          "base": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "no_repository": {
+            "type": "boolean"
+          },
+          "points": {
+            "items": {
+              "$ref": "#/$defs/WireStartPoint"
+            },
+            "type": "array"
+          },
+          "request_id": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": {
+            "const": "start_points",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "request_id",
+          "points"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "What a `find_files` found.",
+        "properties": {
+          "files": {
+            "items": {
+              "$ref": "#/$defs/WireFoundFile"
+            },
+            "type": "array"
+          },
+          "request_id": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": {
+            "const": "files",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "request_id",
+          "files"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "What a `list_slash_commands` asked for: the project's own first,\nthen the user's, then the agent's.",
+        "properties": {
+          "commands": {
+            "items": {
+              "$ref": "#/$defs/WireSlashCommand"
+            },
+            "type": "array"
+          },
+          "request_id": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": {
+            "const": "slash_commands",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "request_id",
+          "commands"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "Where a `save_image`'s image is, to attach it (`image`).",
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "request_id": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": {
+            "const": "image_saved",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "request_id",
+          "path"
         ],
         "type": "object"
       },

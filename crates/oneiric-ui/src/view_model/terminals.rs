@@ -1,4 +1,4 @@
-//! The terminal panel's state (ADR 0020): the selected thread's terminals
+//! The terminal panel's state (ADR 0026): the selected thread's terminals
 //! as the daemon lists them, in tabs, which one is open, the project's
 //! scripts, the commands the thread's agent ran, and what of a terminal's
 //! output goes along with the next message.
@@ -1047,6 +1047,8 @@ mod tests {
 
     fn ran(command: &str, status: Option<WireToolStatus>, output: &str) -> WireEntry {
         WireEntry::Tool(WireToolCall {
+            detail: None,
+            tests: None,
             id: command.into(),
             tool: "Bash".into(),
             tool_kind: WireToolKind::Command,
@@ -1062,6 +1064,7 @@ mod tests {
     fn turn(entries: Vec<WireEntry>) -> WireTurn {
         WireTurn {
             header: WireTurnHeader {
+                attachments: Vec::new(),
                 turn: 1,
                 prompt: None,
                 started_at_ms: 60_000,

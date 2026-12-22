@@ -33,6 +33,9 @@ async fn next(updates: &mut UnboundedReceiver<Update>) -> Update {
 
 fn create(title: &str) -> WireCommand {
     WireCommand::CreateThread {
+        setup: Default::default(),
+        issue: None,
+        model: None,
         title: title.into(),
         project_id: None,
     }
@@ -126,8 +129,12 @@ async fn commands_reach_the_daemon_and_its_replies_come_back() {
             // A fresh connection starts with a snapshot; a command committed
             // before it was read is in it.
             Update::Snapshot { threads, .. } => created |= !threads.is_empty(),
-            // Every connection watches the daemon's settings and usage.
-            Update::Settings { .. } | Update::Usage(_) | Update::Providers(_) => {}
+            // Every connection watches the daemon's settings, usage,
+            // providers and GitHub.
+            Update::Settings { .. }
+            | Update::Usage(_)
+            | Update::Providers(_)
+            | Update::Github(_) => {}
             other => panic!("unexpected update {other:?}"),
         }
     }
@@ -169,8 +176,8 @@ async fn daemon_that_hangs_up_after_a_command() -> (String, tokio::task::JoinHan
             .send(Message::text(serde_json::to_string(&welcome).unwrap()))
             .await
             .unwrap();
-        // Every connection watches the settings, the usage and the
-        // providers before it sends a command.
+        // Every connection watches the settings, the usage, the providers
+        // and GitHub before it sends a command.
         let command = loop {
             let message = socket.next().await.unwrap().unwrap();
             let message: ClientMessage = serde_json::from_str(message.to_text().unwrap()).unwrap();
@@ -179,6 +186,7 @@ async fn daemon_that_hangs_up_after_a_command() -> (String, tokio::task::JoinHan
                 ClientMessage::WatchSettings
                     | ClientMessage::WatchUsage
                     | ClientMessage::WatchProviders
+                    | ClientMessage::WatchGithub
             ) {
                 break message;
             }
@@ -251,22 +259,26 @@ async fn welcomed(updates: &mut UnboundedReceiver<Update>) -> bool {
             | Update::Disconnected(_)
             | Update::Settings { .. }
             | Update::Usage(_) => {}
-            // A check of the providers the last connection asked for can
-            // end at any time, so its result may still be on its way.
-            Update::Providers(_) => {}
+            // A check of the providers (or a read of GitHub) the last
+            // connection asked for can end at any time, so its result may
+            // still be on its way.
+            Update::Providers(_) | Update::Github(_) => {}
             other => panic!("unexpected update before the welcome: {other:?}"),
         }
     }
 }
 
 /// The threads of the snapshot that must come next (the settings, the
-/// usage and the providers, which every connection watches, may come
-/// before it).
+/// usage, the providers and GitHub, which every connection watches, may
+/// come before it).
 async fn thread_list(updates: &mut UnboundedReceiver<Update>) -> Vec<WireThread> {
     loop {
         match next(updates).await {
             Update::Snapshot { threads, .. } => return threads,
-            Update::Settings { .. } | Update::Usage(_) | Update::Providers(_) => {}
+            Update::Settings { .. }
+            | Update::Usage(_)
+            | Update::Providers(_)
+            | Update::Github(_) => {}
             other => panic!("expected a snapshot, got {other:?}"),
         }
     }
@@ -286,9 +298,12 @@ async fn create_and_collect(connection: &mut connection::Connection, id: u64) ->
                 accepted = true;
             }
             Update::ThreadUpserted(thread) => ids.push(thread.thread_id),
-            // Every connection watches the daemon's settings, usage and
-            // providers, again after each reconnect.
-            Update::Settings { .. } | Update::Usage(_) | Update::Providers(_) => {}
+            // Every connection watches the daemon's settings, usage,
+            // providers and GitHub, again after each reconnect.
+            Update::Settings { .. }
+            | Update::Usage(_)
+            | Update::Providers(_)
+            | Update::Github(_) => {}
             other => panic!("unexpected update {other:?}"),
         }
     }

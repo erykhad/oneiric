@@ -7,7 +7,8 @@
 //!             thread-running, thread-needs-approval,
 //!             project-renaming, thread-renaming, sidebar-archived,
 //!             delete-project, delete-thread,
-//!             composer-in-project,
+//!             composer-in-project, draft-checkout, draft-worktree, draft-issues,
+//!             draft-bases, draft-no-git, thread-seeded,
 //!             composer-typed, composer-rejected, composer-not-sent,
 //!             settings, settings-modified, settings-overridden, settings-problems,
 //!             settings-disconnected, settings-search, settings-appearance,
@@ -21,7 +22,9 @@
 //!             workspace-usage, workspace-usage-limited,
 //!             tokens, usage-meter, approval,
 //!             conversation-empty, conversation-history, conversation-streaming,
-//!             conversation-streaming-text, conversation-tools,
+//!             conversation-streaming-text, conversation-edits, conversation-done,
+//!             composer-mentions, composer-commands,
+//!             conversation-background-running, conversation-tools,
 //!             conversation-approval, conversation-denied, conversation-queue,
 //!             conversation-limit-wait, conversation-limited, conversation-error,
 //!             conversation-retried, conversation-interrupted, conversation-background,
@@ -32,7 +35,12 @@
 //!             subagents-list, subagent-open, subagent-running, subagents-empty,
 //!             changes-list, changes-tree, changes-base, changes-clean, changes-not-a-repository, changes-many,
 //!             changes-git-running, changes-git-failed,
-//!             history-commits, history-empty, history-many
+//!             history-commits, history-empty, history-many,
+//!             pull-requests-list, pull-request-open, pull-request-ready,
+//!             pull-request-commits, pull-request-changes, pull-request-reviewing,
+//!             pull-request-editing, pull-request-replying, pull-request-merged,
+//!             pull-requests-not-on-github,
+//!             pull-requests-loading
 //! ```
 //!
 //! The `conversation-*` components are the selected thread's conversation
@@ -43,7 +51,9 @@
 //! draw it (`WorkspaceModel::fixture_subagents`); the `changes-*` ones its
 //! review pane's Changes tab over a git status
 //! (`WorkspaceModel::fixture_changes`); the `history-*` ones its History
-//! tab over the thread's commits (`WorkspaceModel::fixture_history`).
+//! tab over the thread's commits (`WorkspaceModel::fixture_history`); the
+//! `pull-request*` ones its Pull requests panel, as the Git & GitHub page's
+//! boards 5 and 6 draw it (`WorkspaceModel::fixture_pull_requests`).
 //!
 //! `tokens` is the theme's token sheet (`oneiric_ui::theme::preview`);
 //! `usage-meter` is the status bar's usage meter in every state, each
@@ -63,33 +73,39 @@ use gpui::{
 };
 use gpui_component::Root;
 use oneiric_protocol::settings::{LogLevel, SettingOverride};
+use oneiric_protocol::start::{WireIssueRef, WireStartKind, WireStartPoint};
 use oneiric_protocol::usage::WireUsageStatus;
 use oneiric_protocol::{
-    ProjectId, ThreadId, WireProject, WireThread, WireThreadStatus, WireWorktreeStatus,
+    ProjectId, ThreadId, WireProject, WireSetupFailure, WireSetupStep, WireSetupStepKind,
+    WireSetupStepState, WireThread, WireThreadStatus, WireWorktreeSetup, WireWorktreeStatus,
 };
 use oneiric_ui::clock::unix_now_ms;
 use oneiric_ui::view_model::settings::{
     ClientPreferences, SETTINGS_CHANGED, SectionId, SettingsChange, SettingsModel,
 };
+use oneiric_ui::view_model::start_from::{StartList, StartPick, StartPoints};
 use oneiric_ui::view_model::usage;
 use oneiric_ui::view_model::{
     CommandOutcome, ConnectionStatus, Group, Target, TerminalFixture, WorkspaceModel,
 };
-use oneiric_ui::views::WorkspaceView;
 use oneiric_ui::views::settings::{SETTINGS_WINDOW, SettingsView};
+use oneiric_ui::views::{WorkspaceEvent, WorkspaceView};
 use std::path::PathBuf;
 
 const COMPONENTS: &str = "workspace, workspace-empty, first-run, project-without-threads, workspace-long, workspace-collapsed, \
                           sidebar-collapsed, \
                           thread-selected, thread-running, thread-needs-approval, thread-queued, \
                           thread-queue-sending, thread-queue-paused, sidebar-archived-finishing, project-renaming, \
-                          thread-renaming, \
+                          thread-renaming, thread-setup-progress, thread-setup-failed-retry, \
                           sidebar-archived, delete-project, delete-thread, command-palette, \
                           composer-in-project, composer-typed, \
                           composer-rejected, composer-not-sent, \
                           settings, settings-modified, settings-overridden, settings-problems, \
                           settings-disconnected, settings-search, settings-appearance, \
                           settings-auto-resume, settings-auto-resume-off, auto-resume-menu, \
+                          settings-source-control, settings-source-control-set, \
+                          settings-source-control-signed-out, settings-source-control-missing, \
+                          thread-setting-up, thread-setup-failed, sidebar-pull-requests, \
                           settings-providers, settings-providers-path, settings-providers-newer, \
                           settings-providers-too-old, settings-providers-not-found, \
                           settings-providers-launcher, settings-providers-no-plan, \
@@ -98,7 +114,9 @@ const COMPONENTS: &str = "workspace, workspace-empty, first-run, project-without
                           settings-providers-defaults, settings-providers-bypass, \
                           workspace-usage, workspace-usage-limited, tokens, usage-meter, approval, \
                           conversation-empty, conversation-history, conversation-streaming, \
-                          conversation-streaming-text, conversation-tools, conversation-approval, \
+                          conversation-streaming-text, conversation-edits, conversation-done, \
+                          composer-mentions, composer-commands, conversation-background-running, \
+                          conversation-tools, conversation-approval, \
                           conversation-denied, conversation-queue, conversation-limit-wait, \
                           conversation-limited, conversation-error, conversation-retried, \
                           conversation-interrupted, \
@@ -112,7 +130,69 @@ const COMPONENTS: &str = "workspace, workspace-empty, first-run, project-without
                           history-commits, history-empty, history-many, \
                           settings-terminal, settings-terminal-display, \
                           terminal-panel, terminal-agent-commands, terminal-split, \
-                          terminal-thread, terminal-empty";
+                          terminal-thread, terminal-empty, \
+                          pull-requests-list, pull-request-open, pull-request-ready, \
+                          pull-request-commits, pull-request-changes, pull-request-reviewing, \
+                          pull-request-editing, pull-request-replying, pull-request-merged, \
+                          pull-requests-not-on-github, pull-requests-loading";
+
+/// The Source Control section (its settings, git and GitHub as the daemon
+/// found them) in `component`'s state.
+fn source_control_fixture(component: &str) -> SettingsModel {
+    use oneiric_protocol::git::WireGitProgram;
+    use oneiric_protocol::github::{WireGhCli, WireGhSignIn, WireGithub};
+    use oneiric_protocol::settings::GitSettings;
+
+    let git_settings = if component == "settings-source-control-set" {
+        GitSettings {
+            setup_script: Some("pnpm install && cp ../shared/.env.local .".into()),
+            confirm_default_branch_commit: false,
+        }
+    } else {
+        GitSettings::default()
+    };
+    let mut model = SettingsModel::fixture_with_git(git_settings);
+    let (git, cli) = if component == "settings-source-control-missing" {
+        (
+            WireGitProgram::Missing {
+                reason: "git was not found on PATH".into(),
+            },
+            WireGhCli::Missing {
+                reason: "gh was not found on PATH".into(),
+            },
+        )
+    } else {
+        let sign_in = if component == "settings-source-control-signed-out" {
+            WireGhSignIn::SignedOut
+        } else {
+            WireGhSignIn::SignedIn {
+                login: "octocat".into(),
+            }
+        };
+        (
+            WireGitProgram::Found {
+                path: r"C:\Program Files\Git\cmd\git.exe".into(),
+                version: Some("2.47.1.windows.1".into()),
+            },
+            WireGhCli::Found {
+                path: r"C:\Program Files\GitHub CLI\gh.exe".into(),
+                version: Some("2.106.0".into()),
+                sign_in,
+            },
+        )
+    };
+    model.show_github(WireGithub {
+        checking: false,
+        checked_at_ms: Some(1),
+        cli,
+        git,
+        pull_requests: Vec::new(),
+        read_at_ms: None,
+        stale: false,
+        problem: None,
+    });
+    model
+}
 
 /// A stateless preview function (`preview` in a component's module).
 type PreviewFn = fn(&mut Window, &mut App) -> AnyElement;
@@ -127,6 +207,12 @@ enum Component {
     Deleting(Box<WorkspaceModel>, Target),
     /// The workspace over a model, with the command palette open.
     Palette(Box<WorkspaceModel>),
+    /// The workspace over a draft, what it searches for found at once,
+    /// with one of its pickers' lists open, if any.
+    Draft(Box<WorkspaceModel>, Option<StartList>),
+    /// The workspace over a model, `@` or `/` typed in its composer: the
+    /// list that opens, what it asks for found at once.
+    Suggesting(Box<WorkspaceModel>, &'static str),
     /// The workspace over a model, its conversation scrolled to the top.
     ScrolledUp(Box<WorkspaceModel>),
     /// The workspace over a model, with what its terminals show.
@@ -164,6 +250,14 @@ fn component(name: &str) -> Option<Component> {
                 None,
             ))
         }
+        "settings-source-control"
+        | "settings-source-control-set"
+        | "settings-source-control-signed-out"
+        | "settings-source-control-missing" => Some(Component::Settings(
+            Box::new(source_control_fixture(name)),
+            "",
+            Some(SectionId::SourceControl),
+        )),
         "settings-terminal" | "settings-terminal-display" => Some(Component::TerminalSettings(
             Box::new(SettingsModel::fixture(LogLevel::Info)),
             if name == "settings-terminal" {
@@ -205,6 +299,18 @@ fn component(name: &str) -> Option<Component> {
         )),
         "conversation-jump" => WorkspaceModel::fixture_conversation("conversation-history")
             .map(|model| Component::ScrolledUp(Box::new(model))),
+        "draft-checkout" | "draft-worktree" | "draft-issues" | "draft-bases" | "draft-no-git" => {
+            draft(name).map(|(model, list)| Component::Draft(Box::new(model), list))
+        }
+        "composer-mentions" | "composer-commands" => {
+            let typed = if name == "composer-mentions" {
+                "@"
+            } else {
+                "/"
+            };
+            fixture("conversation-done")
+                .map(|(model, _)| Component::Suggesting(Box::new(model), typed))
+        }
         "command-palette" => Some(Component::Palette(Box::new(
             WorkspaceModel::fixture_with_projects(),
         ))),
@@ -269,36 +375,21 @@ fn settings_fixture(component: &str) -> Option<SettingsModel> {
 /// its setup as the daemon would have checked it.
 fn providers_fixture(component: &str) -> Option<SettingsModel> {
     use oneiric_protocol::providers::{
-        WireFoundBy, WireMissing, WireModel, WireProgram, WireProviderStatus, WireSignIn,
-        WireVersion,
+        WireFoundBy, WireMissing, WireProgram, WireProviderStatus, WireSignIn, WireVersion,
     };
     use oneiric_protocol::settings::{ClaudePermissionMode, ClaudeSettings};
     use oneiric_protocol::usage::WireProvider;
 
-    // The models 2.1.352 lists, when it was asked.
     let status = |program, sign_in| {
         let asked =
             matches!(program, WireProgram::Found { .. }) && !matches!(sign_in, WireSignIn::Unknown);
-        let models = [
-            ("default", "Default (recommended)"),
-            ("opus", "Opus"),
-            ("fable", "Fable"),
-            ("sonnet", "Sonnet"),
-            ("haiku", "Haiku"),
-        ]
-        .map(|(value, label)| WireModel {
-            value: value.into(),
-            label: label.into(),
-            description: None,
-            default: value == "default",
-        });
         WireProviderStatus {
             provider: WireProvider::Claude,
             checking: false,
             checked_at_ms: Some(1),
             program,
             sign_in,
-            models: if asked { models.into() } else { Vec::new() },
+            models: if asked { claude_models() } else { Vec::new() },
         }
     };
     let found = |path: &str, found_by, version| WireProgram::Found {
@@ -455,6 +546,214 @@ fn providers_fixture(component: &str) -> Option<SettingsModel> {
 }
 
 /// A model and the text already typed into the composer.
+/// A worktree's setup as the daemon lists it: `steps`, the failed one
+/// with `failure` (its message and output); the script `pnpm install`.
+fn setup_steps(
+    steps: &[(WireSetupStepKind, WireSetupStepState)],
+    failure: Option<(&str, &str)>,
+) -> WireWorktreeSetup {
+    let failed = |state| state == WireSetupStepState::Failed;
+    WireWorktreeSetup {
+        steps: steps
+            .iter()
+            .map(|&(step, state)| WireSetupStep {
+                step,
+                state,
+                failure: failure.filter(|_| failed(state)).map(|(message, output)| {
+                    WireSetupFailure {
+                        message: message.into(),
+                        output: output.into(),
+                    }
+                }),
+            })
+            .collect(),
+        script: Some("pnpm install".into()),
+        can_retry: steps.iter().any(|&(_, state)| failed(state)),
+        can_skip: steps
+            .iter()
+            .any(|&(step, state)| step == WireSetupStepKind::RunScript && failed(state)),
+    }
+}
+
+/// A draft in a project with the composer's pickers (ADR 0022): in the
+/// current checkout, in a new worktree with an issue picked, with the
+/// issue or base branch list open (returned), or in a project with no git,
+/// which has none of them.
+fn draft(component: &str) -> Option<(WorkspaceModel, Option<StartList>)> {
+    let open = match component {
+        "draft-issues" => Some(StartList::Issues),
+        "draft-bases" => Some(StartList::Bases),
+        "draft-checkout" | "draft-worktree" | "draft-no-git" => None,
+        _ => return None,
+    };
+    let mut model = WorkspaceModel::fixture_with_projects();
+    model.set_providers(&[claude_with_models()]);
+    model.set_model_setting(Some("opus".into()));
+    model.start_draft(Group::Project(ProjectId::new(1)));
+    model.set_draft_worktree(component != "draft-checkout");
+    if component == "draft-no-git"
+        && let Some((_, first)) = model.first_start_search()
+    {
+        let none = StartPoints {
+            no_repository: true,
+            ..StartPoints::default()
+        };
+        model.start_points(first.id, Ok(none));
+    }
+    if matches!(component, "draft-worktree" | "draft-issues") {
+        model.pick_start(StartPick::Issue(WireIssueRef {
+            number: 418,
+            title: "CSV export breaks on emoji".into(),
+        }));
+    }
+    Some((model, open))
+}
+
+/// Answer what a composer's list asks for, as the daemon would.
+fn found_at_once(
+    view: &mut WorkspaceView,
+    event: &WorkspaceEvent,
+    cx: &mut Context<WorkspaceView>,
+) {
+    use oneiric_protocol::composer::{WireCommandOrigin, WireFoundFile, WireSlashCommand};
+    match event {
+        WorkspaceEvent::FindStartPoints { search, kind, .. } => {
+            view.start_points(*search, Ok(start_points(*kind)), cx);
+        }
+        WorkspaceEvent::FindFiles { id, .. } => {
+            let found = [
+                ("src/server/middleware", true),
+                ("src/server/middleware/rateLimit.ts", false),
+                ("src/server/middleware/rateLimit.test.ts", false),
+                ("src/server/routes/export.ts", false),
+                ("package.json", false),
+            ]
+            .map(|(path, folder)| WireFoundFile {
+                path: path.into(),
+                folder,
+            });
+            view.files_found(*id, Ok(found.into()), cx);
+        }
+        WorkspaceEvent::ListCommands { id, .. } => {
+            let command =
+                |name: &str, hint: Option<&str>, description: &str, origin| WireSlashCommand {
+                    name: name.into(),
+                    description: description.into(),
+                    argument_hint: hint.map(Into::into),
+                    origin,
+                };
+            let found = vec![
+                command(
+                    "run-app",
+                    None,
+                    "Runs the app and drives its window",
+                    WireCommandOrigin::Project,
+                ),
+                command(
+                    "review",
+                    Some("[pr]"),
+                    "Review a pull request",
+                    WireCommandOrigin::BuiltIn,
+                ),
+                command(
+                    "explain",
+                    None,
+                    "Walk through how a part of the code works",
+                    WireCommandOrigin::User,
+                ),
+                command(
+                    "compact",
+                    Some("[instructions]"),
+                    "Summarize the conversation to free up context",
+                    WireCommandOrigin::BuiltIn,
+                ),
+            ];
+            view.commands_listed(*id, Ok(found), cx);
+        }
+        _ => {}
+    }
+}
+
+/// What the daemon would find in a draft's project.
+fn start_points(kind: WireStartKind) -> StartPoints {
+    let points = match kind {
+        WireStartKind::Branch => [
+            ("main", true),
+            ("release/2.4", true),
+            ("eng-412-rate-limit", false),
+        ]
+        .map(|(name, local)| WireStartPoint::Branch {
+            name: name.into(),
+            local,
+        })
+        .into(),
+        WireStartKind::Issue => [
+            (418, "CSV export breaks on emoji"),
+            (421, "Retry failed exports with backoff"),
+            (
+                140,
+                "Docs: rate limits for /api/export, and what a client sees past them",
+            ),
+        ]
+        .map(|(number, title)| WireStartPoint::Issue {
+            number,
+            title: title.into(),
+            branch: String::new(),
+        })
+        .into(),
+        WireStartKind::PullRequest => Vec::new(),
+    };
+    StartPoints {
+        no_repository: false,
+        base: Some("origin/main".into()),
+        points,
+    }
+}
+
+/// Claude as the daemon reports it, with the models 2.1.352 lists.
+fn claude_with_models() -> oneiric_protocol::providers::WireProviderStatus {
+    use oneiric_protocol::providers::{WireFoundBy, WireProgram, WireSignIn, WireVersion};
+    oneiric_protocol::providers::WireProviderStatus {
+        provider: oneiric_protocol::usage::WireProvider::Claude,
+        checking: false,
+        checked_at_ms: Some(1),
+        program: WireProgram::Found {
+            path: "claude".into(),
+            found_by: WireFoundBy::InstallFolder,
+            version: WireVersion::Tested {
+                version: "2.1.352".into(),
+            },
+        },
+        sign_in: WireSignIn::Unknown,
+        models: claude_models(),
+    }
+}
+
+/// The models 2.1.352 lists, when it was asked.
+fn claude_models() -> Vec<oneiric_protocol::providers::WireModel> {
+    [
+        ("default", "Default (recommended)"),
+        ("opus", "Opus"),
+        ("fable", "Fable"),
+        ("sonnet", "Sonnet"),
+        ("haiku", "Haiku"),
+    ]
+    .map(|(value, label)| oneiric_protocol::providers::WireModel {
+        value: value.into(),
+        label: label.into(),
+        description: None,
+        default: value == "default",
+        efforts: if value == "haiku" {
+            Vec::new()
+        } else {
+            ["low", "medium", "high", "xhigh", "max"]
+                .map(Into::into)
+                .into()
+        },
+    })
+    .into()
+}
+
 fn fixture(component: &str) -> Option<(WorkspaceModel, &'static str)> {
     let disconnected = || {
         let mut model = WorkspaceModel::default();
@@ -502,10 +801,90 @@ fn fixture(component: &str) -> Option<(WorkspaceModel, &'static str)> {
             "",
         )),
         "thread-worktree-failed" => Some((
-            WorkspaceModel::fixture_with_worktree(WireWorktreeStatus::Failed {
-                message: "fatal: not a git repository (or any of the parent directories): .git"
-                    .into(),
-            }),
+            WorkspaceModel::fixture_with_setup(
+                WireWorktreeStatus::Failed {
+                    message: "fatal: not a git repository (or any of the parent directories): .git"
+                        .into(),
+                    path: None,
+                },
+                Some(setup_steps(
+                    &[
+                        (
+                            WireSetupStepKind::CreateWorktree,
+                            WireSetupStepState::Failed,
+                        ),
+                        (WireSetupStepKind::CopyFiles, WireSetupStepState::Pending),
+                        (WireSetupStepKind::RunScript, WireSetupStepState::Pending),
+                    ],
+                    Some((
+                        "fatal: not a git repository (or any of the parent directories): .git",
+                        "",
+                    )),
+                )),
+                &[],
+            ),
+            "",
+        )),
+        "thread-setup-progress" => Some((
+            WorkspaceModel::fixture_with_setup(
+                WireWorktreeStatus::Creating,
+                Some(setup_steps(
+                    &[
+                        (WireSetupStepKind::CreateWorktree, WireSetupStepState::Done),
+                        (WireSetupStepKind::CopyFiles, WireSetupStepState::Running),
+                        (WireSetupStepKind::RunScript, WireSetupStepState::Pending),
+                    ],
+                    None,
+                )),
+                &["Add a sidebar row for archived threads"],
+            ),
+            "",
+        )),
+        "thread-setting-up" => Some((
+            WorkspaceModel::fixture_with_setup(
+                WireWorktreeStatus::SettingUp {
+                    path: "C:\\Users\\you\\AppData\\Local\\Oneiric\\worktrees\\oneiric\\thread-4"
+                        .into(),
+                    script: "pnpm install".into(),
+                },
+                Some(setup_steps(
+                    &[
+                        (WireSetupStepKind::CreateWorktree, WireSetupStepState::Done),
+                        (WireSetupStepKind::CopyFiles, WireSetupStepState::Done),
+                        (WireSetupStepKind::RunScript, WireSetupStepState::Running),
+                    ],
+                    None,
+                )),
+                &[],
+            ),
+            "",
+        )),
+        "thread-setup-failed" | "thread-setup-failed-retry" => Some((
+            WorkspaceModel::fixture_with_setup(
+                WireWorktreeStatus::Ready {
+                    path: "C:\\Users\\you\\AppData\\Local\\Oneiric\\worktrees\\oneiric\\thread-4"
+                        .into(),
+                },
+                Some(setup_steps(
+                    &[
+                        (WireSetupStepKind::CreateWorktree, WireSetupStepState::Done),
+                        (WireSetupStepKind::CopyFiles, WireSetupStepState::Done),
+                        (WireSetupStepKind::RunScript, WireSetupStepState::Failed),
+                    ],
+                    Some((
+                        "The setup script exited with code 1.",
+                        "Lockfile is up to date, resolution step is skipped\n\
+                         Progress: resolved 1, reused 0, downloaded 0, added 0\n\
+                         ERR_PNPM_NO_LOCKFILE  Cannot install with \"frozen-lockfile\" \
+                         because pnpm-lock.yaml is absent",
+                    )),
+                )),
+                if component == "thread-setup-failed-retry" {
+                    &["Add a sidebar row for archived threads"]
+                } else {
+                    &[]
+                },
+            ),
             "",
         )),
         "thread-running" => Some((WorkspaceModel::fixture_with_turns(), "")),
@@ -516,6 +895,9 @@ fn fixture(component: &str) -> Option<(WorkspaceModel, &'static str)> {
         "sidebar-archived-finishing" => {
             let mut model = WorkspaceModel::fixture_with_archived();
             model.upsert_thread(&WireThread {
+                context: None,
+                effort: None,
+                model: None,
                 thread_id: ThreadId::new(3),
                 project_id: None,
                 title: "Draft release notes".into(),
@@ -530,6 +912,7 @@ fn fixture(component: &str) -> Option<(WorkspaceModel, &'static str)> {
                 permission_mode: None,
                 worktree: None,
                 git: None,
+                seed: None,
                 terminal: None,
             });
             Some((model, ""))
@@ -555,6 +938,45 @@ fn fixture(component: &str) -> Option<(WorkspaceModel, &'static str)> {
             model.set_draft_worktree(true);
             Some((model, "Port the sidebar's project groups"))
         }
+        "thread-seeded" => {
+            let mut model = WorkspaceModel::fixture_with_projects();
+            model.set_providers(&[claude_with_models()]);
+            model.upsert_thread(&WireThread {
+                terminal: None,
+                context: None,
+                effort: None,
+                model: None,
+                thread_id: ThreadId::new(40),
+                project_id: Some(ProjectId::new(1)),
+                title: "CSV export breaks on emoji".into(),
+                created_at_ms: unix_now_ms() - 60_000,
+                archived_at_ms: None,
+                status: WireThreadStatus::Idle,
+                queue: Vec::new(),
+                queue_paused: false,
+                retry_turns: Vec::new(),
+                approvals: Vec::new(),
+                auto_resume: None,
+                permission_mode: None,
+                worktree: Some(Box::new(oneiric_protocol::WireWorktree {
+                    setup: None,
+                    setup_failure: None,
+                    branch: "418-csv-export-breaks-on-emoji".into(),
+                    status: WireWorktreeStatus::Ready {
+                        path: "C:\\oneiric\\worktrees\\app\\thread-40".into(),
+                    },
+                })),
+                git: None,
+                seed: Some(
+                    "Issue #418: CSV export breaks on emoji\n\
+                     https://github.com/acme/web/issues/418\n\n\
+                     Exporting a name with an emoji in it fails with a 500."
+                        .into(),
+                ),
+            });
+            model.select_thread(ThreadId::new(40));
+            Some((model, ""))
+        }
         "composer-typed" => Some((WorkspaceModel::fixture(3), "Fix the login redirect")),
         "composer-rejected" => {
             let mut model = WorkspaceModel::fixture(3);
@@ -575,7 +997,12 @@ fn fixture(component: &str) -> Option<(WorkspaceModel, &'static str)> {
             .or_else(|| WorkspaceModel::fixture_subagents(component))
             .or_else(|| WorkspaceModel::fixture_changes(component))
             .or_else(|| WorkspaceModel::fixture_history(component))
-            .map(|model| (model, WorkspaceModel::fixture_typed(component))),
+            .or_else(|| WorkspaceModel::fixture_github(component))
+            .or_else(|| WorkspaceModel::fixture_pull_requests(component))
+            .map(|mut model| {
+                model.set_providers(&[claude_with_models()]);
+                (model, WorkspaceModel::fixture_typed(component))
+            }),
     }
 }
 
@@ -594,6 +1021,8 @@ fn main() {
             "usage: gallery <component> [--out file.png]; components: {COMPONENTS}"
         ));
     };
+    let tall = name.starts_with("pull-request-");
+    let replying = name == "pull-request-replying";
     gpui_platform::application()
         .with_assets(oneiric_ui::assets::Assets)
         .run(move |cx: &mut App| {
@@ -603,12 +1032,20 @@ fn main() {
             // As the app sets them, so the title bar shows its menus.
             cx.set_menus(oneiric_ui::views::app_menus());
             let window_size = match component {
+                // As tall as board 6, so all of a pull request shows.
+                Component::Workspace(..) if tall => size(px(1200.0), px(1326.0)),
                 Component::Workspace(..)
                 | Component::Renaming(..)
                 | Component::Deleting(..)
                 | Component::Palette(..)
+                | Component::Draft(..)
+                | Component::Suggesting(..)
                 | Component::Terminals(..)
                 | Component::ScrolledUp(..) => size(px(1200.0), px(720.0)),
+                // Tall enough for its settings and both lists.
+                Component::Settings(_, _, Some(SectionId::SourceControl)) => {
+                    size(SETTINGS_WINDOW.width, px(1000.0))
+                }
                 Component::Settings(..) => SETTINGS_WINDOW,
                 Component::TerminalSettings(..) => size(px(960.0), px(980.0)),
                 Component::Preview(_) => size(px(1280.0), px(980.0)),
@@ -626,11 +1063,14 @@ fn main() {
                     ..Default::default()
                 },
                 move |window, cx| {
-                    // A dialog slides in: capture it once it is still.
+                    // A dialog slides in, and a list opens once the window
+                    // is drawn: capture it once it is still.
                     let settle = matches!(
                         component,
                         Component::Deleting(..)
                             | Component::Palette(..)
+                            | Component::Draft(..)
+                            | Component::Suggesting(..)
                             | Component::TerminalSettings(..)
                     );
                     if let Some(path) = out {
@@ -659,6 +1099,11 @@ fn main() {
                                     view.set_message_text(composer_text, window, cx);
                                 } else {
                                     view.set_composer_text(composer_text, window, cx);
+                                }
+                                if replying {
+                                    // Its last block: where the answer is
+                                    // being written is below the fold.
+                                    view.scroll_pull_request_to(usize::MAX, cx);
                                 }
                                 view
                             });
@@ -710,6 +1155,45 @@ fn main() {
                             window.defer(cx, move |window, cx| {
                                 asking.update(cx, |view, cx| {
                                     view.confirm_delete(target, window, cx);
+                                });
+                            });
+                            cx.new(|cx| Root::new(view, window, cx))
+                        }
+                        Component::Draft(model, list) => {
+                            let view = cx.new(|cx| {
+                                let view = WorkspaceView::new(*model, window, cx);
+                                // What it asks to find is found at once.
+                                cx.subscribe_self(|view: &mut WorkspaceView, event, cx| {
+                                    if let WorkspaceEvent::FindStartPoints {
+                                        search, kind, ..
+                                    } = event
+                                    {
+                                        view.start_points(*search, Ok(start_points(*kind)), cx);
+                                    }
+                                })
+                                .detach();
+                                view
+                            });
+                            let opening = view.clone();
+                            window.defer(cx, move |window, cx| {
+                                if let Some(list) = list {
+                                    opening.update(cx, |view, cx| {
+                                        view.open_start_list(list, window, cx);
+                                    });
+                                }
+                            });
+                            cx.new(|cx| Root::new(view, window, cx))
+                        }
+                        Component::Suggesting(model, typed) => {
+                            let view = cx.new(|cx| {
+                                let view = WorkspaceView::new(*model, window, cx);
+                                cx.subscribe_self(found_at_once).detach();
+                                view
+                            });
+                            let typing = view.clone();
+                            window.defer(cx, move |window, cx| {
+                                typing.update(cx, |view, cx| {
+                                    view.type_in_composer(typed, window, cx);
                                 });
                             });
                             cx.new(|cx| Root::new(view, window, cx))

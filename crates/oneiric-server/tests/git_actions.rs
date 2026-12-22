@@ -111,6 +111,9 @@ async fn thread_in(client: &mut Client<()>, root: &Path) -> ThreadId {
     };
     assert_eq!(send(client, project).await, Reply::Accepted);
     let thread = WireCommand::CreateThread {
+        setup: Default::default(),
+        issue: None,
+        model: None,
         title: "t".into(),
         project_id: Some(ProjectId::new(1)),
     };
@@ -355,6 +358,9 @@ async fn a_thread_in_no_project_has_nothing_to_run_git_in() {
     let thread = match send(
         &mut client,
         WireCommand::CreateThread {
+            setup: Default::default(),
+            issue: None,
+            model: None,
             title: "t".into(),
             project_id: None,
         },

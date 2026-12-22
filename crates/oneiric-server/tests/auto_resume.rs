@@ -50,6 +50,9 @@ async fn send(client: &mut Client<()>, command: WireCommand) -> Reply {
 
 async fn create_thread(client: &mut Client<()>) -> ThreadId {
     let command = WireCommand::CreateThread {
+        setup: Default::default(),
+        issue: None,
+        model: None,
         title: "t".into(),
         project_id: None,
     };
@@ -61,6 +64,7 @@ async fn create_thread(client: &mut Client<()>) -> ThreadId {
 
 fn hello(thread_id: ThreadId) -> WireCommand {
     WireCommand::SendMessage {
+        attachments: Vec::new(),
         thread_id,
         text: "Reply with exactly the word: hello".into(),
     }
@@ -87,7 +91,7 @@ async fn until_row(
                 && thread.thread_id == id
                 && done(&thread)
             {
-                return thread;
+                return *thread;
             }
         }
     };

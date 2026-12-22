@@ -851,6 +851,15 @@ fn push_folder(folder: &Folder<'_>, depth: usize, rows: &mut Vec<ChangeRow>) {
     }));
 }
 
+/// A file of a pull request's, as the Changes tab lists one: nothing to
+/// stage.
+pub(crate) fn listed_file(file: &WireChangedFile) -> FileRow {
+    FileRow {
+        checked: None,
+        ..file_row(file, 0)
+    }
+}
+
 fn file_row(file: &WireChangedFile, depth: usize) -> FileRow {
     let (folder, name) = match file.path.rsplit_once('/') {
         Some((folder, name)) => (folder.to_owned(), name.to_owned()),

@@ -210,6 +210,26 @@ impl EngineHandle {
         self.call(Request::GitFolder { thread_id, reply }, rx).await
     }
 
+    /// The working folder of each thread in a project that neither it
+    /// nor its project is archived ([`oneiric_core::State::project_folders`]),
+    /// as the projection now says: what the daemon looks up pull requests
+    /// for (ADR 0020).
+    pub async fn project_folders(&self) -> Result<Vec<(ThreadId, WorkingFolder)>, EngineError> {
+        let (reply, rx) = oneshot::channel();
+        self.call(Request::ProjectFolders { reply }, rx).await
+    }
+
+    /// The folder of project `project_id`, archived or not, as the
+    /// projection now says; `None` for a project that does not exist.
+    pub async fn project_root(
+        &self,
+        project_id: oneiric_core::ProjectId,
+    ) -> Result<Option<oneiric_core::ProjectRoot>, EngineError> {
+        let (reply, rx) = oneshot::channel();
+        self.call(Request::ProjectRoot { project_id, reply }, rx)
+            .await
+    }
+
     pub(crate) async fn latest_seq(&self) -> Result<u64, EngineError> {
         let (reply, rx) = oneshot::channel();
         self.call(Request::LatestSeq { reply }, rx).await?
@@ -346,6 +366,9 @@ mod tests {
         let engine = engine();
         let first = engine
             .execute(Command::CreateThread {
+                setup: Default::default(),
+                issue: None,
+                model: None,
                 title: "a".into(),
                 project_id: None,
             })
@@ -353,6 +376,9 @@ mod tests {
             .unwrap();
         let second = engine
             .execute(Command::CreateThread {
+                setup: Default::default(),
+                issue: None,
+                model: None,
                 title: "b".into(),
                 project_id: None,
             })
@@ -376,6 +402,9 @@ mod tests {
         let engine = engine();
         engine
             .execute(Command::CreateThread {
+                setup: Default::default(),
+                issue: None,
+                model: None,
                 title: "a".into(),
                 project_id: None,
             })
@@ -389,10 +418,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_folders_of_threads_in_projects_come_from_the_projection() {
+        let engine = engine();
+        let root = std::env::temp_dir().to_string_lossy().into_owned();
+        engine
+            .execute(Command::CreateProject { root, name: None })
+            .await
+            .unwrap();
+        for project_id in [Some(oneiric_core::ProjectId::new(1)), None] {
+            engine
+                .execute(Command::CreateThread {
+                    setup: Default::default(),
+                    issue: None,
+                    model: None,
+                    title: "a".into(),
+                    project_id,
+                })
+                .await
+                .unwrap();
+        }
+        let folders = engine.project_folders().await.unwrap();
+        assert!(
+            matches!(&folders[..], [(id, WorkingFolder::Project(_))] if *id == ThreadId::new(1)),
+            "{folders:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_projects_folder_comes_from_the_projection() {
+        let engine = engine();
+        let root = std::env::temp_dir().to_string_lossy().into_owned();
+        engine
+            .execute(Command::CreateProject {
+                root: root.clone(),
+                name: None,
+            })
+            .await
+            .unwrap();
+        let project = oneiric_core::ProjectId::new(1);
+        let found = engine.project_root(project).await.unwrap().unwrap();
+        assert_eq!(
+            std::path::Path::new(found.as_str()),
+            std::path::Path::new(&root).components().as_path()
+        );
+        let missing = oneiric_core::ProjectId::new(2);
+        assert_eq!(engine.project_root(missing).await.unwrap(), None);
+    }
+
+    #[tokio::test]
     async fn rejected_commands_commit_nothing() {
         let engine = engine();
         let result = engine
             .execute(Command::CreateThread {
+                setup: Default::default(),
+                issue: None,
+                model: None,
                 title: " ".into(),
                 project_id: None,
             })
@@ -410,6 +490,9 @@ mod tests {
         let (_, mut stream) = engine.open_stream(None, None).await.unwrap();
         engine
             .execute(Command::CreateThread {
+                setup: Default::default(),
+                issue: None,
+                model: None,
                 title: "x".into(),
                 project_id: None,
             })

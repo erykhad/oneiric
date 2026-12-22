@@ -1,4 +1,4 @@
-# 0020: The daemon owns every terminal and keeps its screen; clients draw it, commands are told apart by marks, and a CLI agent can be a thread
+# 0026: The daemon owns every terminal and keeps its screen; clients draw it, commands are told apart by marks, and a CLI agent can be a thread
 
 Status: accepted (2026-12-22)
 
@@ -170,16 +170,18 @@ draws anything.
 
 ## Consequences
 
-- Schema 17 (`terminal_thread_started`). Protocol 1 gains the terminal
+- Schema 20 (`terminal_thread_started`). Protocol 1 gains the terminal
   messages (`oneiric_protocol::terminal`), `create_terminal_thread` and a
-  thread's `terminal`, additively. A tool call gains the time it started
-  (`started_at`), for "Run by Claude at …"; one recorded before shows its
-  turn's.
+  thread's `terminal`, additively. "Run by Claude at …" is when the tool
+  call started, or its turn for one recorded before that was kept.
+- A terminal thread may work in a worktree of its own, from any start point
+  (ADR 0022) and with the user's setup script (ADR 0021), whose steps show
+  over its terminal: it has no composer. An issue is not offered to one, as
+  it goes with a first message.
 - A client that falls behind gets the screens again rather than what it
   missed.
 - Every client is told how many terminals each thread has open
   (`terminal_counts`), whether or not it follows one, for the count on the
   button.
 - A terminal has one size, the last client's to say.
-- Next: searching a terminal, notifications when one rings
-  the bell, and a thread's setup script.
+- Next: searching a terminal, and notifications when one rings the bell.

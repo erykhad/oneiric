@@ -41,6 +41,7 @@ const LOADER_ICON: &str = "icons/loader-circle.svg";
 const UNDO_ICON: &str = "icons/undo-2.svg";
 const REMOTE_MENU_LABEL: &str = "More remote actions";
 const UNCOMMIT_LABEL: &str = "Uncommit";
+const UNDO_TURN: &str = "Undo turn";
 const MAXIMIZE_ICON: &str = "icons/maximize-2.svg";
 const MINIMIZE_ICON: &str = "icons/minimize-2.svg";
 /// The commit editor: six lines of 12px code type, Zed's panel editor's
@@ -408,7 +409,12 @@ impl WorkspaceView {
 
     /// The user picked `choice`: send it with the box's message, or ask
     /// first.
-    fn click_git(&mut self, choice: GitChoice, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn click_git(
+        &mut self,
+        choice: GitChoice,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let message = self.commit_box.text(cx);
         let click = self.model.click_git(choice, &message);
         self.git_clicked(click, cx);
@@ -492,6 +498,56 @@ impl WorkspaceView {
                                     here(GuardAnswer::CommitHere, cx);
                                     window.close_dialog(cx);
                                 }),
+                        ),
+                )
+        });
+    }
+
+    /// Ask before undoing turn `turn`: it puts back every file that changed
+    /// while the turn ran, also one the user changed meanwhile, which only
+    /// the Changes tab lists, so that opens beside the question.
+    pub(super) fn confirm_undo(&mut self, turn: u64, window: &mut Window, cx: &mut Context<Self>) {
+        self.review_turn(turn, cx);
+        let view = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, _window, cx| {
+            let colors = cx.colors();
+            let view = view.clone();
+            dialog
+                .title(div().typography(TextSize::Ui, cx).child("Undo this turn?"))
+                .w(DIALOG_WIDTH)
+                .child(
+                    div()
+                        .typography(TextSize::Ui, cx)
+                        .text_color(colors.text_muted)
+                        .child(
+                            "Every file that changed while it ran goes back to how it was, \
+                             also one you changed yourself meanwhile. The Changes tab lists \
+                             them. If one was changed again since, nothing is undone.",
+                        ),
+                )
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            Button::new(selector::UNDO_CANCEL)
+                                .label("Cancel")
+                                .outline()
+                                .small()
+                                .on_click(|_, window, cx| window.close_dialog(cx))
+                                .tagged(Tag::new(selector::UNDO_CANCEL, Role::Button, "Cancel")),
+                        )
+                        .child(
+                            Button::new(selector::UNDO_CONFIRM)
+                                .label(UNDO_TURN)
+                                .danger()
+                                .small()
+                                .on_click(move |_, window, cx| {
+                                    let _ = view.update(cx, |this, cx| {
+                                        let submitted = this.model.submit_undo_turn(turn);
+                                        this.emit_submitted(submitted, cx);
+                                    });
+                                    window.close_dialog(cx);
+                                })
+                                .tagged(Tag::new(selector::UNDO_CONFIRM, Role::Button, UNDO_TURN)),
                         ),
                 )
         });

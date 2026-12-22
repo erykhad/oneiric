@@ -394,7 +394,7 @@ mod tests {
     fn send_to(thread: u64) -> Command {
         Command::SendMessage {
             thread_id: ThreadId::new(thread),
-            text: "hi".into(),
+            message: "hi".into(),
         }
     }
 
@@ -405,9 +405,11 @@ mod tests {
     /// The effect a message to thread `thread` asks for, as turn `turn`.
     fn run_turn(thread: u64, turn: u64) -> Effect {
         Effect::RunTurn {
+            effort: None,
+            model: None,
             thread_id: ThreadId::new(thread),
             turn,
-            text: "hi".into(),
+            message: "hi".into(),
             folder: WorkingFolder::Home,
             resume: None,
             auto_resume: None,
@@ -418,6 +420,7 @@ mod tests {
     /// Thread 1's turn `turn` ended, as a result or a report.
     fn end(turn: u64) -> Command {
         Command::EndTurn {
+            model: None,
             thread_id: ThreadId::new(1),
             turn,
             outcome: TurnOutcome::Completed,
@@ -435,6 +438,9 @@ mod tests {
 
     fn create(title: &str) -> Command {
         Command::CreateThread {
+            setup: Default::default(),
+            issue: None,
+            model: None,
             title: title.into(),
             project_id: None,
         }
@@ -463,6 +469,7 @@ mod tests {
                     created_at: Timestamp::from_millis(1),
                 },
                 Event::TurnStarted {
+                    attachments: Vec::new(),
                     thread_id: ThreadId::new(1),
                     turn: 1,
                     text: Some("hi".into()),

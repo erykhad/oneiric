@@ -46,12 +46,15 @@ deny = [
   { crate = "gpui-component", wrappers = ["oneiric-ui", "oneiric", "oneiric-automation"] },
   # oneiric-ui only in its tests (fonts through the real platform).
   { crate = "gpui_platform", wrappers = ["oneiric-ui", "oneiric", "oneiric-automation"] },
+  # Only the server talks to GitHub (ADR 0020); clients get pull requests
+  # through the protocol. (oneiric-github itself: its tests of its fake gh.)
+  { crate = "oneiric-github", wrappers = ["oneiric-server", "oneiric-github"] },
   # Only the server may reach into the engine.
   { crate = "oneiric-engine", wrappers = ["oneiric-server"] },
   # Only the daemon reads and writes settings.json (ADR 0006); clients go
   # through the protocol.
   { crate = "oneiric-settings", wrappers = ["oneiric-server"] },
-  # Terminals run in the daemon (ADR 0020); clients draw what it sends.
+  # Terminals run in the daemon (ADR 0026); clients draw what it sends.
   { crate = "oneiric-pty", wrappers = ["oneiric-server"] },
   { crate = "portable-pty", wrappers = ["oneiric-pty"] },
   # The dev-only control surface's MCP SDK stays in oneiric-automation.

@@ -8,7 +8,8 @@
 //! arrive after each (re)connect and on change, and follows the transcript
 //! of the thread the UI last asked for ([`CommandSender::watch_transcript`]),
 //! again after each reconnect.
-//! It reconnects every second, resuming from the last change it saw. A
+//! It reconnects every second (or at once, [`CommandSender::reconnect`]),
+//! resuming from the last change it saw. A
 //! daemon that does not complete the handshake within [`CONNECT_TIMEOUT`]
 //! counts as a failed connection attempt.
 //!
@@ -27,12 +28,18 @@
 
 use std::time::Duration;
 
+use base64::Engine as _;
 use oneiric_client::{Client, Incoming, Reply, Resume};
+use oneiric_protocol::composer::{WireFoundFile, WirePlace, WireSlashCommand};
 use oneiric_protocol::git::{
     WireChangeSources, WireChangesSource, WireGitStatus, WireSourceChanges,
 };
 use oneiric_protocol::providers::WireProviderStatus;
+use oneiric_protocol::pull_requests::{
+    WireDetailOptions, WirePullRequestChanges, WirePullRequestList, WirePullRequestView,
+};
 use oneiric_protocol::settings::{SettingStatus, Settings};
+use oneiric_protocol::start::WireStartKind;
 use oneiric_protocol::terminal::{
     TerminalId, WireBlock, WireScript, WireTerminal, WireTerminalCount,
 };
@@ -43,7 +50,10 @@ use oneiric_protocol::usage::WireUsage;
 use oneiric_protocol::{
     ProjectId, ServerMessage, ThreadId, WireCommand, WireMachine, WireProject, WireThread,
 };
+use oneiric_ui::view_model::pull_request_panel::editing::OptionsRequest;
+use oneiric_ui::view_model::pull_request_panel::{Followed, PullRequestKey, PullRequestRequest};
 use oneiric_ui::view_model::settings::{SETTINGS_CHANGED, SettingWrite};
+use oneiric_ui::view_model::start_from::{NoStartPoints, StartPoints};
 use oneiric_ui::view_model::terminals::{TerminalReply, TerminalRequest};
 use oneiric_ui::view_model::{CommandOutcome, NOT_CONNECTED, SubmissionId};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
@@ -90,6 +100,31 @@ pub enum Update {
         thread_id: ThreadId,
         draft: Result<(String, String), String>,
     },
+    /// What the daemon found for start picker search `search`
+    /// ([`CommandSender::find_start_points`]): where a new branch starts,
+    /// if known, and what was found; or why nothing was.
+    StartPoints {
+        search: u64,
+        found: Result<StartPoints, NoStartPoints>,
+    },
+    /// The files found for search `id` ([`CommandSender::find_files`]), or
+    /// why there are none.
+    FilesFound {
+        id: u64,
+        found: Result<Vec<WireFoundFile>, String>,
+    },
+    /// The commands and skills asked for under `id`
+    /// ([`CommandSender::list_commands`]), or why they are not known.
+    CommandsListed {
+        id: u64,
+        found: Result<Vec<WireSlashCommand>, String>,
+    },
+    /// Where the daemon keeps the image sent under `id`
+    /// ([`CommandSender::save_image`]), or why it does not.
+    ImageSaved {
+        id: u64,
+        saved: Result<String, String>,
+    },
     /// The daemon's settings, as they now are.
     Settings {
         settings: Settings,
@@ -107,6 +142,9 @@ pub enum Update {
     /// The providers the daemon has, each with its setup as it last
     /// checked it: the whole list.
     Providers(Vec<WireProviderStatus>),
+    /// GitHub as the daemon last read it through the user's `gh`: whether
+    /// it is signed in, and every thread's pull request.
+    Github(oneiric_protocol::github::WireGithub),
     /// A page of the followed thread's turns: the newest (`before` is
     /// `None`) or one asked for with [`CommandSender::read_transcript`].
     TranscriptPage {
@@ -172,6 +210,38 @@ pub enum Update {
         seq: u64,
         entry: WireEntryAt,
     },
+    /// The pull requests of the thread the Pull requests panel follows
+    /// ([`CommandSender::watch_pull_requests`]), as just read.
+    PullRequests {
+        thread_id: ThreadId,
+        list: WirePullRequestList,
+    },
+    /// What became of request `id` on pull request `key`
+    /// ([`CommandSender::act_on_pull_request`]).
+    PullRequestActed {
+        key: PullRequestKey,
+        id: u64,
+        outcome: CommandOutcome,
+    },
+    /// What the detail asked about as `id` can be set to
+    /// ([`CommandSender::read_pull_request_options`]), or why that is not
+    /// known.
+    PullRequestOptions {
+        id: u64,
+        options: Result<WireDetailOptions, CommandOutcome>,
+    },
+    /// What the open pull request changes, as just read.
+    PullRequestChanges {
+        thread_id: ThreadId,
+        number: u64,
+        changes: Box<WirePullRequestChanges>,
+    },
+    /// The pull request the panel has open, as just read.
+    PullRequest {
+        thread_id: ThreadId,
+        number: u64,
+        view: Box<WirePullRequestView>,
+    },
     /// The followed thread's terminals.
     Terminals {
         thread_id: ThreadId,
@@ -217,6 +287,12 @@ enum Submission {
     Setting(SubmissionId, SettingWrite),
     /// Check the providers again; nothing replies but their statuses.
     CheckProviders,
+    /// Read the pull requests again; nothing replies but them.
+    RefreshPullRequests,
+    /// Do this to a pull request.
+    ActOnPullRequest(PullRequestRequest),
+    /// Read what a pull request's detail can be set to.
+    ReadPullRequestOptions(OptionsRequest),
     /// Stage or unstage these paths of this thread's folder; nothing
     /// replies but the status.
     StageFiles {
@@ -239,6 +315,9 @@ enum Submission {
     /// Follow this subagent (thread and task), or none; kept across
     /// reconnects.
     FollowSubagent(Option<(ThreadId, String)>),
+    /// Follow this thread's pull requests, this one of them (or none), and
+    /// its diffs or not; kept across reconnects.
+    FollowPullRequests(Followed),
     /// Read the page of a thread's turns before `before`.
     ReadTranscript {
         thread_id: ThreadId,
@@ -246,6 +325,33 @@ enum Submission {
     },
     /// Ask for a commit message drafted for this thread's changes.
     DraftCommitMessage(ThreadId),
+    /// Ask what a worktree in a project can start from.
+    FindStartPoints {
+        search: u64,
+        project_id: ProjectId,
+        kind: WireStartKind,
+        query: String,
+    },
+    /// Find files to mention in this folder.
+    FindFiles {
+        id: u64,
+        place: WirePlace,
+        query: String,
+    },
+    /// Ask which commands and skills a message in this folder can start
+    /// with.
+    ListCommands {
+        id: u64,
+        place: WirePlace,
+    },
+    /// Have the daemon keep an image.
+    SaveImage {
+        id: u64,
+        media_type: String,
+        bytes: Vec<u8>,
+    },
+    /// Try the daemon again now; nothing while connected.
+    Reconnect,
     /// Follow this thread's terminals (or none); kept across reconnects.
     FollowTerminals(Option<ThreadId>),
     Terminal(TerminalRequest),
@@ -259,6 +365,17 @@ enum Origin {
     Setting(SubmissionId),
     /// A commit message drafted for this thread.
     Draft(ThreadId),
+    /// This request, on this pull request.
+    PullRequest(PullRequestKey, u64),
+    /// A pull request's detail's options, asked for as this.
+    Options(u64),
+    /// The start picker's search with this id.
+    Search(u64),
+    /// The composer's search for files, question for commands and image,
+    /// each with its id.
+    Files(u64),
+    Commands(u64),
+    Image(u64),
     /// A request about this thread's terminals.
     Terminal(ThreadId),
 }
@@ -276,14 +393,26 @@ impl Submission {
                 | TerminalRequest::Close { thread_id, .. }
                 | TerminalRequest::EditScripts(thread_id),
             ) => Some(Origin::Terminal(*thread_id)),
+            Submission::ActOnPullRequest(request) => Some(Origin::PullRequest(
+                (request.thread_id, request.number),
+                request.id,
+            )),
+            Submission::ReadPullRequestOptions(request) => Some(Origin::Options(request.id)),
+            Submission::FindStartPoints { search, .. } => Some(Origin::Search(*search)),
+            Submission::FindFiles { id, .. } => Some(Origin::Files(*id)),
+            Submission::ListCommands { id, .. } => Some(Origin::Commands(*id)),
+            Submission::SaveImage { id, .. } => Some(Origin::Image(*id)),
             Submission::Terminal(_)
             | Submission::FollowTerminals(_)
             | Submission::CheckProviders
+            | Submission::Reconnect
+            | Submission::RefreshPullRequests
             | Submission::StageFiles { .. }
             | Submission::ReadChanges { .. }
             | Submission::ReadChangeSources(_)
             | Submission::Follow(_)
             | Submission::FollowSubagent(_)
+            | Submission::FollowPullRequests(..)
             | Submission::ReadTranscript { .. } => None,
         }
     }
@@ -303,6 +432,32 @@ impl Origin {
                 thread_id,
                 reply: Err(problem(&outcome)),
             },
+            Origin::PullRequest(key, id) => Update::PullRequestActed { key, id, outcome },
+            Origin::Options(id) => Update::PullRequestOptions {
+                id,
+                options: Err(outcome),
+            },
+            Origin::Search(search) => Update::StartPoints {
+                search,
+                found: Err(match outcome {
+                    CommandOutcome::NotSent(reason) | CommandOutcome::Unknown(reason) => {
+                        NoStartPoints::Unanswered(reason)
+                    }
+                    outcome => NoStartPoints::Refused(problem(&outcome)),
+                }),
+            },
+            Origin::Files(id) => Update::FilesFound {
+                id,
+                found: Err(problem(&outcome)),
+            },
+            Origin::Commands(id) => Update::CommandsListed {
+                id,
+                found: Err(problem(&outcome)),
+            },
+            Origin::Image(id) => Update::ImageSaved {
+                id,
+                saved: Err(problem(&outcome)),
+            },
         }
     }
 
@@ -315,6 +470,39 @@ impl Origin {
                     draft: Ok((subject, body)),
                 }
             }
+            (Origin::Options(id), Reply::PullRequestOptions(options)) => {
+                Update::PullRequestOptions {
+                    id,
+                    options: Ok(options),
+                }
+            }
+            (
+                Origin::Search(search),
+                Reply::StartPoints {
+                    no_repository,
+                    base,
+                    points,
+                },
+            ) => Update::StartPoints {
+                search,
+                found: Ok(StartPoints {
+                    no_repository,
+                    base,
+                    points,
+                }),
+            },
+            (Origin::Files(id), Reply::Files(files)) => Update::FilesFound {
+                id,
+                found: Ok(files),
+            },
+            (Origin::Commands(id), Reply::SlashCommands(commands)) => Update::CommandsListed {
+                id,
+                found: Ok(commands),
+            },
+            (Origin::Image(id), Reply::ImageSaved { path }) => Update::ImageSaved {
+                id,
+                saved: Ok(path),
+            },
             (Origin::Terminal(thread_id), Reply::TerminalOpened(id)) => Update::TerminalReply {
                 thread_id,
                 reply: Ok(TerminalReply::Opened(id)),
@@ -368,6 +556,19 @@ impl CommandSender {
         self.submit(Submission::CheckProviders)
     }
 
+    /// Read every thread's pull request, and the followed panel's, again
+    /// now; they arrive as [`Update::Github`], [`Update::PullRequests`] and
+    /// [`Update::PullRequest`]. Dropped while not connected.
+    pub fn refresh_pull_requests(&self) {
+        let _ = self.submit(Submission::RefreshPullRequests);
+    }
+
+    /// Do what `request` says to a pull request; what became of it
+    /// arrives as [`Update::PullRequestActed`].
+    pub fn act_on_pull_request(&self, request: PullRequestRequest) -> Result<(), String> {
+        self.submit(Submission::ActOnPullRequest(request))
+    }
+
     /// Read `thread_id`'s changes from `source`; they arrive as
     /// [`Update::Changes`]. Dropped while not connected.
     pub fn read_changes(&self, request_id: u64, thread_id: ThreadId, source: WireChangesSource) {
@@ -408,6 +609,20 @@ impl CommandSender {
         let _ = self.submit(Submission::FollowSubagent(subagent));
     }
 
+    /// Read what `request` asks about; it arrives as
+    /// [`Update::PullRequestOptions`].
+    pub fn read_pull_request_options(&self, request: OptionsRequest) -> Result<(), String> {
+        self.submit(Submission::ReadPullRequestOptions(request))
+    }
+
+    /// Follow `followed`: a thread's pull requests (none: stop), one of
+    /// them and its diffs. They arrive as [`Update::PullRequests`],
+    /// [`Update::PullRequest`] and [`Update::PullRequestChanges`], now,
+    /// every minute and after every reconnect.
+    pub fn watch_pull_requests(&self, followed: Followed) {
+        let _ = self.submit(Submission::FollowPullRequests(followed));
+    }
+
     /// Ask for the page of `thread_id`'s turns before `before`; it arrives
     /// as [`Update::TranscriptPage`], if the connection holds.
     pub fn read_transcript(&self, thread_id: ThreadId, before: u64) {
@@ -432,6 +647,52 @@ impl CommandSender {
     /// dropped while not connected.
     pub fn terminal(&self, request: TerminalRequest) {
         let _ = self.submit(Submission::Terminal(request));
+    }
+
+    /// Ask what a worktree in `project_id` can start from: `kind` matching
+    /// `query`. It arrives as [`Update::StartPoints`] under `search`, or
+    /// why nothing was found.
+    pub fn find_start_points(
+        &self,
+        search: u64,
+        project_id: ProjectId,
+        kind: WireStartKind,
+        query: String,
+    ) {
+        let _ = self.submit(Submission::FindStartPoints {
+            search,
+            project_id,
+            kind,
+            query,
+        });
+    }
+
+    /// Find files matching `query` in `place`'s folder. They arrive as
+    /// [`Update::FilesFound`] under `id`.
+    pub fn find_files(&self, id: u64, place: WirePlace, query: String) {
+        let _ = self.submit(Submission::FindFiles { id, place, query });
+    }
+
+    /// Ask which commands and skills a message in `place` can start with.
+    /// They arrive as [`Update::CommandsListed`] under `id`.
+    pub fn list_commands(&self, id: u64, place: WirePlace) {
+        let _ = self.submit(Submission::ListCommands { id, place });
+    }
+
+    /// Have the daemon keep an image. Where it is arrives as
+    /// [`Update::ImageSaved`] under `id`.
+    pub fn save_image(&self, id: u64, media_type: String, bytes: Vec<u8>) {
+        let _ = self.submit(Submission::SaveImage {
+            id,
+            media_type,
+            bytes,
+        });
+    }
+
+    /// Try to reach the daemon now, not once the wait between tries is
+    /// over; nothing while connected.
+    pub fn reconnect(&self) {
+        let _ = self.submit(Submission::Reconnect);
     }
 
     fn submit(&self, submission: Submission) -> Result<(), String> {
@@ -469,11 +730,13 @@ pub fn start(url: String) -> std::io::Result<Connection> {
 }
 
 /// What the UI follows, followed again on every connection: a thread's
-/// transcript (with its tasks), a subagent, and a thread's terminals.
+/// transcript (with its tasks), a subagent, the Pull requests panel's
+/// thread and pull request, and a thread's terminals.
 #[derive(Debug, Default)]
 struct Following {
     thread: Option<ThreadId>,
     subagent: Option<(ThreadId, String)>,
+    pull_requests: Followed,
     terminals: Option<ThreadId>,
 }
 
@@ -536,11 +799,10 @@ async fn run(
         if updates.send(Update::Disconnected(reason)).is_err() {
             return;
         }
+        // "Retry now" ends the wait.
         let retry = tokio::time::sleep(RETRY_AFTER);
-        if refusing_commands(retry, &mut commands, &mut following, &updates)
-            .await
-            .is_none()
-        {
+        let waited = refusing(retry, &mut commands, &mut following, &updates, true).await;
+        if matches!(waited, Refused::Shutdown) {
             return;
         }
     }
@@ -565,6 +827,9 @@ async fn serve(
     if let Err(err) = client.watch_providers().await {
         return Stop::Lost(err.to_string());
     }
+    if let Err(err) = client.watch_github().await {
+        return Stop::Lost(err.to_string());
+    }
     if following.thread.is_some()
         && let Err(err) = client.watch_transcript(following.thread).await
     {
@@ -572,6 +837,11 @@ async fn serve(
     }
     if let Some((thread_id, task_id)) = following.subagent.clone()
         && let Err(err) = client.watch_subagent(thread_id, Some(task_id)).await
+    {
+        return Stop::Lost(err.to_string());
+    }
+    if following.pull_requests.thread_id.is_some()
+        && let Err(err) = watch(&mut client, following.pull_requests).await
     {
         return Stop::Lost(err.to_string());
     }
@@ -596,7 +866,7 @@ async fn serve(
                         Update::ProjectUpserted(project)
                     }
                     Ok(Incoming::Message(ServerMessage::ThreadUpserted { thread, .. })) => {
-                        Update::ThreadUpserted(thread)
+                        Update::ThreadUpserted(*thread)
                     }
                     Ok(Incoming::Message(ServerMessage::ProjectRemoved { project_id, .. })) => {
                         Update::ProjectRemoved(project_id)
@@ -614,6 +884,7 @@ async fn serve(
                     Ok(Incoming::Message(ServerMessage::Providers { providers })) => {
                         Update::Providers(providers)
                     }
+                    Ok(Incoming::Message(ServerMessage::Github(github))) => Update::Github(github),
                     Ok(Incoming::Message(ServerMessage::TranscriptPage {
                         thread_id,
                         before,
@@ -666,7 +937,18 @@ async fn serve(
                         task_id,
                         seq,
                         entry,
-                    })) => Update::SubagentChanged { thread_id, task_id, seq, entry },
+                    })) => Update::SubagentChanged { thread_id, task_id, seq, entry: *entry },
+                    Ok(Incoming::Message(ServerMessage::PullRequests { thread_id, list })) => {
+                        Update::PullRequests { thread_id, list }
+                    }
+                    Ok(Incoming::Message(ServerMessage::PullRequest { thread_id, number, view })) => {
+                        Update::PullRequest { thread_id, number, view }
+                    }
+                    Ok(Incoming::Message(ServerMessage::PullRequestChanges {
+                        thread_id,
+                        number,
+                        changes,
+                    })) => Update::PullRequestChanges { thread_id, number, changes },
                     Ok(Incoming::Message(ServerMessage::Terminals { thread_id, terminals })) => {
                         Update::Terminals { thread_id, terminals }
                     }
@@ -736,6 +1018,10 @@ async fn serve(
                             },
                         }
                     }
+                    Submission::FollowPullRequests(followed) => {
+                        following.pull_requests = followed;
+                        watch(&mut client, followed).await
+                    }
                     Submission::FollowTerminals(thread_id) => {
                         following.terminals = thread_id;
                         client.watch_terminals(thread_id).await
@@ -749,6 +1035,33 @@ async fn serve(
                             .draft_commit_message(thread_id, Origin::Draft(thread_id))
                             .await
                     }
+                    Submission::FindStartPoints {
+                        search,
+                        project_id,
+                        kind,
+                        query,
+                    } => {
+                        client
+                            .find_start_points(project_id, kind, &query, Origin::Search(search))
+                            .await
+                    }
+                    Submission::FindFiles { id, place, query } => {
+                        client.find_files(place, &query, Origin::Files(id)).await
+                    }
+                    Submission::ListCommands { id, place } => {
+                        client.list_slash_commands(place, Origin::Commands(id)).await
+                    }
+                    Submission::SaveImage {
+                        id,
+                        media_type,
+                        bytes,
+                    } => {
+                        let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+                        client
+                            .save_image(media_type, data, Origin::Image(id))
+                            .await
+                    }
+                    Submission::Reconnect => Ok(()),
                     Submission::Command(id, command) => {
                         client.send_command(command, Origin::Command(id)).await
                     }
@@ -768,6 +1081,33 @@ async fn serve(
                         }
                     }
                     Submission::CheckProviders => client.check_providers().await,
+                    Submission::RefreshPullRequests => client.refresh_pull_requests().await,
+                    Submission::ActOnPullRequest(request) => {
+                        let PullRequestRequest {
+                            id,
+                            thread_id,
+                            repository,
+                            number,
+                            action,
+                        } = request;
+                        let origin = Origin::PullRequest((thread_id, number), id);
+                        client
+                            .act_on_pull_request(thread_id, repository, number, action, origin)
+                            .await
+                    }
+                    Submission::ReadPullRequestOptions(request) => {
+                        let (thread_id, number) = request.key;
+                        let origin = Origin::Options(request.id);
+                        client
+                            .read_pull_request_options(
+                                thread_id,
+                                request.repository,
+                                number,
+                                request.field,
+                                origin,
+                            )
+                            .await
+                    }
                     Submission::StageFiles {
                         thread_id,
                         paths,
@@ -807,6 +1147,15 @@ async fn serve(
         }
     }
     stop
+}
+
+async fn watch(
+    client: &mut Client<Origin>,
+    followed: Followed,
+) -> Result<(), oneiric_client::ClientError> {
+    client
+        .watch_pull_requests(followed.thread_id, followed.number, followed.changes)
+        .await
 }
 
 /// The size a terminal opens in: the view that shows it gives it its own at
@@ -888,6 +1237,14 @@ fn outcome(reply: Reply) -> CommandOutcome {
         // Only a draft request gets this, and it is read as a draft
         // ([`Origin::reply`]) before it gets here.
         Reply::CommitMessageDraft { .. } => CommandOutcome::Accepted,
+        // Only a request for a detail's options gets this, likewise.
+        Reply::PullRequestOptions(_) => CommandOutcome::Accepted,
+        // Only a start picker's search gets this, read as such first.
+        Reply::StartPoints { .. } => CommandOutcome::Accepted,
+        // As do only the composer's questions these.
+        Reply::Files(_) | Reply::SlashCommands(_) | Reply::ImageSaved { .. } => {
+            CommandOutcome::Accepted
+        }
         // Nor these but a terminal request, which reads them the same way.
         Reply::TerminalOpened(_)
         | Reply::ScriptsFile(_)
@@ -906,25 +1263,56 @@ async fn refusing_commands<T>(
     following: &mut Following,
     updates: &UnboundedSender<Update>,
 ) -> Option<T> {
+    match refusing(future, commands, following, updates, false).await {
+        Refused::Done(output) => Some(output),
+        Refused::Reconnect | Refused::Shutdown => None,
+    }
+}
+
+/// How [`refusing`] ended.
+enum Refused<T> {
+    Done(T),
+    /// The user asked to try the daemon now.
+    Reconnect,
+    /// The UI went away.
+    Shutdown,
+}
+
+/// [`refusing_commands`], which with `reconnects` also ends when the user
+/// asks to try the daemon now.
+async fn refusing<T>(
+    future: impl Future<Output = T>,
+    commands: &mut UnboundedReceiver<Submission>,
+    following: &mut Following,
+    updates: &UnboundedSender<Update>,
+    reconnects: bool,
+) -> Refused<T> {
     tokio::pin!(future);
     loop {
         tokio::select! {
-            output = &mut future => return Some(output),
-            command = commands.recv() => match command? {
-                Submission::Follow(thread_id) => following.thread = thread_id,
-                Submission::FollowSubagent(subagent) => following.subagent = subagent,
-                Submission::FollowTerminals(thread_id) => following.terminals = thread_id,
-                // An earlier page, a check of the providers and a git
-                // status refresh are dropped: the next connection sends the
-                // newest page and the git status as it follows the thread,
-                // and the settings window offers Check again only while
-                // connected.
-                submission => {
-                    if let Some(origin) = submission.origin() {
-                        let outcome = CommandOutcome::NotSent(NOT_CONNECTED.to_owned());
-                        updates.send(origin.outcome(outcome)).ok()?;
+            output = &mut future => return Refused::Done(output),
+            command = commands.recv() => match command {
+                None => return Refused::Shutdown,
+                Some(submission) => match submission {
+                    Submission::Reconnect if reconnects => return Refused::Reconnect,
+                    Submission::Follow(thread_id) => following.thread = thread_id,
+                    Submission::FollowSubagent(subagent) => following.subagent = subagent,
+                    Submission::FollowPullRequests(followed) => following.pull_requests = followed,
+                    Submission::FollowTerminals(thread_id) => following.terminals = thread_id,
+                    // An earlier page, a check of the providers and a git
+                    // status refresh are dropped: the next connection sends
+                    // the newest page and the git status as it follows the
+                    // thread, and the settings window offers Check again
+                    // only while connected.
+                    submission => {
+                        if let Some(origin) = submission.origin() {
+                            let outcome = CommandOutcome::NotSent(NOT_CONNECTED.to_owned());
+                            if updates.send(origin.outcome(outcome)).is_err() {
+                                return Refused::Shutdown;
+                            }
+                        }
                     }
-                }
+                },
             },
         }
     }

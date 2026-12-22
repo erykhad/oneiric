@@ -1,4 +1,4 @@
-//! A terminal drawn in a window (ADR 0020): an emulator of what the daemon
+//! A terminal drawn in a window (ADR 0026): an emulator of what the daemon
 //! sends ([`Emulator`]), the element that draws its grid, and the view that
 //! takes keys and the mouse ([`TerminalView`]).
 //!

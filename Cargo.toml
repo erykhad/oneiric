@@ -10,6 +10,7 @@ publish = false
 
 [workspace.dependencies]
 # First-party crates
+base64 = "0.23.1"
 oneiric-core = { path = "crates/oneiric-core" }
 oneiric-protocol = { path = "crates/oneiric-protocol" }
 oneiric-store = { path = "crates/oneiric-store" }
@@ -25,6 +26,7 @@ oneiric-install = { path = "crates/oneiric-install" }
 oneiric-settings = { path = "crates/oneiric-settings" }
 oneiric-provider-claude = { path = "crates/oneiric-provider-claude" }
 oneiric-git = { path = "crates/oneiric-git" }
+oneiric-github = { path = "crates/oneiric-github" }
 oneiric-pty = { path = "crates/oneiric-pty" }
 
 # Third-party crates. Pin fast-moving UI crates exactly.

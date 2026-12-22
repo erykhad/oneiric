@@ -22,7 +22,7 @@
   ADR 0011).
 - **Terminal**: a program on a pseudo-terminal in a thread's folder, with
   its screen and scrollback, owned by the daemon and drawn by clients (ADR
-  0020): a shell, or a command that stays to be read once it ends. Not in
+  0026): a shell, or a command that stays to be read once it ends. Not in
   the event log; kept in the state directory to show again after a
   restart.
 - **Block (terminal)**: a command run at a terminal's prompt and what it
@@ -109,13 +109,34 @@
   one provider session at a time; it is not the thread.
 - **Working folder**: the folder a thread's provider runs in: its project's
   root, its own worktree, or the user's home folder for a thread in no project.
-- **Worktree (thread's)**: a git worktree of a thread's project on a
-  branch of its own (`oneiric/thread-<id>`), made by the daemon outside
-  the repository when the thread asks for one (ADR 0014). Being made,
+- **Worktree (thread's)**: a git worktree of a thread's project, made by
+  the daemon outside the repository when the thread asks for one (ADR
+  0014), on a branch of its own (`oneiric/thread-<id>`, or named after an
+  issue) or on an existing branch it checks out (ADR 0022). Being made,
   ready (its working folder from then on) or failed. Opt-in per thread;
   the project remembers its last thread's choice. Deleting the thread
-  removes it and its branch, uncommitted changes included; archiving
-  keeps it.
+  removes it, uncommitted changes included, and the branch if the thread
+  made it; archiving keeps it.
+- **Start point**: what a thread's worktree starts from (ADR 0022): the
+  current commit, the latest of the default branch or another base branch
+  (fetched from `origin`), an existing branch, an open pull request's
+  head, or an issue.
+- **Base branch**: the branch a worktree's new branch starts from; the
+  thread never works on it.
+- **Seed (thread's)**: what goes before the first message the user sends
+  a thread: the issue it started from, read through `gh` (ADR 0022).
+- **Attachment**: what goes with a message besides its words: a file or
+  folder, an image, or an issue or pull request of the project's repository
+  (ADR 0025). Recorded as the user sent it, and read when the message goes
+  to the provider.
+- **Mention**: a file named in a message's words (`@src/limit.rs`), which
+  the agent reads itself.
+- **Effort (thread's)**: how hard a thread's model thinks, one of the levels
+  the model lists; a thread with none of its own runs the provider's
+  default.
+- **Model (thread's)**: the model a thread's provider runs, picked in its
+  composer by the name the provider lists it under; a thread with none of
+  its own follows the user's setting. It changes with the next turn.
 - **Git status (thread's)**: what git says of a thread's working folder
   now: its branch, how far it is from its upstream, and each file that
   differs from the last commit (modified, added, deleted, renamed,
@@ -130,6 +151,18 @@
   opens a commit's changes in the Changes tab.
 - **`.worktreeinclude`**: a file at a repository's root naming, in
   `.gitignore` syntax, the untracked files a new worktree gets a copy of.
+- **Setup script**: the user's command (`git.setupScript`, such as
+  `pnpm install`) that the daemon runs in each new worktree once its
+  `.worktreeinclude` files are copied in, through the platform's shell,
+  before the thread's first turn (ADR 0021). A worktree is then being set
+  up; a script that fails leaves it ready with a warning, the setup
+  failure, until the thread's next turn, a retry or "Continue without
+  setup".
+- **Setup steps**: a new worktree's setup as the daemon lists it over the
+  thread's composer: making it, copying its `.worktreeinclude` files in,
+  and the setup script if there is one, each pending, running, done or
+  failed (ADR 0021). A failed step can be retried
+  (`retry_worktree_setup`), which runs it again from there.
 - **Commit message draft**: a subject and body a small model writes,
   through the user's own `claude`, for everything a thread has changed in
   its working folder (`draft_commit_message`, ADR 0016). A query: it
@@ -153,6 +186,25 @@
   changes). Logged as
   events, one at a time and never during a turn; shown on the thread's
   row and as one entry in its last turn.
+- **Pull request (thread's)**: the open (else newest) pull request of
+  the branch a thread's working folder pushes to, as GitHub says through
+  the user's own `gh`: number, title, state (open, draft, merged,
+  closed), review decision, checks rollup, base branch. Read for every
+  shown thread in one batched query by one daemon-wide monitor while
+  clients watch, never logged (ADR 0020).
+- **Stack**: pull requests based on one another, each merging into the
+  branch of the one under it, down to the repository's default branch.
+  The open pull request's header shows the one it sits in; the one under
+  it merges first (ADR 0023).
+- **Pull requests panel**: the right pane's panel listing the selected
+  thread's pull requests, those opened from the branches it works on
+  (every branch its own worktree has had checked out, else the branch
+  checked out in its project's folder), and opening one as GitHub's page
+  shows it, to comment on, edit, review, merge or close; read on demand for
+  the connection that shows it (ADR 0023).
+- **Review thread**: comments on lines of a pull request's diff, answered
+  and resolved as one. **Pending review**: the user's review not yet
+  submitted, its comments seen only by them; it lives on GitHub (ADR 0023).
 - **Pending request**: something a provider asked during a turn that waits
   for the user's answer: an approval, a question, or a plan to accept. It
   ends when answered, withdrawn by the provider, or when its turn ends
@@ -163,7 +215,7 @@
   provider offers it. The thread's row lists
   each with the tool, what it acts on (its subject: a command, a file)
   and what the provider says it does; the desktop shows each as a card
-  over the composer. A request's kind says which answer it takes
+  in the conversation, where the call was made. A request's kind says which answer it takes
   (`RequestKind`): allow or deny, answers, or a plan's approval.
 - **Question (request)**: a pending request with the provider's
   questions (Claude's `AskUserQuestion`), each with options (one to
@@ -188,9 +240,9 @@
   (`providers.claude.permissionMode`), supervised by default (edits and
   commands that are not read-only ask); each provider declares the modes
   it has. **Thread's own mode**: the mode a thread keeps once the user
-  approves a plan in a mode or always allows edits; every later start of
-  its provider sets it instead of the setting's, and its composer shows
-  it.
+  picks one in its composer, approves a plan in a mode or always allows
+  edits; every later start of its provider sets it instead of the
+  setting's.
 - **Tested range**: from the oldest to the newest provider version an adapter
   has golden transcripts for. Below it the provider is refused; above it, it
   runs with a warning.
@@ -206,7 +258,17 @@
 - **Providers section**: the settings window's first section: a card per
   provider the daemon says it has, with its setup and Check again (or,
   without the daemon's list, why there is none), then that provider's
-  settings (`providers.<id>.*`).
+  settings (`providers.<id>.*`). Coding agents only: GitHub is a source
+  control provider, shown under Source Control.
+- **Source control provider**: a service that hosts repositories and
+  their pull requests, reached through the user's own program for it:
+  today GitHub, through `gh` (ADR 0020). Not a provider: a provider runs
+  agents' turns.
+- **Source Control section**: the settings window's section for the
+  repositories threads work in (the `git.*` settings), the version control
+  the daemon drives (the user's `git`, found and its version) and the
+  source control providers (GitHub: `gh` found, its version, signed in as
+  whom), each as the daemon last checked it.
 - **Command**: a request to change state; may be rejected.
 - **Query (request)**: a request a connection answers without changing
   state (reading a transcript page, drafting a commit message); no event,
@@ -258,7 +320,7 @@
 - **Group**: a project's threads in the sidebar, or the threads in no
   project; it collapses as one.
 - **Draft**: a new thread being written in the centre pane for a group,
-  not yet sent; the composer creates it.
+  not yet sent; what is typed in its composer is the first message.
 - **Workspace event**: what the workspace view emits (`WorkspaceEvent`,
   GPUI's `EventEmitter`) instead of talking to the daemon; the root view
   subscribes and forwards `Submit` to its connection thread.

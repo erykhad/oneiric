@@ -1,4 +1,4 @@
-//! Terminals, as clients show them (ADR 0020).
+//! Terminals, as clients show them (ADR 0026).
 //!
 //! The daemon owns every terminal: its shell, its screen and its
 //! scrollback. A client that sends [`crate::ClientMessage::WatchTerminals`]

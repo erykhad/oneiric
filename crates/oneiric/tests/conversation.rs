@@ -21,26 +21,37 @@ fn a_sent_message_and_claudes_reply_show_in_the_conversation(cx: &mut TestAppCon
     let (view, cx) = open_app(cx, &daemon);
 
     click(cx, selector::COMPOSER_INPUT);
-    cx.simulate_input("Say hello");
+    // What is typed in a draft is the thread's first message, and names it.
+    cx.simulate_input("Reply with exactly the word: hello");
     click(cx, selector::NEW_THREAD_BUTTON);
     wait_until(cx, &view, "the new thread, selected", |view| {
-        has_row(view, "Say hello") && view.model().selected_thread().is_some()
+        has_row(view, "Reply with exactly the word: hello")
+            && view.model().selected_thread().is_some()
     });
-    // Its transcript is followed: the empty page has come.
-    wait_until(cx, &view, "the thread's empty transcript", |view| {
-        view.model().transcript().is_empty()
-    });
-
-    click(cx, selector::MESSAGE_INPUT);
-    cx.simulate_input("Reply with exactly the word: hello");
-    cx.simulate_keystrokes("enter");
     wait_until(cx, &view, "claude's reply in the conversation", |view| {
         let rows = view.model().transcript_rows();
         rows.contains(&Row::Text {
             text: "hello".into(),
         }) && rows.contains(&Row::User {
+            chips: Vec::new(),
             text: "Reply with exactly the word: hello".into(),
         })
     });
     assert!(cx.debug_bounds(selector::CONVERSATION).is_some());
+
+    // The thread's own composer sends it the next one.
+    click(cx, selector::MESSAGE_INPUT);
+    cx.simulate_input("And once more");
+    cx.simulate_keystrokes("enter");
+    wait_until(
+        cx,
+        &view,
+        "the second message in the conversation",
+        |view| {
+            view.model().transcript_rows().contains(&Row::User {
+                chips: Vec::new(),
+                text: "And once more".into(),
+            })
+        },
+    );
 }

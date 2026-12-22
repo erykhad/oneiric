@@ -13,7 +13,7 @@
 use gpui::{TestAppContext, VisualTestContext};
 use oneiric_protocol::{ProjectId, ThreadId, WireCommand};
 use oneiric_ui::elements::selector;
-use oneiric_ui::test_support::{click, open};
+use oneiric_ui::test_support::{click, first_message, open};
 use oneiric_ui::view_model::{Center, Group, RightTab, Selection, WorkspaceModel};
 
 /// GPUI finds debug selectors by `&'static str`; the sidebar's are made
@@ -41,7 +41,10 @@ fn plus_on_a_project_starts_a_thread_in_it(cx: &mut TestAppContext) {
     assert_eq!(
         recorder.sent(),
         [WireCommand::CreateThread {
-            title: "Port the sidebar".into(),
+            setup: first_message("Port the sidebar"),
+            issue: None,
+            model: None,
+            title: String::new(),
             project_id: Some(ProjectId::new(2)),
         }]
     );

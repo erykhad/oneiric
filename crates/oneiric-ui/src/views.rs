@@ -54,45 +54,61 @@
 //!   Zed's History tab lists them (`commits`); after them, a button that lets the pane fill
 //!   the window and a "More" menu. Or the subagents (`subagents`): the
 //!   selected thread's subagents and background commands, a subagent
-//!   opening to its conversation.
+//!   opening to its conversation. Or the pull requests (`pull_requests`):
+//!   the selected thread's by state, one opening to its overview as on
+//!   GitHub, with a comment box and the merge button at its foot.
 //! - Status bar: while the sidebar is collapsed, the button that brings it
 //!   back; the problem the notice names, in its tone; and at its end a
-//!   button per panel, the terminal's, the subagents' (with how many run) then the
-//!   review's, each showing its panel or hiding the pane while it shows
-//!   it.
+//!   button per panel, the terminal's, the subagents' (with how many run),
+//!   the pull requests', then the review's, each showing its panel or
+//!   hiding the pane while it shows it.
 
 mod cards;
 mod changes;
 mod commits;
+mod composer;
 mod conversation;
 mod git;
+mod pull_requests;
 pub mod settings;
+mod start_from;
 use crate::view_model::auto_resume::{
     self, AUTO_RESUME_HEADING, AUTO_RESUME_LABEL, AutoResumeChoice, AutoResumeOption,
 };
+use crate::view_model::pull_request_panel::editing::OptionsRequest;
+use crate::view_model::pull_request_panel::{
+    Followed, OverviewItem, PullRequestKey, PullRequestRequest, PullRequestTab,
+};
+mod setup;
 mod subagents;
 pub(crate) mod terminals;
+use std::collections::{HashMap, HashSet};
+use std::time::Instant;
+
 use gpui::{
     Action, Anchor, AnyElement, App, AppContext as _, Context, DismissEvent, Entity, EventEmitter,
-    FocusHandle, Focusable, FollowMode, InteractiveElement as _, IntoElement, KeyBinding,
-    Keystroke, ListAlignment, ListState, Menu, MenuItem, OsAction, OwnedMenu, OwnedMenuItem,
-    ParentElement, PathPromptOptions, Pixels, Render, Role, SharedString, Size,
-    StatefulInteractiveElement as _, Styled, Subscription, Task, WeakEntity, Window, actions, div,
-    prelude::FluentBuilder as _, px, size,
+    ExternalPaths, FocusHandle, Focusable, FollowMode, InteractiveElement as _, IntoElement,
+    KeyBinding, Keystroke, ListAlignment, ListState, Menu, MenuItem, OsAction, OwnedMenu,
+    OwnedMenuItem, ParentElement, PathPromptOptions, Pixels, Render, Role, SharedString, Size,
+    StatefulInteractiveElement as _, Styled, Subscription, Task, UniformListScrollHandle,
+    WeakEntity, Window, actions, div, prelude::FluentBuilder as _, px, size,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::command::{Command, CommandGroup, CommandItem, CommandState};
 use gpui_component::dialog::DialogFooter;
 use gpui_component::input::{
-    Copy, Cut, Escape, Input, InputEvent, InputState, Paste, Redo, SelectAll, Undo,
+    Copy, Cut, Escape, Input, InputContent, InputEvent, InputState, Paste, Redo, SelectAll,
+    TextareaState, Undo,
 };
 use gpui_component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_component::popover::Popover;
 use gpui_component::resizable::{ResizableState, h_resizable, resizable_panel};
-use gpui_component::tooltip::Tooltip;
 use gpui_component::{
     Icon, IconName, Sizable as _, VirtualListScrollHandle, WindowExt as _, v_virtual_list,
 };
+use oneiric_protocol::composer::{WireFoundFile, WirePlace, WireSlashCommand};
+use oneiric_protocol::providers::WireProviderStatus;
+use oneiric_protocol::settings::ClaudePermissionMode;
 use oneiric_protocol::transcript::{
     TranscriptChange, WireEntry, WireEntryAt, WireStreaming, WireTask, WireTurn,
 };
@@ -101,25 +117,27 @@ use oneiric_protocol::{
     ProjectId, ThreadId, WireApprovalDecision, WireCommand, WireMachine, WireProject, WireThread,
 };
 
+use self::composer::ComposerKind;
 use self::settings::OpenSettings;
 use crate::clock::{unix_now_ms, utc_offset_ms};
 use crate::components::{
     ActionButton, AgentMark, Approval, Bar, Dot, EmptyState, IconButton, ListRow, MenuTrigger,
-    Notice, Pane, PanelTabs, PlaceholderRow, SearchBox, SendButton, StatusBar, StopButton,
-    TitleBar, TriggerFace, UsageIndicator, key_text,
+    Notice, Pane, PanelTabs, PlaceholderRow, SearchBox, StatusBar, TitleBar, TriggerFace,
+    UsageIndicator, key_text,
 };
 use crate::elements::{Accessible as _, Tag, selector};
 use crate::theme::{
-    ActiveColors as _, Color, ControlSize, HEADING_WEIGHT, IconSize, Radius, RowHeight,
+    ActiveColors as _, Color, ControlSize, HEADING_WEIGHT, IconSize, RowHeight,
     StyledTypography as _, TextSize,
 };
 use crate::view_model::cards::{PendingAsk, plan_answer};
+use crate::view_model::start_from::{NoStartPoints, StartPoints};
 use crate::view_model::transcript::Row as TranscriptRow;
 use crate::view_model::{
-    Center, CommandOutcome, ConnectionStatus, DELETE_THREAD_LABEL, DeletePrompt, EDIT_MENU,
-    FullScreenToggle, Group, MESSAGE_PLACEHOLDER, MenuBar, NEW_THREAD_LABEL, QueueList, Restore,
-    RightPanel, RightTab, RowMenu, SidebarBody, SidebarEntry, SubmissionId, Target, WorkspaceModel,
-    composer_ready,
+    ApprovalCard, Center, CommandOutcome, ConnectionStatus, DELETE_THREAD_LABEL, DeletePrompt,
+    EDIT_MENU, FullScreenToggle, Group, MESSAGE_PLACEHOLDER, MenuBar, NEW_THREAD_LABEL, QueueList,
+    Restore, RightPanel, RightTab, RowMenu, SidebarBody, SidebarEntry, SubmissionId,
+    TASK_PLACEHOLDER, Target, WorkspaceModel,
 };
 
 /// What the workspace asks of its owner. Views never talk to the daemon:
@@ -161,6 +179,45 @@ pub enum WorkspaceEvent {
     /// for the commit message editor. It arrives through
     /// [`WorkspaceView::commit_draft`].
     DraftCommitMessage { thread_id: ThreadId },
+    /// Read the pull requests again now: every thread's, and the Pull
+    /// requests panel's own.
+    RefreshPullRequests,
+    /// Comment on, edit, review, merge or close a pull request of a
+    /// thread's; what
+    /// became of it arrives through [`WorkspaceView::pull_request_acted`].
+    ActOnPullRequest(PullRequestRequest),
+    /// Read what a detail of a pull request can be set to; it arrives
+    /// through [`WorkspaceView::pull_request_options`].
+    ReadPullRequestOptions(OptionsRequest),
+    /// Ask the daemon what a draft in `project_id` can start from (ADR
+    /// 0022). What it finds arrives through
+    /// [`WorkspaceView::start_points`] under `search`.
+    FindStartPoints {
+        search: u64,
+        project_id: ProjectId,
+        kind: oneiric_protocol::start::WireStartKind,
+        query: String,
+    },
+    /// Find files matching `query` to mention, in `place`'s folder. They
+    /// arrive through [`WorkspaceView::files_found`] under `id`.
+    FindFiles {
+        id: u64,
+        place: WirePlace,
+        query: String,
+    },
+    /// Ask which commands and skills a message in `place` can start with.
+    /// They arrive through [`WorkspaceView::commands_listed`] under `id`.
+    ListCommands { id: u64, place: WirePlace },
+    /// Have the daemon keep a pasted image, to attach it. Where it is
+    /// arrives through [`WorkspaceView::image_saved`] under `id`.
+    SaveImage {
+        id: u64,
+        media_type: String,
+        bytes: Vec<u8>,
+    },
+    /// Try to reach the daemon now, not once the wait between tries is
+    /// over.
+    Reconnect,
     /// Do this with a terminal; what is answered arrives through
     /// [`WorkspaceView::terminal_reply`].
     Terminal(crate::view_model::terminals::TerminalRequest),
@@ -387,7 +444,8 @@ const DELETE_DIALOG_WIDTH: Pixels = px(420.);
 const ARCHIVED_LABEL: &str = "Archived";
 /// The account menu's item that opens the settings window.
 const SETTINGS_ITEM: &str = "Settings…";
-const COMPOSER_PLACEHOLDER: &str = "New thread title";
+/// The button that tries the daemon again at once.
+const RETRY_NOW_LABEL: &str = "Retry now";
 const SEND_MESSAGE_LABEL: &str = "Send message";
 /// The button that takes the send button's place while the thread runs.
 const STOP_TURN_LABEL: &str = "Stop";
@@ -400,12 +458,6 @@ const REMOVE_QUEUED_LABEL: &str = "Remove from queue";
 /// a paused queue's title adds.
 const SENDING_LABEL: &str = "Sending…";
 const PAUSED_LABEL: &str = " · Paused";
-/// A draft's choice of what its thread runs.
-const RUNS_CLAUDE_LABEL: &str = "Claude";
-const RUNS_TERMINAL_LABEL: &str = "Terminal";
-const RUNS_MENU_WIDTH: Pixels = px(260.);
-const TERMINAL_PLACEHOLDER: &str = "A command to run, like codex, or nothing for a shell…";
-const REMOVE_EXCERPT_LABEL: &str = "Leave out";
 const X_ICON: &str = "icons/x.svg";
 /// A row of the queue over the composer, as the design's queued message.
 const QUEUE_ROW_HEIGHT: Pixels = px(32.);
@@ -434,9 +486,6 @@ const PALETTE_COMMANDS: &str = "Commands";
 /// The palette's width and its distance from the window's top.
 const PALETTE_WIDTH: Pixels = px(560.);
 const PALETTE_TOP: Pixels = px(48.);
-/// The keys that send, as the hint under the composer names them.
-const SEND_KEY: &str = "Enter";
-const SEND_HINT: &str = " send";
 /// Icons bundled in `assets/icons` that gpui-component's own names do not
 /// cover.
 const CHEVRON_DOWN_ICON: &str = "icons/chevron-down.svg";
@@ -497,16 +546,29 @@ const COMPOSER_TOOLBAR_X: Pixels = px(6.);
 const COMPOSER_TOOLBAR_HEIGHT: Pixels = px(40.);
 /// How often the sidebar's ages are worked out again: often enough that
 /// "now" turns into "1m" on time.
-const AGE_TICK: std::time::Duration = std::time::Duration::from_secs(30);
+const AGE_TICKS: u64 = 30;
+/// How often they are while something shown counts seconds ("Working ·
+/// 24s").
+const SECOND_TICK: std::time::Duration = std::time::Duration::from_secs(1);
 /// The hint line under the composer.
 const COMPOSER_HINT_HEIGHT: Pixels = px(20.);
 
 /// The window's three panes over a [`WorkspaceModel`].
 pub struct WorkspaceView {
     model: WorkspaceModel,
-    composer: Entity<InputState>,
+    composer: Entity<TextareaState>,
     /// The selected thread's composer: what is typed there is a message.
-    message: Entity<InputState>,
+    message: Entity<TextareaState>,
+    /// The thread the message composer's words are for, and what was typed
+    /// for others and not sent.
+    message_of: Option<ThreadId>,
+    message_drafts: HashMap<ThreadId, InputContent>,
+    /// Where the composer's open list is scrolled to, and its search
+    /// waiting for typing to pause.
+    suggestions_scroll: UniformListScrollHandle,
+    _mention_timer: Task<()>,
+    /// When Enter or Esc last came to a composer, to tell one held down.
+    last_answer_key: Option<Instant>,
     /// The Changes tab's commit box (board 0).
     commit_box: git::CommitBox,
     /// The Changes tab's mode menu, while it is open.
@@ -515,6 +577,12 @@ pub struct WorkspaceView {
     message_placeholder: &'static str,
     /// The field in the row being renamed; one rename at a time.
     rename: Entity<InputState>,
+    /// The draft's issue or base branch list, while one is open.
+    start_list: Option<start_from::OpenStartList>,
+    /// The search waiting for typing to pause; replaced on every change.
+    _start_search_timer: Task<()>,
+    /// The placeholder the draft's composer was last given.
+    draft_placeholder: SharedString,
     /// Focused when a sidebar row is clicked, so F2 reaches the workspace.
     focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
@@ -546,6 +614,20 @@ pub struct WorkspaceView {
     subagent_rows: Vec<TranscriptRow>,
     /// The subagent those rows are of.
     subagent_shown: Option<(ThreadId, String)>,
+    /// The open pull request's overview, a list whose blocks differ in
+    /// height; its blocks as last drawn; and which pull request they are,
+    /// in which of its tabs.
+    pull_request_list: ListState,
+    pull_request_rows: Vec<OverviewItem>,
+    pull_request_shown: Option<(u64, PullRequestTab)>,
+    /// What the blocks were last laid out of: the panel's revision, and the
+    /// time.
+    pull_request_drawn: Option<(u64, u64)>,
+    /// The comment box under it.
+    pull_request_comment: pull_requests::CommentBox,
+    /// The field for what is written in place, and the open detail's list.
+    pull_request_editor: pull_requests::InlineEditor,
+    pull_request_picker: Option<Entity<CommandState>>,
     /// The followed thread's terminals, drawn.
     terminal_views: terminals::TerminalViews,
 }
@@ -574,26 +656,29 @@ impl WorkspaceView {
         let now = unix_now_ms();
         model.set_now(now);
         model.set_utc_offset(utc_offset_ms(now));
-        let composer = cx.new(|cx| InputState::new(window, cx).placeholder(COMPOSER_PLACEHOLDER));
-        let message = cx.new(|cx| InputState::new(window, cx).placeholder(MESSAGE_PLACEHOLDER));
+        let composer = composer::field(TASK_PLACEHOLDER, window, cx);
+        let message = composer::field(MESSAGE_PLACEHOLDER, window, cx);
         let rename = cx.new(|cx| InputState::new(window, cx));
         let subscriptions = vec![
             cx.subscribe_in(
                 &message,
                 window,
-                |this, _, event: &InputEvent, window, cx| match event {
-                    InputEvent::PressEnter { .. } => this.submit_message(window, cx),
-                    InputEvent::Change | InputEvent::Focus | InputEvent::Blur => cx.notify(),
+                // Enter is the composer's own (`render_field`).
+                |this, message, event: &InputEvent, _, cx| match event {
+                    InputEvent::PressEnter { .. } => {}
+                    InputEvent::Change => this.composer_changed(message, cx),
+                    InputEvent::Focus | InputEvent::Blur => cx.notify(),
                 },
             ),
             cx.subscribe_in(
                 &composer,
                 window,
-                |this, _, event: &InputEvent, window, cx| match event {
-                    InputEvent::PressEnter { .. } => this.submit(window, cx),
+                |this, composer, event: &InputEvent, _, cx| match event {
+                    InputEvent::PressEnter { .. } => {}
                     // The send button lights up with text to send, and the
                     // box's edge with focus.
-                    InputEvent::Change | InputEvent::Focus | InputEvent::Blur => cx.notify(),
+                    InputEvent::Change => this.composer_changed(composer, cx),
+                    InputEvent::Focus | InputEvent::Blur => cx.notify(),
                 },
             ),
             // Enter renames; Esc, or leaving the field, cancels, so only
@@ -614,10 +699,18 @@ impl WorkspaceView {
             model,
             composer,
             message,
+            message_of: None,
+            message_drafts: HashMap::new(),
+            suggestions_scroll: UniformListScrollHandle::new(),
+            _mention_timer: Task::ready(()),
+            last_answer_key: None,
             commit_box: git::CommitBox::new(window, cx),
             mode_menu: None,
             message_placeholder: MESSAGE_PLACEHOLDER,
             rename,
+            start_list: None,
+            _start_search_timer: Task::ready(()),
+            draft_placeholder: TASK_PLACEHOLDER.into(),
             focus: cx.focus_handle(),
             _subscriptions: subscriptions,
             sidebar_scroll: VirtualListScrollHandle::new(),
@@ -633,10 +726,15 @@ impl WorkspaceView {
                 let view = cx.entity().downgrade();
                 let mut following = true;
                 list.set_scroll_handler(move |event, _window, cx| {
-                    if event.is_following_tail != following {
-                        following = event.is_following_tail;
-                        let _ = view.update(cx, |_, cx| cx.notify());
-                    }
+                    let turned = event.is_following_tail != following;
+                    following = event.is_following_tail;
+                    // Nor does a waiting card scroll out of sight: it then
+                    // shows over the composer.
+                    let _ = view.update(cx, |this, cx| {
+                        if turned || this.model.approval_by_key().is_some() {
+                            cx.notify();
+                        }
+                    });
                 });
                 list
             },
@@ -649,11 +747,34 @@ impl WorkspaceView {
             },
             subagent_rows: Vec::new(),
             subagent_shown: None,
+            pull_request_list: {
+                let list = ListState::new(0, ListAlignment::Top, px(400.));
+                let view = cx.entity().downgrade();
+                list.set_scroll_handler(move |event, _window, cx| {
+                    let (view, end) = (view.clone(), event.visible_range.end);
+                    // The list is still scrolling while it tells.
+                    cx.defer(move |cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            this.close_scrolled_detail_picker(end, cx);
+                        });
+                    });
+                });
+                list
+            },
+            pull_request_rows: Vec::new(),
+            pull_request_shown: None,
+            pull_request_drawn: None,
+            pull_request_comment: pull_requests::CommentBox::new(window, cx),
+            pull_request_editor: pull_requests::InlineEditor::new(window, cx),
+            pull_request_picker: None,
             terminal_views: terminals::TerminalViews::default(),
             _ticks: cx.spawn(async move |this, cx| {
-                loop {
-                    cx.background_executor().timer(AGE_TICK).await;
+                for second in 1_u64.. {
+                    cx.background_executor().timer(SECOND_TICK).await;
                     let ticked = this.update(cx, |this, cx| {
+                        if second % AGE_TICKS != 0 && !this.model.counts_seconds() {
+                            return;
+                        }
                         let now = unix_now_ms();
                         this.model.set_now(now);
                         this.model.set_utc_offset(utc_offset_ms(now));
@@ -746,6 +867,89 @@ impl WorkspaceView {
     /// followed yet; see [`WorkspaceModel::follow_subagent`].
     pub fn follow_subagent(&mut self) -> Option<Option<(ThreadId, String)>> {
         self.model.follow_subagent()
+    }
+
+    /// Follow the Pull requests panel's thread and open pull request, if
+    /// that changed; see [`WorkspaceModel::follow_pull_requests`].
+    pub fn follow_pull_requests(&mut self) -> Option<Followed> {
+        self.model.follow_pull_requests()
+    }
+
+    /// A thread's pull requests came, for the Pull requests panel.
+    pub fn pull_requests(
+        &mut self,
+        thread_id: ThreadId,
+        list: oneiric_protocol::pull_requests::WirePullRequestList,
+        cx: &mut Context<Self>,
+    ) {
+        self.model
+            .pull_request_panel_mut()
+            .set_list(thread_id, list);
+        cx.notify();
+    }
+
+    /// One pull request of a thread came, for the Pull requests panel.
+    pub fn pull_request(
+        &mut self,
+        thread_id: ThreadId,
+        number: u64,
+        view: oneiric_protocol::pull_requests::WirePullRequestView,
+        cx: &mut Context<Self>,
+    ) {
+        self.model
+            .pull_request_panel_mut()
+            .set_view(thread_id, number, view);
+        cx.notify();
+    }
+
+    /// What the open pull request changes came, for its Changes tab.
+    pub fn pull_request_changes(
+        &mut self,
+        thread_id: ThreadId,
+        number: u64,
+        changes: oneiric_protocol::pull_requests::WirePullRequestChanges,
+        cx: &mut Context<Self>,
+    ) {
+        self.model
+            .pull_request_panel_mut()
+            .set_changes(thread_id, number, changes);
+        cx.notify();
+    }
+
+    /// What became of request `id` ([`WorkspaceEvent::ActOnPullRequest`]),
+    /// on pull request `key`.
+    pub fn pull_request_acted(
+        &mut self,
+        key: PullRequestKey,
+        id: u64,
+        outcome: CommandOutcome,
+        cx: &mut Context<Self>,
+    ) {
+        self.model.pull_request_panel_mut().acted(key, id, outcome);
+        cx.notify();
+    }
+
+    /// What request `id` ([`WorkspaceEvent::ReadPullRequestOptions`]) can
+    /// be set to, or why that is not known.
+    pub fn pull_request_options(
+        &mut self,
+        id: u64,
+        options: Result<oneiric_protocol::pull_requests::WireDetailOptions, CommandOutcome>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // An answer for a list closed since says nothing of the one open.
+        let open = self.model.pull_request_panel_mut().set_options(id, options);
+        if let Some(picker) = self.pull_request_picker.as_ref().filter(|_| open) {
+            picker.update(cx, |picker, cx| picker.set_loading(false, window, cx));
+        }
+        cx.notify();
+    }
+
+    /// What the open pull request's comment box holds, for tests and
+    /// automation.
+    pub fn pull_request_comment_text(&self, cx: &App) -> String {
+        self.pull_request_comment.text(cx)
     }
 
     /// The followed thread's tasks came.
@@ -903,6 +1107,86 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    /// GitHub as the daemon last read it: each thread's pull request, for
+    /// the sidebar.
+    pub fn set_github(
+        &mut self,
+        github: &oneiric_protocol::github::WireGithub,
+        cx: &mut Context<Self>,
+    ) {
+        self.model.set_github(github);
+        cx.notify();
+    }
+
+    /// What the daemon found for the draft's pickers' search `search`, or
+    /// why it found nothing.
+    pub fn start_points(
+        &mut self,
+        search: u64,
+        found: Result<StartPoints, NoStartPoints>,
+        cx: &mut Context<Self>,
+    ) {
+        self.model.start_points(search, found);
+        cx.notify();
+    }
+
+    /// The files the daemon found for search `id`, or why it found none.
+    pub fn files_found(
+        &mut self,
+        id: u64,
+        found: Result<Vec<WireFoundFile>, String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.model.composer_mut().files_found(id, found);
+        cx.notify();
+    }
+
+    /// The commands and skills asked for under `id`, or why there are none.
+    pub fn commands_listed(
+        &mut self,
+        id: u64,
+        found: Result<Vec<WireSlashCommand>, String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.model.composer_mut().commands_listed(id, found);
+        cx.notify();
+    }
+
+    /// Where the daemon keeps the image pasted as `id`, or why it does not:
+    /// its chip then goes, and the banner says why.
+    pub fn image_saved(&mut self, id: u64, saved: Result<String, String>, cx: &mut Context<Self>) {
+        self.model.image_saved(id, saved);
+        cx.notify();
+    }
+
+    /// The permission mode a thread with none of its own starts in: the
+    /// daemon's `providers.claude.permissionMode`, as it last sent it.
+    pub fn set_mode_setting(&mut self, mode: ClaudePermissionMode, cx: &mut Context<Self>) {
+        self.model.set_mode_setting(mode);
+        cx.notify();
+    }
+
+    /// The providers as the daemon last checked them, for the composer's
+    /// model picker.
+    pub fn set_providers(&mut self, providers: &[WireProviderStatus], cx: &mut Context<Self>) {
+        self.model.set_providers(providers);
+        cx.notify();
+    }
+
+    /// What a thread with no model of its own runs: the daemon's
+    /// `providers.claude.model`, as it last sent it.
+    pub fn set_model_setting(&mut self, model: Option<String>, cx: &mut Context<Self>) {
+        self.model.set_model_setting(model);
+        cx.notify();
+    }
+
+    /// Choose the model named `value` for the draft or the selected
+    /// thread.
+    fn choose_model(&mut self, value: &str, cx: &mut Context<Self>) {
+        let submitted = self.model.choose_model(value);
+        self.emit_submitted(submitted, cx);
+    }
+
     /// The plan usage the daemon sent, for the status bar's meter.
     pub fn set_usage(&mut self, usage: WireUsage, cx: &mut Context<Self>) {
         self.model.set_usage(Some(usage));
@@ -941,16 +1225,17 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let composer = if self.model.is_message(id) {
-            self.message_text(cx)
-        } else {
-            self.composer_text(cx)
+        let composer = match self.model.message_thread(id) {
+            Some(thread_id) => self.message_text_of(thread_id, cx),
+            None => self.composer_text(cx),
         };
         let restore = self.model.command_outcome(id, outcome, &composer);
         self.focus_opened(window, cx);
         match restore {
-            Some(Restore::Composer(title)) => self.set_composer_text(&title, window, cx),
-            Some(Restore::Message(text)) => self.set_message_text(&text, window, cx),
+            Some(Restore::Composer(text)) => self.set_composer_text(&text, window, cx),
+            Some(Restore::Message(thread_id, text)) => {
+                self.restore_message(thread_id, &text, window, cx);
+            }
             Some(Restore::Rename(name)) => self.edit_name(&name, window, cx),
             None => {}
         }
@@ -1039,6 +1324,13 @@ impl WorkspaceView {
     /// daemon's `providers.claude.autoResume`, as it last sent it.
     pub fn set_auto_resume_setting(&mut self, on: Option<bool>, cx: &mut Context<Self>) {
         self.model.set_auto_resume_setting(on);
+        cx.notify();
+    }
+
+    /// Whether the git button asks before committing on the default
+    /// branch: the daemon's `git.confirmDefaultBranchCommit`.
+    pub fn set_commit_guard_setting(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.model.set_commit_guard_setting(on);
         cx.notify();
     }
 
@@ -1226,6 +1518,7 @@ impl WorkspaceView {
     /// The daemon deleted the thread `id`: its row goes.
     pub fn remove_thread(&mut self, id: ThreadId, cx: &mut Context<Self>) {
         self.model.remove_thread(id);
+        self.message_drafts.remove(&id);
         cx.notify();
     }
 
@@ -1282,7 +1575,6 @@ impl WorkspaceView {
     /// Start a new thread in `group`, with the composer focused.
     fn start_draft(&mut self, group: Group, window: &mut Window, cx: &mut Context<Self>) {
         self.model.start_draft(group);
-        self.sync_draft_placeholder(window, cx);
         self.composer
             .update(cx, |input, cx| input.focus(window, cx));
         cx.notify();
@@ -1298,8 +1590,8 @@ impl WorkspaceView {
     /// composer; [`Self::command_outcome`] restores the text if the command
     /// then does not go through.
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let title = self.composer_text(cx);
-        if let Some((id, command)) = self.model.submit_create_thread(&title) {
+        let text = self.composer_text(cx);
+        if let Some((id, command)) = self.model.submit_create_thread(&text) {
             self.set_composer_text("", window, cx);
             cx.emit(WorkspaceEvent::Submit { id, command });
         }
@@ -1539,6 +1831,24 @@ impl WorkspaceView {
         }))
     }
 
+    /// The status bar's button that shows the Pull requests panel (or
+    /// hides the pane while it shows it).
+    fn pull_requests_toggle(&self, cx: &mut Context<Self>) -> IconButton {
+        IconButton::new(
+            Tag::new(
+                selector::PULL_REQUESTS_TOGGLE,
+                Role::Button,
+                crate::view_model::pull_request_panel::PULL_REQUESTS_LABEL,
+            ),
+            Icon::empty().path(pull_requests::PULL_REQUEST_ICON),
+        )
+        .toggle_state(self.model.shows_panel(RightPanel::PullRequests))
+        .on_click(cx.listener(|this, _, _window, cx| {
+            this.model.toggle_panel(RightPanel::PullRequests);
+            cx.notify();
+        }))
+    }
+
     fn render_sidebar(&self, cx: &mut Context<Self>) -> Pane {
         let add_project = |id: &'static str, cx: &mut Context<Self>| {
             IconButton::new(
@@ -1664,7 +1974,7 @@ impl WorkspaceView {
 
     fn render_center(&mut self, window: &Window, cx: &mut Context<Self>) -> Pane {
         let notice = self.model.banner().map(|banner| {
-            div().flex_none().px_5().pt_3().child(Notice::new(
+            let notice = Notice::new(
                 Tag::new(
                     selector::STATUS_LINE,
                     Role::Status,
@@ -1673,14 +1983,30 @@ impl WorkspaceView {
                 banner.tone,
                 banner.title,
                 banner.detail,
-            ))
+            );
+            let lost = matches!(self.model.status(), ConnectionStatus::Disconnected(_));
+            let notice = if lost {
+                notice.action(
+                    ActionButton::new(Tag::new(selector::RETRY_NOW, Role::Button, RETRY_NOW_LABEL))
+                        .control_size(ControlSize::Small)
+                        .on_click(cx.listener(|_, _, _, cx| cx.emit(WorkspaceEvent::Reconnect))),
+                )
+            } else {
+                notice
+            };
+            div().flex_none().px_5().pt_3().child(notice)
         });
         // No header: the title bar names what is shown.
         match self.model.center() {
             Center::Terminal { waiting, .. } => {
                 let terminal = self.render_agent_terminal(waiting, cx);
+                // It has no composer for its worktree's setup to show over.
+                let setup = self
+                    .model
+                    .setup_steps()
+                    .map(|steps| div().p_3().child(setup::setup_steps(steps, cx)));
                 Pane::new()
-                    .body(div().children(notice))
+                    .body(div().children(notice).children(setup))
                     .body(div().flex_1().min_h_0().child(terminal))
             }
             Center::Thread { .. } => Pane::new()
@@ -1705,6 +2031,16 @@ impl WorkspaceView {
                                 .flex_col()
                                 .gap_2()
                                 .children(self.render_approvals(cx))
+                                // The issue the thread started from goes
+                                // with its first message (ADR 0022).
+                                .children(self.model.seed_note().map(|note| {
+                                    div()
+                                        .px_1()
+                                        .truncate()
+                                        .typography(TextSize::Meta, cx)
+                                        .text_color(cx.colors().color(Color::Muted))
+                                        .child(note)
+                                }))
                                 .child(self.render_composer(ComposerKind::Message, window, cx)),
                         ),
                 ),
@@ -1718,43 +2054,67 @@ impl WorkspaceView {
         }
     }
 
-    /// The selected thread's approval cards, oldest first.
+    /// The selected thread's approval cards that the conversation does not
+    /// show where they were asked (its turns have not come, or it is
+    /// scrolled away from them), oldest first.
     fn render_approvals(&self, cx: &mut Context<Self>) -> Vec<Approval> {
+        let list = &self.conversation;
+        // Rows not laid out yet are at the end, which it follows.
+        let in_view = |index: usize| match list.item_is_above_viewport(index) {
+            Some(above) => !above && list.item_is_below_viewport(index) != Some(true),
+            None => list.is_following_tail(),
+        };
+        let shown: HashSet<&str> = self
+            .conversation_rows
+            .iter()
+            .enumerate()
+            .filter_map(|(index, row)| match row {
+                TranscriptRow::Approval(card) if in_view(index) => Some(card.request_id.as_str()),
+                _ => None,
+            })
+            .collect();
         self.model
             .approvals()
             .into_iter()
-            .map(|card| {
-                let allow = card.request_id.clone();
-                let always = card.request_id.clone();
-                let deny = card.request_id.clone();
-                Approval::new(card)
-                    .on_allow(cx.listener(move |this, _, _window, cx| {
-                        this.answer_approval(&allow, WireApprovalDecision::Allow, cx);
-                    }))
-                    .on_always(cx.listener(move |this, _, _window, cx| {
-                        this.answer_approval(&always, WireApprovalDecision::AllowAlways, cx);
-                    }))
-                    .on_deny(cx.listener(move |this, _, _window, cx| {
-                        this.answer_approval(&deny, WireApprovalDecision::Deny, cx);
-                    }))
-            })
+            .filter(|card| !shown.contains(card.request_id.as_str()))
+            .map(|card| self.approval_card(card, cx))
             .collect()
+    }
+
+    /// The card of a tool call that waits, its buttons answering it.
+    fn approval_card(&self, card: ApprovalCard, cx: &mut Context<Self>) -> Approval {
+        let allow = card.request_id.clone();
+        let always = card.request_id.clone();
+        let deny = card.request_id.clone();
+        Approval::new(card)
+            .on_allow(cx.listener(move |this, _, _window, cx| {
+                this.answer_approval(&allow, WireApprovalDecision::Allow, cx);
+            }))
+            .on_always(cx.listener(move |this, _, _window, cx| {
+                this.answer_approval(&always, WireApprovalDecision::AllowAlways, cx);
+            }))
+            .on_deny(cx.listener(move |this, _, _window, cx| {
+                this.answer_approval(&deny, WireApprovalDecision::Deny, cx);
+            }))
     }
 
     /// A new thread, as the canvas's "new thread" screen has it: a heading
     /// and where the thread will be, then the composer, together a little
     /// above the middle of the pane.
     fn render_draft(
-        &self,
+        &mut self,
         project: String,
         root: Option<String>,
         worktree: Option<bool>,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let work_in = worktree.map(|worktree| self.render_work_in(worktree, cx));
+        self.ask_for_repository(cx);
+        // Offered only where git has a repository to offer them from.
+        let worktree = worktree.filter(|_| self.model.draft_has_repository());
         let colors = cx.colors();
         let place = div()
+            .max_w_full()
             .flex()
             .items_center()
             .gap_1p5()
@@ -1799,59 +2159,11 @@ impl WorkspaceView {
                                 .gap_2p5()
                                 .mb(DRAFT_HEADING_GAP)
                                 .child(div().typography(TextSize::Title, cx).child(DRAFT_HEADING))
-                                .child(place)
-                                .children(work_in),
+                                .child(place),
                         )
-                        .child(self.render_composer(ComposerKind::Draft, window, cx)),
+                        .child(self.render_composer(ComposerKind::Draft { worktree }, window, cx)),
                 ),
             )
-    }
-
-    /// Where a draft's thread works (board 1's "Work in"): the project's
-    /// own checkout, or a git worktree of its own; `worktree` is the
-    /// choice now.
-    fn render_work_in(&self, worktree: bool, cx: &mut Context<Self>) -> AnyElement {
-        let colors = cx.colors();
-        let option = |selector: &'static str, label: &'static str, value: bool| {
-            let selected = worktree == value;
-            div()
-                .id(selector)
-                .h(ControlSize::Small.height())
-                .px_2p5()
-                .flex()
-                .items_center()
-                .rounded(Radius::Control.px())
-                .typography(TextSize::Meta, cx)
-                .text_color(if selected {
-                    colors.text
-                } else {
-                    colors.text_muted
-                })
-                .when(selected, |item| item.bg(colors.element_filled))
-                .when(!selected, |item| {
-                    item.cursor_pointer()
-                        .hover(|style| style.bg(colors.element_selected).text_color(colors.text))
-                        .on_click(cx.listener(move |this, _, _window, cx| {
-                            this.model.set_draft_worktree(value);
-                            cx.notify();
-                        }))
-                })
-                .child(label)
-                .tagged(Tag::new(selector, Role::RadioButton, label))
-        };
-        div()
-            .flex()
-            .gap(px(2.))
-            .p(px(2.))
-            .rounded(Radius::Block.px())
-            .bg(colors.window_background)
-            .child(option(
-                selector::DRAFT_LOCAL_CHECKOUT,
-                "Local checkout",
-                false,
-            ))
-            .child(option(selector::DRAFT_OWN_WORKTREE, "Own worktree", true))
-            .into_any_element()
     }
 
     /// The right pane: its tabs, Changes and History. Changes shows the
@@ -1859,8 +2171,10 @@ impl WorkspaceView {
     /// (`commits`); with no thread selected they say they have
     /// nothing yet, as Zed's empty panels do.
     fn render_right(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Pane {
-        if self.model.right_panel() == RightPanel::Subagents {
-            return self.render_subagents(cx);
+        match self.model.right_panel() {
+            RightPanel::Subagents => return self.render_subagents(cx),
+            RightPanel::PullRequests => return self.render_pull_requests(window, cx),
+            RightPanel::Review => {}
         }
         let open = self.model.right_tab();
         let changed = self
@@ -1881,6 +2195,21 @@ impl WorkspaceView {
                     RightTab::History => tabs,
                 }
             });
+        let (full_screen, more) = self.panel_buttons(cx);
+        let body = match open {
+            _ if self.model.selected_thread().is_none() => {
+                EmptyState::new(open.placeholder()).into_any_element()
+            }
+            RightTab::Changes => self.render_changes(window, cx),
+            RightTab::History => self.render_commits(cx),
+        };
+        Pane::new().body(tabs.end(full_screen).end(more)).body(body)
+    }
+
+    /// What every panel of the right pane ends its header with: the button
+    /// that lets the pane fill the window (or gives the rest back) and the
+    /// "More" menu.
+    fn panel_buttons(&self, cx: &mut Context<Self>) -> (IconButton, AnyElement) {
         let full_screen = self.model.full_screen_toggle();
         let full_screen_icon = match full_screen {
             FullScreenToggle::Enter => MAXIMIZE_ICON,
@@ -1908,14 +2237,7 @@ impl WorkspaceView {
                 }),
             )
         });
-        let body = match open {
-            _ if self.model.selected_thread().is_none() => {
-                EmptyState::new(open.placeholder()).into_any_element()
-            }
-            RightTab::Changes => self.render_changes(window, cx),
-            RightTab::History => self.render_commits(cx),
-        };
-        Pane::new().body(tabs.end(toggle).end(more)).body(body)
+        (toggle, more.into_any_element())
     }
 
     fn toggle_right_panel_full_screen(&mut self, cx: &mut Context<Self>) {
@@ -1969,6 +2291,7 @@ impl WorkspaceView {
             None => bar,
         };
         bar.end(self.subagents_toggle(cx))
+            .end(self.pull_requests_toggle(cx))
             .end(self.right_panel_toggle(cx))
     }
 
@@ -2073,336 +2396,6 @@ impl WorkspaceView {
     fn toggle_right_panel(&mut self, cx: &mut Context<Self>) {
         self.model.toggle_right_panel();
         cx.notify();
-    }
-
-    /// The composer: a raised box with the field over a toolbar that sends
-    /// it, its edge in the accent while it has focus; under it, which key
-    /// sends.
-    fn render_composer(
-        &self,
-        kind: ComposerKind,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let colors = cx.colors();
-        let (input, input_tag, send_tag) = match kind {
-            ComposerKind::Draft => (
-                &self.composer,
-                Tag::new(
-                    selector::COMPOSER_INPUT,
-                    Role::TextInput,
-                    COMPOSER_PLACEHOLDER,
-                ),
-                Tag::new(selector::NEW_THREAD_BUTTON, Role::Button, NEW_THREAD_LABEL),
-            ),
-            ComposerKind::Message => (
-                &self.message,
-                Tag::new(
-                    selector::MESSAGE_INPUT,
-                    Role::TextInput,
-                    MESSAGE_PLACEHOLDER,
-                ),
-                Tag::new(
-                    selector::SEND_MESSAGE_BUTTON,
-                    Role::Button,
-                    SEND_MESSAGE_LABEL,
-                ),
-            ),
-        };
-        let composer = input.read(cx);
-        // Output from a terminal is something to send, and a shell needs no
-        // command.
-        let has_more = match kind {
-            ComposerKind::Draft => self.model.draft_in_terminal(),
-            ComposerKind::Message => self
-                .model
-                .selected_thread()
-                .is_some_and(|id| !self.model.terminals().attached(id).is_empty()),
-        };
-        let ready = has_more || composer_ready(&composer.value());
-        let focused = composer.focus_handle(cx).is_focused(window);
-        // While the thread runs a turn, Stop takes Send's place (Enter
-        // still sends what is typed).
-        let send = if kind == ComposerKind::Message && self.model.selected_running() {
-            StopButton::new(Tag::new(
-                selector::STOP_TURN_BUTTON,
-                Role::Button,
-                STOP_TURN_LABEL,
-            ))
-            .tooltip_with_action(STOP_TURN_LABEL, &StopTurn, KEY_CONTEXT)
-            .on_click(cx.listener(|this, _, window, cx| this.stop_turn(&StopTurn, window, cx)))
-            .into_any_element()
-        } else {
-            SendButton::new(send_tag, Icon::empty().path(SEND_ICON))
-                .ready(ready)
-                .on_click(cx.listener(move |this, _, window, cx| match kind {
-                    ComposerKind::Draft => this.submit(window, cx),
-                    ComposerKind::Message => this.submit_message(window, cx),
-                }))
-                .into_any_element()
-        };
-        let field = div()
-            .px(COMPOSER_FIELD_X)
-            .pt(COMPOSER_FIELD_TOP)
-            .pb(COMPOSER_FIELD_BOTTOM)
-            // A number typed into the empty composer while a question
-            // waits chooses that option (board 25's "Press 1–3").
-            .when(kind == ComposerKind::Message, |field| {
-                field.capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
-                    let plain = !event.keystroke.modifiers.modified();
-                    if plain && this.choose_by_key(&event.keystroke.key, cx) {
-                        cx.stop_propagation();
-                    }
-                }))
-            })
-            .child(
-                Input::new(input)
-                    .appearance(false)
-                    // Its text lines up with the box's inset.
-                    .px_0()
-                    .typography(TextSize::Prose, cx)
-                    .tagged(input_tag),
-            );
-        // The thread's own permission mode, while it keeps one (board 35).
-        let mode = (kind == ComposerKind::Message)
-            .then(|| self.model.mode_chip())
-            .flatten()
-            .map(|chip| {
-                div()
-                    .id(selector::MODE_CHIP)
-                    .h(px(26.))
-                    .px_1p5()
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .typography(TextSize::Meta, cx)
-                    .text_color(colors.text)
-                    .child(
-                        Icon::empty()
-                            .path(SHIELD_ICON)
-                            .size(IconSize::XSmall.px())
-                            .text_color(colors.color(Color::Muted)),
-                    )
-                    .child(chip.label)
-                    .tooltip(move |window, cx| Tooltip::new(chip.tooltip).build(window, cx))
-                    .tagged(Tag::new(
-                        selector::MODE_CHIP,
-                        Role::Label,
-                        format!("Mode: {}", chip.label),
-                    ))
-            });
-        let toolbar = div()
-            .h(COMPOSER_TOOLBAR_HEIGHT)
-            .px(COMPOSER_TOOLBAR_X)
-            .flex()
-            .items_center()
-            .children(mode)
-            .children((kind == ComposerKind::Draft).then(|| self.render_runs(cx)))
-            .child(div().flex_1())
-            .child(send);
-        let hint = div()
-            .h(COMPOSER_HINT_HEIGHT)
-            .px_1()
-            .flex()
-            .items_end()
-            .justify_between()
-            .gap_4()
-            .typography(TextSize::Hint, cx)
-            .text_color(colors.color(Color::Placeholder))
-            .child(
-                div()
-                    .flex_none()
-                    .flex()
-                    .child(div().text_color(colors.color(Color::Muted)).child(SEND_KEY))
-                    .child(SEND_HINT),
-            )
-            .children(
-                (kind == ComposerKind::Message)
-                    .then(|| self.model.worktree_hint())
-                    .flatten()
-                    .map(|hint| {
-                        let tooltip = hint.tooltip.clone();
-                        div()
-                            .id(selector::WORKTREE_HINT)
-                            .min_w_0()
-                            .truncate()
-                            .when(hint.failed, |label| {
-                                label.text_color(
-                                    colors.color(Color::Tone(crate::view_model::Tone::Error)),
-                                )
-                            })
-                            .child(hint.text.clone())
-                            .tooltip(move |window, cx| {
-                                Tooltip::new(tooltip.clone()).build(window, cx)
-                            })
-                            .tagged(Tag::new(selector::WORKTREE_HINT, Role::Label, hint.text))
-                    }),
-            );
-        let queue = match kind {
-            ComposerKind::Message => self.model.selected_queue(),
-            ComposerKind::Draft => None,
-        };
-        div()
-            .flex()
-            .flex_col()
-            .child(
-                div()
-                    .rounded(Radius::Surface.px())
-                    .bg(colors.surface_raised)
-                    .border_1()
-                    .border_color(if focused {
-                        colors.accent
-                    } else {
-                        colors.border_variant
-                    })
-                    .overflow_hidden()
-                    .when_some(queue, |composer, queue| {
-                        composer.child(self.render_queue(queue, cx))
-                    })
-                    .when(kind == ComposerKind::Message, |composer| {
-                        composer.children(self.render_excerpts(cx))
-                    })
-                    .child(field)
-                    .child(toolbar),
-            )
-            .child(hint)
-    }
-
-    /// What a draft's thread runs: Claude, or a program in a terminal.
-    fn render_runs(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
-        let in_terminal = self.model.draft_in_terminal();
-        let view = cx.entity().downgrade();
-        let label = if in_terminal {
-            RUNS_TERMINAL_LABEL
-        } else {
-            RUNS_CLAUDE_LABEL
-        };
-        MenuTrigger::new(
-            Tag::new(selector::DRAFT_RUNS, Role::Button, label),
-            TriggerFace::Picker,
-        )
-        .dropdown_menu(move |menu, _, _| {
-            [
-                (RUNS_CLAUDE_LABEL, "A conversation", false),
-                (
-                    RUNS_TERMINAL_LABEL,
-                    "Any agent’s own program, or a shell",
-                    true,
-                ),
-            ]
-            .into_iter()
-            .fold(
-                menu.min_w(RUNS_MENU_WIDTH),
-                |menu, (label, about, value)| {
-                    let view = view.clone();
-                    menu.item(
-                        PopupMenuItem::element(move |_, cx| {
-                            div().flex().flex_col().child(label).child(
-                                div()
-                                    .typography(TextSize::Meta, cx)
-                                    .text_color(cx.colors().text_muted)
-                                    .child(about),
-                            )
-                        })
-                        .accessibility_label(label)
-                        .checked(value == in_terminal)
-                        .on_click(move |_, window, cx| {
-                            let _ = view.update(cx, |this, cx| {
-                                this.run_in_terminal(value, window, cx);
-                            });
-                        }),
-                    )
-                },
-            )
-        })
-    }
-
-    /// Choose whether the draft's thread runs a program in a terminal: its
-    /// composer then takes the command.
-    pub fn run_in_terminal(
-        &mut self,
-        in_terminal: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.model.set_draft_in_terminal(in_terminal);
-        self.sync_draft_placeholder(window, cx);
-        let focus = self.composer.focus_handle(cx);
-        window.focus(&focus, cx);
-        cx.notify();
-    }
-
-    fn sync_draft_placeholder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let placeholder = if self.model.draft_in_terminal() {
-            TERMINAL_PLACEHOLDER
-        } else {
-            COMPOSER_PLACEHOLDER
-        };
-        self.composer.update(cx, |composer, cx| {
-            composer.set_placeholder(placeholder, window, cx);
-        });
-    }
-
-    /// The terminal output that goes with the next message (board 2): a
-    /// chip each, which takes it off.
-    fn render_excerpts(&self, cx: &Context<Self>) -> Option<impl IntoElement + use<>> {
-        let thread_id = self.model.selected_thread()?;
-        let labels: Vec<String> = self
-            .model
-            .terminals()
-            .attached(thread_id)
-            .iter()
-            .map(|excerpt| excerpt.label())
-            .collect();
-        if labels.is_empty() {
-            return None;
-        }
-        let colors = cx.colors();
-        let chips = labels.into_iter().enumerate().map(|(index, label)| {
-            div()
-                .h(px(22.))
-                .max_w_full()
-                .pl_1p5()
-                .flex()
-                .items_center()
-                .gap(px(5.))
-                .rounded(Radius::Control.px())
-                .bg(colors.element_background)
-                .typography(TextSize::Meta, cx)
-                .text_color(colors.color(Color::Secondary))
-                .child(
-                    Icon::empty()
-                        .path(TERMINAL_ICON)
-                        .size(IconSize::XSmall.px()),
-                )
-                .child(div().min_w_0().truncate().child(label.clone()))
-                .child(
-                    IconButton::new(
-                        Tag::new(
-                            selector::excerpt_remove(index),
-                            Role::Button,
-                            REMOVE_EXCERPT_LABEL,
-                        ),
-                        Icon::empty().path(X_ICON),
-                    )
-                    .control_size(ControlSize::Chip)
-                    .icon_size(IconSize::XSmall)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.model.terminals_mut().detach(thread_id, index);
-                        cx.notify();
-                    })),
-                )
-                .tagged(Tag::new(selector::excerpt(index), Role::ListItem, label))
-        });
-        Some(
-            div()
-                .flex()
-                .flex_wrap()
-                .gap_1()
-                .px(COMPOSER_FIELD_X)
-                .pt(COMPOSER_FIELD_TOP)
-                .children(chips),
-        )
     }
 
     /// The selected thread's queue, at the top of its composer's box, as
@@ -2528,14 +2521,6 @@ impl WorkspaceView {
             .children(entries)
             .tagged(Tag::new(selector::QUEUE_LIST, Role::List, queue.title))
     }
-}
-
-/// Which of the two composers: the draft's, whose text is a new thread's
-/// title, or the selected thread's, whose text is a message to it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ComposerKind {
-    Draft,
-    Message,
 }
 
 /// How tall a sidebar row is drawn, and measured by the virtual list: two
@@ -2884,27 +2869,38 @@ fn auto_resume_items(
         .min_w(px(280.));
     for option in options {
         let choose = choose.clone();
-        let (title, description, choice) = (option.title, option.description, option.choice);
-        let item = PopupMenuItem::element(move |_, cx| {
-            let colors = cx.colors();
-            div()
-                .flex()
-                .flex_col()
-                .py_0p5()
-                .child(div().typography(TextSize::Ui, cx).child(title))
-                .child(
-                    div()
-                        .typography(TextSize::Meta, cx)
-                        .text_color(colors.color(Color::Muted))
-                        .child(description.clone()),
-                )
-        })
-        .accessibility_label(title)
-        .checked(option.checked)
-        .on_click(move |_, _, cx| choose(choice, cx));
+        let choice = option.choice;
+        let item = described_item(option.title, Some(option.description.into()))
+            .checked(option.checked)
+            .on_click(move |_, _, cx| choose(choice, cx));
         menu = menu.item(item);
     }
     menu
+}
+
+/// A menu item of `title` with what it means under it, muted.
+fn described_item(
+    title: impl Into<SharedString>,
+    description: Option<SharedString>,
+) -> PopupMenuItem {
+    let title = title.into();
+    let shown = title.clone();
+    PopupMenuItem::element(move |_, cx| {
+        let colors = cx.colors();
+        div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .py_0p5()
+            .child(div().typography(TextSize::Ui, cx).child(shown.clone()))
+            .children(description.clone().map(|description| {
+                div()
+                    .typography(TextSize::Meta, cx)
+                    .text_color(colors.color(Color::Muted))
+                    .child(description)
+            }))
+    })
+    .accessibility_label(title)
 }
 
 /// The auto-resume menu drawn open, for the gallery
@@ -2982,7 +2978,9 @@ fn row_menu(
 
 impl Render for WorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_message_draft(window, cx);
         self.sync_message_placeholder(window, cx);
+        self.sync_start_pickers(window, cx);
         // The projects and the archive share the list: one does not keep
         // where the other was scrolled to.
         if self.model.archived_open() != self.sidebar_shows_archive {
@@ -3004,7 +3002,20 @@ impl Render for WorkspaceView {
             let centre = self.render_center(window, cx).into_any_element();
             let centre = self.with_terminals(centre, window, cx);
             h_resizable("workspace-main")
-                .child(resizable_panel().child(centre))
+                .child(
+                    resizable_panel().child(
+                        // Files dropped anywhere on it are attached.
+                        div()
+                            .size_full()
+                            .drag_over::<ExternalPaths>(|style, _, _, cx| {
+                                style.bg(cx.colors().ghost_element_hover)
+                            })
+                            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                                this.attach_paths(paths, cx);
+                            }))
+                            .child(centre),
+                    ),
+                )
                 .child(
                     resizable_panel()
                         .size(RIGHT_WIDTH)
@@ -3039,6 +3050,23 @@ impl Render for WorkspaceView {
             .bg(cx.colors().window_background)
             .track_focus(&self.focus)
             .key_context(KEY_CONTEXT)
+            // The waiting card's keys, while no field or button has focus.
+            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                if !this.focus.is_focused(window)
+                    || event.is_held
+                    || event.keystroke.modifiers.modified()
+                {
+                    return;
+                }
+                let decision = match event.keystroke.key.as_str() {
+                    "enter" => WireApprovalDecision::Allow,
+                    "escape" => WireApprovalDecision::Deny,
+                    _ => return,
+                };
+                if this.answer_by_key(decision, cx) {
+                    cx.stop_propagation();
+                }
+            }))
             .on_action(cx.listener(Self::rename_selected))
             // Thread › Rename and Delete act on a thread alone, so they are
             // available (and the menus enable them) only while one is

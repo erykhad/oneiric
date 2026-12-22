@@ -13,6 +13,7 @@
 //! those commands were committed shows in what the daemon sends on resume.
 
 use futures_util::{SinkExt, StreamExt};
+use oneiric_protocol::composer::{WireFoundFile, WirePlace, WireSlashCommand};
 use oneiric_protocol::terminal::{TerminalId, WireLocatedFile, WireOpenTerminal};
 use oneiric_protocol::{
     ClientMessage, PROTOCOL_VERSION, ServerMessage, ThreadId, WireCommand, WireMachine,
@@ -100,6 +101,23 @@ pub enum Reply {
         terminal_ids: Vec<TerminalId>,
         running: Vec<TerminalId>,
     },
+    /// What a pull request's detail can be set to, for a
+    /// `read_pull_request_options`.
+    PullRequestOptions(oneiric_protocol::pull_requests::WireDetailOptions),
+    /// What a `find_start_points` found, and where a new branch starts,
+    /// if known. Nothing was committed.
+    StartPoints {
+        /// The project's folder has no git repository to start from.
+        no_repository: bool,
+        base: Option<String>,
+        points: Vec<oneiric_protocol::start::WireStartPoint>,
+    },
+    /// What a `find_files` found, best first.
+    Files(Vec<WireFoundFile>),
+    /// The commands and skills a `list_slash_commands` asked for.
+    SlashCommands(Vec<WireSlashCommand>),
+    /// Where a `save_image`'s image is kept.
+    ImageSaved { path: String },
 }
 
 /// What arrives on a connection.
@@ -244,6 +262,78 @@ impl<K> Client<K> {
         .await
     }
 
+    /// Ask what a thread in project `project_id` can start its worktree
+    /// from: branches, open pull requests or issues (`kind`) matching
+    /// `query`. Its reply arrives as [`Incoming::Reply`] with `key`:
+    /// [`Reply::StartPoints`], or why there are none ([`Reply::Rejected`],
+    /// [`Reply::Failed`]).
+    pub async fn find_start_points(
+        &mut self,
+        project_id: oneiric_protocol::ProjectId,
+        kind: oneiric_protocol::start::WireStartKind,
+        query: &str,
+        key: K,
+    ) -> Result<(), ClientError> {
+        self.request(key, |request_id| ClientMessage::FindStartPoints {
+            request_id,
+            project_id,
+            kind,
+            query: query.to_owned(),
+        })
+        .await
+    }
+
+    /// Find files and folders in `place`'s folder matching `query`. Its
+    /// reply arrives as [`Incoming::Reply`] with `key`: [`Reply::Files`],
+    /// or why there are none ([`Reply::Rejected`], [`Reply::Failed`]).
+    pub async fn find_files(
+        &mut self,
+        place: WirePlace,
+        query: &str,
+        key: K,
+    ) -> Result<(), ClientError> {
+        self.request(key, |request_id| ClientMessage::FindFiles {
+            request_id,
+            place,
+            query: query.to_owned(),
+        })
+        .await
+    }
+
+    /// List the commands and skills a message in `place` can start with.
+    /// Its reply arrives as [`Incoming::Reply`] with `key`:
+    /// [`Reply::SlashCommands`], or why they are not known
+    /// ([`Reply::Rejected`], [`Reply::Failed`]). It may take seconds.
+    pub async fn list_slash_commands(
+        &mut self,
+        place: WirePlace,
+        key: K,
+    ) -> Result<(), ClientError> {
+        self.request(key, |request_id| ClientMessage::ListSlashCommands {
+            request_id,
+            place,
+        })
+        .await
+    }
+
+    /// Have the daemon keep an image (`data` is its bytes in base64) so it
+    /// can be attached. Its reply arrives as [`Incoming::Reply`] with
+    /// `key`: [`Reply::ImageSaved`], or why it was not kept
+    /// ([`Reply::Rejected`], [`Reply::Failed`]).
+    pub async fn save_image(
+        &mut self,
+        media_type: String,
+        data: String,
+        key: K,
+    ) -> Result<(), ClientError> {
+        self.request(key, |request_id| ClientMessage::SaveImage {
+            request_id,
+            media_type,
+            data,
+        })
+        .await
+    }
+
     /// Send the message `make` builds with a new request id, and keep `key`
     /// for its reply.
     async fn request(
@@ -280,6 +370,84 @@ impl<K> Client<K> {
     /// clients get the result as it changes.
     pub async fn check_providers(&mut self) -> Result<(), ClientError> {
         self.send(&ClientMessage::CheckProviders).await
+    }
+
+    /// Ask for GitHub as the daemon sees it through the user's `gh`
+    /// (whether it is signed in, and every thread's pull request), now and
+    /// whenever it changes ([`ServerMessage::Github`]).
+    pub async fn watch_github(&mut self) -> Result<(), ClientError> {
+        self.send(&ClientMessage::WatchGithub).await
+    }
+
+    /// Ask the daemon to check `gh` and read every thread's pull request
+    /// again now; watching clients get the result as it changes.
+    pub async fn refresh_pull_requests(&mut self) -> Result<(), ClientError> {
+        self.send(&ClientMessage::RefreshPullRequests).await
+    }
+
+    /// Do `action` to pull request `number` of `repository`, thread
+    /// `thread_id`'s. Its reply arrives as [`Incoming::Reply`] with `key`:
+    /// [`Reply::Accepted`] once GitHub has done it, else
+    /// [`Reply::Rejected`] or [`Reply::Failed`] with why not. Other
+    /// messages keep arriving meanwhile.
+    pub async fn act_on_pull_request(
+        &mut self,
+        thread_id: ThreadId,
+        repository: oneiric_protocol::pull_requests::WireGithubRepository,
+        number: u64,
+        action: oneiric_protocol::pull_requests::WirePullRequestAction,
+        key: K,
+    ) -> Result<(), ClientError> {
+        self.request(key, |request_id| ClientMessage::ActOnPullRequest {
+            request_id,
+            thread_id,
+            repository,
+            number,
+            action,
+        })
+        .await
+    }
+
+    /// Follow thread `thread_id`'s pull requests (`None`: stop), and pull
+    /// request `number` of its branches' repository: they arrive as
+    /// [`ServerMessage::PullRequests`] and [`ServerMessage::PullRequest`]
+    /// at once, every minute and after
+    /// [`Client::refresh_pull_requests`]; with `changes`, its diffs too, as
+    /// [`ServerMessage::PullRequestChanges`].
+    pub async fn watch_pull_requests(
+        &mut self,
+        thread_id: Option<ThreadId>,
+        number: Option<u64>,
+        changes: bool,
+    ) -> Result<(), ClientError> {
+        self.send(&ClientMessage::WatchPullRequests {
+            thread_id,
+            number,
+            changes,
+        })
+        .await
+    }
+
+    /// Read what detail `field` of pull request `number` of `repository`,
+    /// thread `thread_id`'s, can be set to. Its reply arrives as
+    /// [`Incoming::Reply`] with `key`: [`Reply::PullRequestOptions`], or
+    /// why there are none.
+    pub async fn read_pull_request_options(
+        &mut self,
+        thread_id: ThreadId,
+        repository: oneiric_protocol::pull_requests::WireGithubRepository,
+        number: u64,
+        field: oneiric_protocol::pull_requests::WireDetailField,
+        key: K,
+    ) -> Result<(), ClientError> {
+        self.request(key, |request_id| ClientMessage::ReadPullRequestOptions {
+            request_id,
+            thread_id,
+            repository,
+            number,
+            field,
+        })
+        .await
     }
 
     /// Ask the daemon to read the followed thread's git status again; it
@@ -584,6 +752,35 @@ impl<K> Client<K> {
                     running: running.clone(),
                 },
             ),
+            ServerMessage::PullRequestOptions {
+                request_id,
+                ref options,
+            } => (request_id, Reply::PullRequestOptions(options.clone())),
+            ServerMessage::StartPoints {
+                request_id,
+                ref base,
+                no_repository,
+                ref points,
+            } => (
+                request_id,
+                Reply::StartPoints {
+                    no_repository,
+                    base: base.clone(),
+                    points: points.clone(),
+                },
+            ),
+            ServerMessage::Files {
+                request_id,
+                ref files,
+            } => (request_id, Reply::Files(files.clone())),
+            ServerMessage::SlashCommands {
+                request_id,
+                ref commands,
+            } => (request_id, Reply::SlashCommands(commands.clone())),
+            ServerMessage::ImageSaved {
+                request_id,
+                ref path,
+            } => (request_id, Reply::ImageSaved { path: path.clone() }),
             other => return Incoming::Message(other),
         };
         match self.awaiting.iter().position(|(id, _)| *id == request_id) {

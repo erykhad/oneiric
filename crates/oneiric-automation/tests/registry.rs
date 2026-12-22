@@ -46,8 +46,8 @@ fn every_tagged_element_is_recorded_with_its_tag_and_bounds(cx: &mut TestAppCont
         ("project-row-none", Role::ListItem, "No project"),
         (
             selector::COMPOSER_INPUT,
-            Role::TextInput,
-            "New thread title",
+            Role::MultilineTextInput,
+            "Describe a task, paste an error, or drop a file…",
         ),
         (selector::NEW_THREAD_BUTTON, Role::Button, "New thread"),
         (

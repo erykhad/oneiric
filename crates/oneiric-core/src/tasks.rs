@@ -247,18 +247,19 @@ mod tests {
             1,
             Some(parent),
             ItemKind::ToolCall(ToolCall {
+                started_at: None,
                 id: format!("inner-{target}"),
                 tool: "Read".into(),
                 kind: ToolKind::Read,
                 target: target.into(),
                 change: None,
-                started_at: None,
             }),
         )
     }
 
     fn turn_ended(outcome: TurnOutcome) -> Event {
         Event::TurnEnded {
+            model: None,
             thread_id: THREAD,
             turn: 1,
             outcome,

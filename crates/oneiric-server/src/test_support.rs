@@ -4,8 +4,10 @@
 //! wires the engine and the server as `oneiricd` does, with a settings
 //! file of its own in a temporary directory ([`TestDaemon::settings_file`]),
 //! and the plan usage read from a [`FakeUsage`] and Claude's setup from a
-//! [`FakeStatus`], never from the real `claude`. By default it runs no
-//! effects and drafts no commit message (as with no `claude` installed);
+//! [`FakeStatus`], never from the real `claude`, and GitHub from a
+//! [`FakeGh`] (by default one that is not installed), never the real
+//! `gh`. By default it runs no effects and drafts no commit message (as
+//! with no `claude` installed);
 //! one started with [`TestDaemon::start_on_disk_with_claude`] runs turns
 //! on a fake `claude` that plays recordings ([`FakeClaude`]) and drafts
 //! with it.
@@ -21,17 +23,20 @@ use std::time::Duration;
 
 use oneiric_core::Timestamp;
 use oneiric_engine::{Clock, EngineHandle};
+pub use oneiric_github::testing::{FakeGh, recorded};
+pub use oneiric_github::{Checks, IssueText, OpenPull, PrState, PullRequest, Review};
 use oneiric_protocol::settings::SettingOverride;
 pub use oneiric_provider_claude::testing::{
     Drafted, FakeClaude, NOT_LOGGED_IN_OUTPUT, Recorded, draft_output,
 };
 use oneiric_provider_claude::{
-    ChangesToDescribe, CommitDrafter, DraftError, Drafting, MonitorOptions, StatusFeed,
-    StatusOptions, StatusSource, UsageFeed, UsageSource,
+    ChangesToDescribe, CommandLister, CommandsError, CommitDrafter, DraftError, Drafting, Listing,
+    MonitorOptions, StatusFeed, StatusOptions, StatusSource, UsageFeed, UsageSource,
 };
 pub use oneiric_provider_claude::{
-    ClaudeConfig, ClaudeStatus, FindError, FoundBy, ModelInfo, PermissionMode, PlanUsage,
-    PlanWindow, Program, SignIn, Version, VersionError, VersionStatus, WindowStatus,
+    ClaudeConfig, ClaudeStatus, CommandOrigin, FindError, FoundBy, ModelInfo, PermissionMode,
+    PlanUsage, PlanWindow, Program, SignIn, SlashCommand, Version, VersionError, VersionStatus,
+    WindowStatus,
 };
 use oneiric_settings::Watched;
 use oneiric_store::Store;
@@ -51,6 +56,10 @@ impl Clock for FixedClock {
 /// How often a test daemon reads a [`FakeUsage`] while a client watches:
 /// quickly, so a test sees a change without waiting minutes.
 pub const FAKE_USAGE_INTERVAL: Duration = Duration::from_millis(50);
+
+/// How often a test daemon reads its [`FakeGh`]'s pull requests while a
+/// client watches: quickly, so a test sees a change without asking.
+pub const FAKE_GITHUB_INTERVAL: Duration = Duration::from_millis(200);
 
 /// The test daemon's time, in milliseconds since the Unix epoch: every
 /// event and every usage read is at this instant.
@@ -138,13 +147,19 @@ impl StatusSource for FakeStatus {
     }
 }
 
-/// Drafts no commit message: there is no `claude`, as on a machine
-/// without it.
+/// Drafts no commit message and lists no commands: there is no `claude`,
+/// as on a machine without it.
 struct NoClaude;
 
 impl CommitDrafter for NoClaude {
     fn draft(&self, _: std::path::PathBuf, _: ChangesToDescribe) -> Drafting {
         Box::pin(async { Err(DraftError::NotFound(FindError::NotInstalled)) })
+    }
+}
+
+impl CommandLister for NoClaude {
+    fn list(&self, _: std::path::PathBuf) -> Listing {
+        Box::pin(async { Err(CommandsError::NotFound(FindError::NotInstalled)) })
     }
 }
 
@@ -174,11 +189,16 @@ pub struct TestDaemon {
     providers: StatusFeed,
     /// What drafts commit messages; kept across restarts.
     drafter: Arc<dyn CommitDrafter>,
+    commands: Arc<dyn CommandLister>,
+    /// Where the images clients paste are kept.
+    images: tempfile::TempDir,
     /// Threads' terminals: new ones after a restart, which find what the
     /// last ones kept.
     terminals: crate::Terminals,
     /// The settings for Claude its executor follows, once it has one.
     claude_config: Option<oneiric_provider_claude::ConfigFeed>,
+    /// What reads GitHub; kept across restarts.
+    github: crate::GithubServices,
 }
 
 /// Terminals that keep what they show next to `config`'s settings.
@@ -215,6 +235,17 @@ impl TestDaemon {
         let store = Store::open_in_memory().expect("in-memory store");
         let usage = FakeUsage::new(PlanUsage::unavailable());
         Self::start_full(store, Vec::new(), usage, status).await
+    }
+
+    /// An in-memory daemon whose GitHub is `gh`'s, read every
+    /// [`FAKE_GITHUB_INTERVAL`] while a client watches.
+    pub async fn start_with_github(gh: FakeGh) -> Self {
+        let mut daemon = Self::start().await;
+        daemon.github = github_services(gh);
+        // Started again with the fake in place, on a fresh in-memory log.
+        let store = Store::open_in_memory().expect("in-memory store");
+        daemon.run_again(store).await;
+        daemon
     }
 
     /// An in-memory daemon where `overrides` outrank its settings file, as
@@ -271,18 +302,23 @@ impl TestDaemon {
             usage,
             providers,
             drafter: Arc::new(NoClaude),
+            commands: Arc::new(NoClaude),
+            images: tempfile::tempdir().expect("temporary directory"),
             terminals,
             claude_config: None,
+            github: github_services(FakeGh::not_installed()),
         };
         daemon.running = Running::serve(
             listener,
             store,
             daemon.daemon_settings(),
             daemon.claude_services(),
+            daemon.github.clone(),
             crate::DaemonExecutor::new(
                 None,
                 daemon.worktrees.path().to_owned(),
                 daemon.drafter.clone(),
+                Arc::clone(&daemon.github.gh),
                 daemon.terminals.clone(),
             ),
             daemon.terminals.clone(),
@@ -295,6 +331,8 @@ impl TestDaemon {
             usage: self.usage.clone(),
             providers: self.providers.clone(),
             drafter: self.drafter.clone(),
+            commands: self.commands.clone(),
+            images: self.images.path().to_owned(),
         }
     }
 
@@ -324,6 +362,7 @@ impl TestDaemon {
         let config = crate::DaemonSettings::of(&daemon.settings).claude_config();
         daemon.claude_config = Some(config.clone());
         daemon.drafter = Arc::new(claude.clone());
+        daemon.commands = Arc::new(claude.clone());
         daemon.executor = Some(crate::ClaudeExecutor::with_config(claude, config));
         // Started again on the same log with the executor in place.
         daemon.restart().await;
@@ -342,6 +381,22 @@ impl TestDaemon {
             .await
             .expect("the settings for Claude never changed so")
             .expect("the settings are followed");
+    }
+
+    /// Wait (up to 10 s) until the settings the daemon follows satisfy
+    /// `done`: a change to the settings file has reached it.
+    pub async fn until_settings(
+        &self,
+        done: impl Fn(&oneiric_protocol::settings::Settings) -> bool,
+    ) {
+        let mut settings = self.settings.subscribe();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            settings.wait_for(|loaded| done(&loaded.settings)),
+        )
+        .await
+        .expect("the settings never changed so")
+        .expect("the settings are followed");
     }
 
     pub fn url(&self) -> String {
@@ -400,10 +455,12 @@ impl TestDaemon {
             store,
             self.daemon_settings(),
             self.claude_services(),
+            self.github.clone(),
             crate::DaemonExecutor::new(
                 self.executor.clone(),
                 self.worktrees.path().to_owned(),
                 self.drafter.clone(),
+                Arc::clone(&self.github.gh),
                 self.terminals.clone(),
             ),
             self.terminals.clone(),
@@ -426,6 +483,7 @@ impl Running {
         store: Store,
         settings: crate::DaemonSettings,
         claude: crate::ClaudeServices,
+        github: crate::GithubServices,
         executor: crate::DaemonExecutor,
         terminals: crate::Terminals,
     ) -> Self {
@@ -439,7 +497,7 @@ impl Running {
                 let _ = stopped.await;
             };
             let _ = crate::serve_until(
-                listener, served, settings, claude, streaming, terminals, shutdown,
+                listener, served, settings, claude, github, streaming, terminals, shutdown,
             )
             .await;
         });
@@ -458,6 +516,16 @@ impl Running {
         if let Some(engine) = self.engine.take() {
             engine.shutdown().await;
         }
+    }
+}
+
+/// A test daemon's GitHub: `gh`, read every [`FAKE_GITHUB_INTERVAL`], at
+/// the daemon's fixed time.
+fn github_services(gh: FakeGh) -> crate::GithubServices {
+    crate::GithubServices {
+        gh: Arc::new(gh),
+        interval: FAKE_GITHUB_INTERVAL,
+        now_ms: || FIXED_NOW_MS,
     }
 }
 

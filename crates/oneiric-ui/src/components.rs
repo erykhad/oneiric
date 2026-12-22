@@ -1089,11 +1089,10 @@ impl RenderOnce for ListRow {
 }
 
 /// An [`IconButton`]'s tooltip: what it says, and the action whose key it
-/// shows, as bound in the key context `context`.
+/// shows, if any, with the key context it is bound in.
 struct ButtonTooltip {
     text: SharedString,
-    action: Rc<dyn Action>,
-    context: &'static str,
+    key: Option<(Rc<dyn Action>, &'static str)>,
 }
 
 /// A ghost square button with an icon, named by its [`Tag`] (whose label is
@@ -1148,8 +1147,16 @@ impl IconButton {
     ) -> Self {
         self.tooltip = Some(ButtonTooltip {
             text: text.into(),
-            action: action.boxed_clone().into(),
-            context,
+            key: Some((action.boxed_clone().into(), context)),
+        });
+        self
+    }
+
+    /// A tooltip under the pointer saying `text`.
+    pub fn tooltip(mut self, text: impl Into<SharedString>) -> Self {
+        self.tooltip = Some(ButtonTooltip {
+            text: text.into(),
+            key: None,
         });
         self
     }
@@ -1238,7 +1245,10 @@ impl RenderOnce for IconButton {
             })
             .when_some(self.tooltip, |button, tooltip| {
                 button.tooltip(move |window, cx| {
-                    let key = bound_key(tooltip.action.as_ref(), tooltip.context, window);
+                    let key = tooltip
+                        .key
+                        .as_ref()
+                        .and_then(|(action, context)| bound_key(action.as_ref(), context, window));
                     Tooltip::new(tooltip.text.clone())
                         .key_binding(key.map(Kbd::label))
                         .build(window, cx)
@@ -1248,9 +1258,9 @@ impl RenderOnce for IconButton {
     }
 }
 
-/// The composer's send button, [`ControlSize::Send`] square: a surface0
-/// fill and a dim arrow while there is nothing to send, a light fill with a
-/// dark arrow, the only bright button in the window, once there is. It
+/// The composer's send button, [`ControlSize::Send`] square and grey: a
+/// surface0 fill and a dim arrow while there is nothing to send, surface1
+/// and an arrow in the text colour once there is. It
 /// sends either way, as Enter does: whether a message will do is the
 /// daemon's to judge.
 #[derive(IntoElement)]
@@ -1290,7 +1300,7 @@ impl RenderOnce for SendButton {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let colors = cx.colors();
         let (fill, arrow) = if self.ready {
-            (colors.text, colors.text_on_filled)
+            (colors.element_track, colors.text)
         } else {
             (colors.element_filled, colors.color(Color::Placeholder))
         };
@@ -1314,8 +1324,8 @@ impl RenderOnce for SendButton {
 
 /// What takes the composer's send button's place while its thread runs a
 /// turn, as the design's working conversation has it: a filled button
-/// ([`ControlSize::Send`] tall, surface1) with a small square and "Stop"
-/// in the text colour, and a tooltip naming it with the key bound to its
+/// ([`ControlSize::Send`] tall) with a small square and "Stop", in the
+/// error tone on its tint, and a tooltip naming it with the key bound to its
 /// action.
 #[derive(IntoElement)]
 pub struct StopButton {
@@ -1348,8 +1358,7 @@ impl StopButton {
     ) -> Self {
         self.tooltip = Some(ButtonTooltip {
             text: text.into(),
-            action: action.boxed_clone().into(),
-            context,
+            key: Some((action.boxed_clone().into(), context)),
         });
         self
     }
@@ -1377,8 +1386,8 @@ impl RenderOnce for StopButton {
             .items_center()
             .gap_1p5()
             .rounded(Radius::Block.px())
-            .bg(colors.element_track)
-            .text_color(colors.text)
+            .bg(colors.error_background)
+            .text_color(colors.tone(Tone::Error))
             .typography(TextSize::Meta, cx)
             .cursor_pointer()
             .on_click(button_click(handler))
@@ -1387,12 +1396,15 @@ impl RenderOnce for StopButton {
                     .flex_none()
                     .size(STOP_SQUARE)
                     .rounded(STOP_SQUARE_RADIUS)
-                    .bg(colors.text),
+                    .bg(colors.tone(Tone::Error)),
             )
             .child(label)
             .when_some(self.tooltip, |button, tooltip| {
                 button.tooltip(move |window, cx| {
-                    let key = bound_key(tooltip.action.as_ref(), tooltip.context, window);
+                    let key = tooltip
+                        .key
+                        .as_ref()
+                        .and_then(|(action, context)| bound_key(action.as_ref(), context, window));
                     Tooltip::new(tooltip.text.clone())
                         .key_binding(key.map(Kbd::label))
                         .build(window, cx)
@@ -1411,6 +1423,7 @@ pub struct Notice {
     tone: Tone,
     title: SharedString,
     detail: SharedString,
+    action: Option<AnyElement>,
 }
 
 impl Notice {
@@ -1425,7 +1438,14 @@ impl Notice {
             tone,
             title: title.into(),
             detail: detail.into(),
+            action: None,
         }
+    }
+
+    /// The button at its end that does something about it.
+    pub fn action(mut self, action: impl IntoElement) -> Self {
+        self.action = Some(action.into_any_element());
+        self
     }
 }
 
@@ -1458,6 +1478,7 @@ impl RenderOnce for Notice {
                     .child(div().child(self.title))
                     .children(detail),
             )
+            .children(self.action)
             .tagged(self.tag)
     }
 }
@@ -1763,12 +1784,16 @@ pub struct Checkbox {
     tag: Tag,
     state: CheckState,
     disabled: bool,
+    filled: bool,
     on_click: Option<ClickHandler>,
 }
 
 /// The square a [`Checkbox`] takes, and its box.
 const CHECKBOX_AREA: Pixels = px(20.);
 const CHECKBOX_BOX: Pixels = px(16.);
+/// A filled one's box, and its corners and mark, as the canvas draws the
+/// mark of a viewed file.
+const CHECKBOX_FILLED: Pixels = px(14.);
 const CHECK_ICON: &str = "icons/check.svg";
 const DASH_ICON: &str = "icons/minus.svg";
 
@@ -1778,6 +1803,7 @@ impl Checkbox {
             tag,
             state,
             disabled: false,
+            filled: false,
             on_click: None,
         }
     }
@@ -1785,6 +1811,13 @@ impl Checkbox {
     /// Dimmed, taking no clicks.
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
+        self
+    }
+
+    /// Smaller, and filled in the accent while it is checked, for a mark
+    /// rather than a choice: a viewed file's.
+    pub fn filled(mut self) -> Self {
+        self.filled = true;
         self
     }
 
@@ -1807,6 +1840,8 @@ impl RenderOnce for Checkbox {
             CheckState::Unchecked => None,
         };
         let handler = self.on_click.filter(|_| !disabled);
+        let filled = self.filled;
+        let marked = filled && mark.is_some();
         div()
             .id(ElementId::Name(self.tag.selector.clone()))
             .flex_none()
@@ -1823,24 +1858,43 @@ impl RenderOnce for Checkbox {
             })
             .child(
                 div()
-                    .size(CHECKBOX_BOX)
+                    .size(if filled {
+                        CHECKBOX_FILLED
+                    } else {
+                        CHECKBOX_BOX
+                    })
                     .flex()
                     .items_center()
                     .justify_center()
-                    .rounded(px(2.))
+                    .rounded(px(if filled { 3. } else { 2. }))
                     .border_1()
-                    .border_color(if disabled {
+                    .border_color(if marked {
+                        colors.accent
+                    } else if disabled {
                         colors.border_variant
                     } else {
                         colors.border_strong
                     })
-                    .bg(colors.element_background)
-                    .text_color(if disabled {
+                    .bg(if marked {
+                        colors.accent
+                    } else {
+                        colors.element_background
+                    })
+                    .text_color(if marked {
+                        colors.window_background
+                    } else if disabled {
                         colors.color(Color::Disabled)
                     } else {
                         colors.text
                     })
-                    .children(mark.map(|path| Icon::empty().path(path).size(IconSize::Small.px()))),
+                    .children(mark.map(|path| {
+                        let size = if filled {
+                            IconSize::XSmall
+                        } else {
+                            IconSize::Small
+                        };
+                        Icon::empty().path(path).size(size.px())
+                    })),
             )
             .tagged(self.tag)
     }
@@ -1858,26 +1912,40 @@ pub struct SplitButton {
     counts: Vec<(Icon, SharedString)>,
     tooltip: Option<SharedString>,
     disabled: bool,
+    fill: Option<Tone>,
     on_click: Option<ClickHandler>,
-    menu: AnyElement,
+    menu: Option<AnyElement>,
 }
 
 /// A [`SplitButton`]'s height inside its outline, and its end's width:
 /// Zed's compact button and its chevron trigger.
 const SPLIT_HEIGHT: Pixels = px(18.);
 const SPLIT_END_WIDTH: Pixels = px(20.);
+/// A filled split button's end's width, and how it dims while disabled, as
+/// the canvas draws the merge button.
+const FILLED_END_WIDTH: Pixels = px(24.);
+const FILLED_DISABLED: f32 = 0.45;
 
 impl SplitButton {
     /// A button labelled with `tag`'s label, whose end is `menu`.
     pub fn new(tag: Tag, menu: impl IntoElement) -> Self {
+        Self {
+            menu: Some(menu.into_any_element()),
+            ..Self::alone(tag)
+        }
+    }
+
+    /// The same with no other steps, so no end.
+    pub fn alone(tag: Tag) -> Self {
         Self {
             tag,
             icon: None,
             counts: Vec::new(),
             tooltip: None,
             disabled: false,
+            fill: None,
             on_click: None,
-            menu: menu.into_any_element(),
+            menu: None,
         }
     }
 
@@ -1895,6 +1963,14 @@ impl SplitButton {
     /// remote button shows commits ahead and behind.
     pub fn counts(mut self, counts: Vec<(Icon, SharedString)>) -> Self {
         self.counts = counts;
+        self
+    }
+
+    /// Filled in `tone` and [`ControlSize::Control`] tall, as a panel's
+    /// one main step (the merge button) is; its menu's face is
+    /// [`TriggerFace::FilledEnd`].
+    pub fn fill(mut self, tone: Tone) -> Self {
+        self.fill = Some(tone);
         self
     }
 
@@ -1918,7 +1994,11 @@ impl RenderOnce for SplitButton {
         let colors = cx.colors();
         let disabled = self.disabled;
         let handler = self.on_click.filter(|_| !disabled);
-        let hover = colors.element_track;
+        let fill = self.fill.map(|tone| colors.tone(tone));
+        let hover = match fill {
+            Some(_) => colors.window_background.opacity(0.12),
+            None => colors.element_track,
+        };
         let counts = self.counts.into_iter().map(|(icon, count)| {
             div()
                 .flex()
@@ -1928,13 +2008,18 @@ impl RenderOnce for SplitButton {
         });
         let start = div()
             .id(ElementId::Name(self.tag.selector.clone()))
-            .h(SPLIT_HEIGHT)
-            .px_1()
+            .map(|start| match fill {
+                Some(_) => start.h(ControlSize::Control.height()).px_2p5(),
+                None => start.h(SPLIT_HEIGHT).px_1(),
+            })
             .flex()
             .items_center()
             .gap_1()
             .rounded_l(Radius::Control.px())
-            .when(disabled, |start| {
+            .when(self.menu.is_none(), |start| {
+                start.rounded_r(Radius::Control.px())
+            })
+            .when(disabled && fill.is_none(), |start| {
                 start.text_color(colors.color(Color::Disabled))
             })
             .when(!disabled, |start| {
@@ -1957,14 +2042,21 @@ impl RenderOnce for SplitButton {
             .flex()
             .items_center()
             .rounded(Radius::Control.px())
-            // Zed's filled split button: a raised fill in a 1px outline.
-            .border_1()
-            .border_color(colors.border)
-            .bg(colors.element_hover)
-            .text_color(colors.text)
+            .map(|button| match fill {
+                Some(fill) => button
+                    .bg(fill)
+                    .text_color(colors.window_background)
+                    .when(disabled, |button| button.opacity(FILLED_DISABLED)),
+                // Zed's filled split button: a raised fill in a 1px outline.
+                None => button
+                    .border_1()
+                    .border_color(colors.border)
+                    .bg(colors.element_hover)
+                    .text_color(colors.text),
+            })
             .typography(TextSize::Meta, cx)
             .child(start)
-            .child(self.menu)
+            .children(self.menu)
     }
 }
 
@@ -2137,6 +2229,25 @@ impl RenderOnce for AgentMark {
 /// The avatar's diameter: Zed's `Avatar` default (`rems(1.)`).
 const AVATAR: Pixels = px(16.);
 
+/// The widest a [`TriggerFace::Picker`]'s text gets (a long branch) before
+/// it is cut.
+const PICKER_TEXT_MAX_WIDTH: Pixels = px(240.);
+
+/// The icon before a [`TriggerFace::Picker`]'s text.
+#[derive(IntoElement)]
+struct PickerIcon {
+    path: &'static str,
+}
+
+impl RenderOnce for PickerIcon {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        Icon::empty()
+            .path(self.path)
+            .size(IconSize::XSmall.px())
+            .text_color(cx.colors().color(Color::Muted))
+    }
+}
+
 /// What a [`MenuTrigger`] shows.
 pub enum TriggerFace {
     /// Its tag's label, as a title-bar menu's name: a 22px subtle button
@@ -2155,6 +2266,9 @@ pub enum TriggerFace {
     /// the button, after a line in the border colour (Zed's chevron
     /// trigger and divider).
     SplitEnd,
+    /// The same on a filled split button ([`SplitButton::fill`]): 24px
+    /// wide, in the button's own dark text.
+    FilledEnd,
 }
 
 /// A button that opens a menu (gpui-component's [`DropdownMenu`], which
@@ -2167,6 +2281,15 @@ pub struct MenuTrigger {
     base: Stateful<Div>,
     tag: Tag,
     face: TriggerFace,
+    /// What a [`TriggerFace::Picker`] shows in place of its tag's label,
+    /// which then names it in full.
+    text: Option<SharedString>,
+    /// What a [`TriggerFace::Picker`] shows after its text, dimmer.
+    note: Option<SharedString>,
+    /// Its text is in this tone: the choice warns.
+    tone: Option<Tone>,
+    /// What a [`TriggerFace::Picker`] shows before its text.
+    leading: Option<AnyElement>,
     selected: bool,
 }
 
@@ -2176,8 +2299,43 @@ impl MenuTrigger {
             base: div().id(ElementId::Name(tag.selector.clone())),
             tag,
             face,
+            text: None,
+            note: None,
+            tone: None,
+            leading: None,
             selected: false,
         }
+    }
+
+    /// Show `text` on a [`TriggerFace::Picker`] in place of its tag's
+    /// label, which then says in full what it is ("Model: Opus").
+    pub fn text(mut self, text: impl Into<SharedString>) -> Self {
+        self.text = Some(text.into());
+        self
+    }
+
+    /// Show `note` after a [`TriggerFace::Picker`]'s text, dimmer.
+    pub fn note(mut self, note: Option<impl Into<SharedString>>) -> Self {
+        self.note = note.map(Into::into);
+        self
+    }
+
+    /// Show a [`TriggerFace::Picker`]'s text in `tone`.
+    pub fn tone(mut self, tone: Option<Tone>) -> Self {
+        self.tone = tone;
+        self
+    }
+
+    /// Show the icon at `path` before a [`TriggerFace::Picker`]'s text.
+    pub fn icon(self, path: &'static str) -> Self {
+        self.leading(PickerIcon { path })
+    }
+
+    /// Show `leading` (an agent's mark) before a
+    /// [`TriggerFace::Picker`]'s text.
+    pub fn leading(mut self, leading: impl IntoElement) -> Self {
+        self.leading = Some(leading.into_any_element());
+        self
     }
 }
 
@@ -2216,9 +2374,20 @@ impl RenderOnce for MenuTrigger {
         // button's hover; every other face is a ghost.
         let hover = match self.face {
             TriggerFace::SplitEnd => colors.element_track,
+            TriggerFace::FilledEnd => colors.window_background.opacity(0.12),
             _ => colors.ghost_element_hover,
         };
-        let text = colors.text;
+        let filled = matches!(self.face, TriggerFace::FilledEnd);
+        let text = if filled {
+            colors.window_background
+        } else {
+            colors.text
+        };
+        let open = if filled {
+            hover
+        } else {
+            colors.element_selected
+        };
         let button = self
             .base
             .flex_none()
@@ -2227,9 +2396,7 @@ impl RenderOnce for MenuTrigger {
             .justify_center()
             .cursor_pointer()
             .hover(move |style| style.bg(hover).text_color(text))
-            .when(self.selected, |button| {
-                button.bg(colors.element_selected).text_color(text)
-            });
+            .when(self.selected, |button| button.bg(open).text_color(text));
         let button = match self.face {
             TriggerFace::Label => button
                 .h(ControlSize::Chip.height())
@@ -2245,7 +2412,20 @@ impl RenderOnce for MenuTrigger {
                 .rounded(Radius::Control.px())
                 .typography(TextSize::Meta, cx)
                 .text_color(colors.color(Color::Secondary))
-                .child(self.tag.label.clone())
+                .children(self.leading)
+                .child(
+                    div()
+                        .max_w(PICKER_TEXT_MAX_WIDTH)
+                        .truncate()
+                        .when_some(self.tone, |text, tone| text.text_color(colors.tone(tone)))
+                        .child(self.text.unwrap_or_else(|| self.tag.label.clone())),
+                )
+                .children(self.note.map(|note| {
+                    div()
+                        .flex_none()
+                        .text_color(colors.color(Color::Muted))
+                        .child(note)
+                }))
                 .child(
                     Icon::empty()
                         .path(PICKER_CHEVRON_ICON)
@@ -2260,6 +2440,17 @@ impl RenderOnce for MenuTrigger {
                 .border_color(colors.border)
                 .rounded_r(Radius::Control.px())
                 .text_color(colors.text)
+                .child(
+                    Icon::empty()
+                        .path(PICKER_CHEVRON_ICON)
+                        .size(IconSize::XSmall.px()),
+                ),
+            TriggerFace::FilledEnd => button
+                .w(FILLED_END_WIDTH)
+                .h(ControlSize::Control.height())
+                .border_l_1()
+                .border_color(text.opacity(0.33))
+                .rounded_r(Radius::Control.px())
                 .child(
                     Icon::empty()
                         .path(PICKER_CHEVRON_ICON)

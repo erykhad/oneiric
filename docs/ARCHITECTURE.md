@@ -28,7 +28,7 @@ WebSocket protocol to it. This is the shape T3 Code uses; see
 | `oneiric-protocol` | Wire messages, `PROTOCOL_VERSION`, JSON Schema | Contain behaviour or depend on the domain (`oneiric-core`) |
 | `oneiric-store` | The SQLite event log and its outbox, their on-disk formats (pinned by tests) and every SQL statement, including snapshot and restore under the database lock | Know about the network or updates |
 | `oneiric-engine` | The orchestrator thread; command ordering; publishing; the effect worker and the `Executor` interface real executors implement; each client's resume stream (where it starts, what it missed, live changes); threads' transcripts, a page of turns at a time and each change as it is committed; threads' tasks and subagents' conversations | Open sockets, depend on UI |
-| `oneiric-server` | WebSocket protocol and handshake, the one mapping between domain and wire types; the Claude provider's executor (`ClaudeExecutor`: runs `Effect::RunTurn` and `Effect::ResumeTurn` on a thread's `claude`, the one mapping between adapter events and commands); the daemon's executor (`DaemonExecutor`: making and removing threads' worktrees through `oneiric-git`, git actions, the rest on `ClaudeExecutor`); drafting a thread's commit message (a query: its working folder from the engine, its changes through `oneiric-git`, the message from the adapter's `CommitDrafter`; ADR 0016); reading the followed thread's git status for each connection (`git_status`); every thread's terminals and scripts (`Terminals`, ADR 0020), kept in the state directory's `terminals`; the `oneiricd` binary and its graceful shutdown; `TestDaemon` (optionally on a fake `claude`) behind `test-support` | Decide anything itself |
+| `oneiric-server` | WebSocket protocol and handshake, the one mapping between domain and wire types; the Claude provider's executor (`ClaudeExecutor`: runs `Effect::RunTurn` and `Effect::ResumeTurn` on a thread's `claude`, the one mapping between adapter events and commands); the daemon's executor (`DaemonExecutor`: making threads' worktrees from their start point and removing them through `oneiric-git`, reading an issue for a first message through `oneiric-github`, git actions, the rest on `ClaudeExecutor`); drafting a thread's commit message (a query: its working folder from the engine, its changes through `oneiric-git`, the message from the adapter's `CommitDrafter`; ADR 0016); reading the followed thread's git status for each connection (`git_status`); every thread's terminals and scripts (`Terminals`, ADR 0026), kept in the state directory's `terminals`; the daemon-wide GitHub monitor (`github`: every shown thread's pull request in one query through `oneiric-github`, while clients watch, with `gh`'s setup and the user's `git` found and its version through `oneiric-git`; ADR 0020); the Pull requests panel's follower for each connection (`pull_requests`: the pull requests of the branches one thread works on, and one pull request in full, on demand) and what a client does to a pull request (ADR 0023); the `oneiricd` binary and its graceful shutdown; `TestDaemon` (optionally on a fake `claude`) behind `test-support` | Decide anything itself |
 | `oneiric-settings` | The daemon's `settings.json`: reading it as JSONC into `oneiric_protocol::settings::Settings`, a default for whatever it cannot use, and a problem for each; watching it and keeping the last good settings when a change leaves it unusable; writing one setting while keeping the rest of the file (ADR 0006) | Know about the protocol's messages or the engine |
 | `oneiric-loopback` | The local-only request policy (no `Origin`, loopback `Host`) for every HTTP surface | Know about the protocol or GPUI |
 | `oneiric-client` | Rust protocol client used by the desktop app and tests | Depend on the engine |
@@ -36,9 +36,10 @@ WebSocket protocol to it. This is the shape T3 Code uses; see
 | `oneiric` | The shipped desktop binary and its library: `run`, the root view `AppView`, connection thread, logging, the app's client preferences (`desktop.json`) | Hold logic a view-model could, or anything dev-only |
 | `oneiric-automation` | Dev-only: input driver, MCP control surface, the `oneiric-dev`, `gallery` and `brand-icon` binaries; `record-claude`, which records the real Claude Code CLI's protocol into `fixtures/claude-code/` | Be depended on by anything that ships |
 | `oneiric-provider-claude` | The Claude adapter (ADR 0008): finding the user's own `claude` (refusing `.cmd`/`.bat`), the tested version range (older refused, newer a warning), a session in a process tree speaking stream-json and the control protocol (`request_id` correlation with a timeout, `initialize`, `get_usage`, close stdin then kill after a grace period), tolerant decoding of its stdout, the plan-usage probe, the monitor that keeps the plan usage up to date while clients watch it, the status check (where `claude` is and how it was found, its version, the plan or platform `initialize` reports) and its monitor, the daemon's settings for Claude as what starts a `claude` reads them (`ClaudeConfig`), and a thread's run across turns (`Run`: the turn flags, the supervised permission mode, user messages, requests held until answered (tool calls, Claude's questions, its plan, which leaves plan mode with `set_permission_mode` once approved), auto-resume told at start and with `apply_flag_settings`, a turn re-run after a restart, and `RunEvent`s, its canonical events); drafting a commit message in one print-mode run with a small model and no tools (`CommitDrafter`, `UsersClaudeDrafter`; ADR 0016); behind `test-support`, a fake `claude` that plays the recordings (`testing::FakeClaude`) | Read or store Claude's credentials or config files, emulate a capability `claude` lacks, depend on the engine or the core, or be depended on by clients |
-| `oneiric-git` | Git through the user's own `git` binary (ADR 0014): making a thread's worktree on a new branch and copying in what `.worktreeinclude` names, removing it and its branch; reading a folder's status, its branch, upstream and changed files with line counts (ADR 0015), and its commit history, local commits apart from remote ones, with who made each (ADR 0019); what a commit of a working folder would hold (`Changes`: the stat, the diff against `HEAD` cut at a line, untracked names; ADR 0016); what the git button runs: moving the changes to a new branch, staging and unstaging files, committing what is staged (or every tracked change), pushing and pulling (ADR 0017); git's own message when it refuses | Spawn anything but through `oneiric-process`, or know about threads or the engine |
-| `oneiric-pty` | Terminals without the network or a window (ADR 0020): a program on a pseudo-terminal (`Pty`), its screen and scrollback kept headless and turned into text that draws them (`Screen`), telling its commands apart by the marks the shells it knows are started with (`shell`), and the variables a terminal starts with (`environment`: `.env`, a Python virtual environment, the user's, oneiric's own) | Know about threads, settings or the protocol |
-| `oneiric-process` | Spawning, waiting for and killing processes; agent processes as process trees (piped stdio, a Windows job object or a Unix process group, killed whole on stop or drop); resolving a program on `PATH`, refusing `.cmd`/`.bat` | Kill anything it did not spawn |
+| `oneiric-git` | Git through the user's own `git` binary (ADR 0014): making a thread's worktree on a new branch or an existing one and copying in what `.worktreeinclude` names, removing it and its branch; reading a folder's status, its branch, upstream and changed files with line counts (ADR 0015), and its commit history, local commits apart from remote ones, with who made each (ADR 0019); what a commit of a working folder would hold (`Changes`: the stat, the diff against `HEAD` cut at a line, untracked names; ADR 0016); what the git button runs: moving the changes to a new branch, staging and unstaging files, committing what is staged (or every tracked change), pushing and pulling (ADR 0017); where a folder's branch is pushed (`push_target`, ADR 0020), and every branch a worktree has had checked out (`worktree_push_targets`, ADR 0023); fetching `origin`, its default branch, checking out an existing branch tracking `origin`'s, and listing branches, for what a worktree starts from (ADR 0022); its own path and version (`git --version`), for the settings window; git's own message when it refuses | Spawn anything but through `oneiric-process`, or know about threads or the engine |
+| `oneiric-github` | GitHub through the user's own `gh` (ADR 0020): finding it, its version and `gh auth status`; a repository's `owner/name` from a remote's URL; every branch's pull request (number, title, state, review decision, checks rollup, base branch, URL) in one batched GraphQL query, values as variables; a repository's open issues and pull requests, searched, and one issue's text, for what a worktree starts from (ADR 0022); for the Pull requests panel, the pull requests of a thread's branches, one pull request in full (people, labels, body, checks, commits, files, review threads, timeline, the stack it sits in, whether it can be merged), its diffs, what its details can be set to, and commenting on, editing, reviewing, merging and closing one (ADR 0023); behind `test-support`, a fake `gh` that answers as the real one does (`testing::FakeGh`) | Store or read a token, make a request of its own, spawn anything but through `oneiric-process`, or know about threads or the engine |
+| `oneiric-pty` | Terminals without the network or a window (ADR 0026): a program on a pseudo-terminal (`Pty`), its screen and scrollback kept headless and turned into text that draws them (`Screen`), telling its commands apart by the marks the shells it knows are started with (`shell`), and the variables a terminal starts with (`environment`: `.env`, a Python virtual environment, the user's, oneiric's own) | Know about threads, settings or the protocol |
+| `oneiric-process` | Spawning, waiting for and killing processes; agent processes as process trees (piped stdio, a Windows job object or a Unix process group, killed whole on stop or drop); resolving a program on `PATH`, refusing `.cmd`/`.bat`; on Windows, naming what a process it did not spawn runs (`Programs`, ADR 0026); the user's own command line run by the platform's shell in a tree, with a time limit and its output's end kept (`Script`, ADR 0021) | Kill anything it did not spawn |
 | `oneiric-update` | Release manifests, install layout, staging, the update journal, apply and recover; `oneiric-updater`, `oneiric-launcher` | Touch SQL (it calls `oneiric-store`) |
 | `oneiric-install` | What the daemon shares with the updater (and the desktop app, for its config directory): the database lock (`lock`), custody of the state (update fence, admission), how a daemon is launched (`launch`), the trial handshake files, run tokens, atomic writes, the per-user state and config directories | Do network, archive or signature work, or read update records |
 
@@ -112,11 +113,59 @@ then a copy of what `.worktreeinclude` names. It reports the path or git's
 refusal, and the thread's row shows the worktree being made, ready or
 failed. Messages sent meanwhile wait in the queue; once it is ready every
 turn runs there. The project row remembers whether its last new thread
-asked for one (`docs/adr/0014-thread-worktrees.md`). Deleting the thread
+asked for one (`docs/adr/0014-thread-worktrees.md`). The setup script
+the settings give when the thread is made (`git.setupScript`) is recorded
+with the request and carried by the effect; the executor reports each
+step as it starts (`StartWorktreeCopy` once git made it, then
+`StartWorktreeSetup` instead of `RecordWorktree` when there is a script),
+runs the script there through `oneiric-process` (`Script`: the platform's
+shell, a process tree, a 15-minute limit, the end of its output kept) and
+reports `EndWorktreeSetup`; messages wait until then, and a failure
+leaves the worktree ready with a warning and the queue paused. The core
+turns the worktree's state into its setup steps, which the thread's row
+carries for clients to list over the composer; `retry_worktree_setup`
+asks for the effect again from the step that failed, with the script the
+settings give then, and `skip_worktree_setup` goes on without a failed
+script (`docs/adr/0021-worktree-setup-script.md`). Deleting the thread
 (or its project) asks for `Effect::RemoveWorktree`, which the same
 executor runs once any creation has ended: `git worktree remove --force`,
 `git worktree prune` and `git branch -D`, only ever below its worktrees
 folder; it reports nothing. Archiving keeps the worktree.
+
+What the worktree starts from (`docs/adr/0022-worktree-start-points.md`)
+is the thread's start point: the current commit, the latest of the
+default branch or another base branch, an existing branch, an open pull
+request or an issue. Core records it and names the branch; the executor
+fetches `origin` and branches from the base, or fetches and checks out
+the branch or pull request's head tracking `origin`, and for an issue
+reads it through `gh` (`oneiric-github`) to go before the thread's first
+message (its seed). A branch the thread checked out is not deleted with
+it. A thread in the project's own checkout can start from an issue too:
+`Effect::ReadIssue` reads it, and messages wait until it has. The
+composer's pickers list issues and branches with `find_start_points`, a
+query answered from git and `gh` as the user types, which also says when
+the project's folder has no git repository, so they are not offered.
+
+A thread keeps its own model, picked in the composer (`create_thread`'s
+`model`, `set_thread_model`), or follows `providers.claude.model`. Each
+turn's effect carries it: a `claude` started for the turn gets `--model`,
+and one already running on another model (the thread's own or the setting
+changed) is switched with `set_model` before the turn's message. If `claude` refuses, the turn fails rather than run on another
+model.
+
+A message is words and attachments
+(`docs/adr/0025-composer-and-conversation.md`): files, images, issues and
+pull requests, recorded as the user sent them (`UserMessage`) and turned
+into what `claude` takes as the turn starts (`oneiric_server::attachments`:
+a mention, an image block, the text `gh` reads). A thread can be made with
+its first message, its permission mode and its effort (`WireThreadSetup`);
+with no title it is named after the message. What a composer offers comes
+from queries answered to the client that asked (`oneiric_server::composer`):
+`find_files`, `list_slash_commands` and `save_image`, which keeps a pasted
+image in the state folder. `set_permission_mode` and `set_thread_effort`
+change a thread's own choices; a mode reaches a running `claude` at once
+(`Effect::ApplyPermissionMode`), except `bypassPermissions`, for which the
+next turn restarts it in the same session.
 
 A thread's git status is observed, not logged
 (`docs/adr/0015-git-status.md`): a connection that follows a thread
@@ -194,7 +243,7 @@ connection's loop (`git_status::changes`, `git_status::sources`).
 
 ## Terminals
 
-The daemon owns every terminal (`docs/adr/0020-terminals.md`).
+The daemon owns every terminal (`docs/adr/0026-terminals.md`).
 `oneiric-server`'s `Terminals` holds each thread's: a shell on a
 pseudo-terminal, or a command (a script of the project's `oneiric.json`,
 or one the agent ran, again), each with a headless screen
@@ -264,8 +313,10 @@ A thread runs turns on its provider, Claude, one at a time (ADR 0008):
    `--include-partial-messages --permission-prompt-tool stdio`, one
    `--settings` JSON object holding `autoContinueAtUsageLimit` (auto-resume:
    the thread's own choice, else `providers.claude.autoResume`; see
-   "Auto-resume" below), `--model <name>` when the settings
-   choose one (`providers.claude.model`), `--allow-dangerously-skip-permissions`
+   "Auto-resume" below), `--model <name>` for the
+   thread's own model (`RunTurn`'s `model`), else the one the settings
+   choose (`providers.claude.model`; none, or `default`, passes no flag),
+   `--allow-dangerously-skip-permissions`
    only when the settings choose the bypass mode, and `--resume <session
    id>` when there is one, then sends `initialize` and
    `set_permission_mode` with the thread's own mode, if it keeps one
@@ -599,12 +650,12 @@ and cancels the task, which drops the connection's ends and stops the
 connection thread. `oneiric::run` builds the window as gpui-component's
 `Root` around an `AppView`; `oneiric-dev` and the tests use the same
 constructor. The UI
-does not validate titles: it sends what was typed and shows the daemon's
-`rejected` reason in the status banner. Rows appear only when the daemon's
+does not validate what was typed: it sends it as the thread's first message
+and shows the daemon's `rejected` reason in the status banner. Rows appear only when the daemon's
 event arrives, never optimistically. The composer is cleared once the
 command is emitted, and the user's text is never lost: every
-submission gets exactly one outcome, and unless it is `accepted` the title
-goes back into the composer (if the user has not typed since). Once it is
+submission gets exactly one outcome, and unless it is `accepted` the text
+and attachments go back into the composer (if the user has not typed since). Once it is
 accepted, the new thread takes its draft's place as the selection, with
 focus, when its row arrives (unless the user left the draft by then), as
 Zed's sidebar turns a draft into its thread.
@@ -615,15 +666,20 @@ Whatever selects a thread, `AppView` (observing the workspace) has the
 connection thread follow its transcript (`watch_transcript`, sent again
 after every reconnect); the pages and changes that come back go to
 `view_model::transcript::TranscriptModel`, which keeps them in order and
-lays them out as rows: the user's message, the agent's header (how long
-the turn took, or "Working · 24s", "Needs approval", "Waiting for limit ·
+lays them out as rows: the user's message with what was attached to it as
+chips, the agent's header (when the turn ran, the model that answered and
+how long it took, or "Working · 24s", "Needs approval", "Waiting for limit ·
 2h 14m" while it runs), its text (Markdown), thoughts ("Thought for 8s";
 one with text opens), tool rows (an icon for how the call went, a verb
 from its kind and state: "Read", "Ran", "Running", "Denied", "Stopped";
-its target; `+N −N` for an edit), a tool's output or an edit's change
-under its row (open for a failed call, otherwise on a click), the reply
-streaming with a caret, and how the turn ended ("Stopped by you" across
-the conversation; a notice for a restart, a usage limit, or a failure with
+its target; `+N −N` for an edit, or what came of it as the daemon says:
+"64 lines", "6 passed", "exit code 1", how long it has run), a tool's
+output or an edit's change under its row (open for a failed call, otherwise
+on a click; a change shows its lines as they are numbered in the file, and
+"Open in Changes"), a card for a call that waits for approval, the reply
+streaming with a caret, and how the turn ended (the files it changed and
+the last tests it ran once it completed, `TurnSummary`; "Stopped by you"
+across the conversation; a notice for a restart, a usage limit, or a failure with
 `claude`'s stderr lines under "Last lines claude wrote to stderr", and Retry on a turn the thread's row lists in
 `retry_turns`, which sends `retry_turn` through
 `WorkspaceModel::submit_retry` and waits while it is on its way), with a
@@ -637,9 +693,13 @@ the user has scrolled away from it (which scrolls back and follows again);
 the earliest row, "Loading earlier messages", asks for the page before
 (`read_transcript`) as it comes near the view, and rows added above keep
 the view where it was. A thread with no turns
-shows Zed's empty panel ("Send a message to start Claude"). An approval
-still waiting keeps its card over the composer; an answered one shows in
-its tool call's row, which says "Always allowed" after its target when
+shows Zed's empty panel ("Send a message to start Claude in acme-web").
+Under the last turn, `TurnActions`: Review changes (the Changes tab on that
+turn), Commit (as the commit box's button), Open pull request (a message
+that asks the agent for one, while the repository has a remote and the
+thread no pull request), Copy and Undo this turn (`undo_turn`, after a
+question, with the files it puts back listed in the Changes tab). An answered
+approval shows in its tool call's row, which says "Always allowed" after its target when
 the user chose that (board 35). A wait for a usage limit's notice ends with
 "Auto-resume ▾" (`TriggerFace::Picker`), whose menu, "After a usage
 limit", offers the thread's auto-resume (ADR 0012): Follow setting (saying
@@ -692,7 +752,24 @@ Messages", "· Paused" while it waits), Clear all, and per message Edit
 (as Zed's: it leaves the queue and its text goes into the composer), Send
 now and Remove, or "Sending…" once it is on its way. Enter with nothing
 typed sends the queue's first now, as Zed's empty editor fast-tracks it. The draft's
-composer still creates threads (its text is a title). What a thread is
+composer creates its thread with its text as the first message.
+
+Both composers are one view (`views::composer`) over
+`view_model::composer::ComposerModel`: a field of several lines (Enter
+sends, Shift+Enter starts a line), chips for what is attached to that
+thread or draft, and a toolbar: `+` picks files, `@` and `/` type the
+character that opens a list over the box, the permission mode
+(`view_model::mode_choice`), for a draft in a repository the issue it
+starts from, and at the end the model with its effort
+(`view_model::model_choice`), how full the context is
+(`view_model::context_meter`) and Send. Files dropped on the centre pane or
+pasted are attached; a pasted image once the daemon kept it, and its
+message waits for that. The lists narrow as the user types, the arrow keys
+move through them and Enter or Tab chooses; a command typed out whole is
+sent by the first Enter. The view asks for their rows with
+`WorkspaceEvent::FindFiles`, `FindStartPoints` and `ListCommands`, and the
+model keeps only the latest question's answer. Each thread keeps what was
+typed for it while another is shown. What a thread is
 doing comes with its row (`WireThread::status`): its sidebar row's second
 line says it after the age, in its tone (`RowStatus`): "Running" in the
 accent, or "Waiting for limit · 2h 14m" in the warning tone, counting down
@@ -710,13 +787,15 @@ agent waits for an answer, a card for each tool call it asks to run
 approval", then what the agent says it does, Deny, the button that allows
 it always when the agent offers that ("Always allow `pnpm add`", with
 Claude's rule in code type, or "Allow all edits"; its tooltip says what
-it does and where Claude keeps the rule), and Allow) sits over the
-composer;
+it does and where Claude keeps the rule), and Allow) stands in the
+conversation where the call was made, or over the composer while that row
+is not in view;
 `WorkspaceModel::approvals` words them from the row's `approvals` and
 `submit_approval` sends `resolve_approval`. A card's buttons wait while
 its answer is on its way, and the card goes when the row no longer lists
-it; a refusal shows in the notice. The canvas's key hints (Esc, Enter)
-are not drawn: the composer has the focus and takes those keys.
+it; a refusal shows in the notice. The oldest card shows its keys: while
+nothing is typed or attached, Enter allows it and Esc denies it (not a key
+held down from sending).
 Questions and plans have cards in the conversation instead (canvas
 boards 25–31, `view_model::cards`, drawn by `views::cards`). A question
 shows one at a time: its header as a chip, where it is among the others
@@ -743,12 +822,7 @@ stands for its tool call, which gets no row of its own. While the
 selected thread runs a turn, Stop takes the send button's place (a filled button with a small
 square, tooltip "Stop · Ctrl ."), and it or Ctrl+. (Cmd+. on macOS; the
 `StopTurn` action) sends `stop_turn` through `WorkspaceModel::submit_stop`;
-Enter still sends what is typed. A thread that keeps a permission mode of
-its own (the row's `permission_mode`, ADR 0013) shows it at the start of
-the composer's toolbar, as board 35 does: a shield and the mode as the
-settings name it ("Accept edits", "Supervised"), with what it means in
-its tooltip (`WorkspaceModel::mode_chip`); one that follows the setting
-shows nothing there.
+Enter still sends what is typed.
 
 A project or thread is renamed in its sidebar row: Rename in the row's
 context menu (gpui-component's `ContextMenuExt`, so Shift+F10 opens it too),
@@ -848,10 +922,21 @@ the daemon's status sends them (Claude's own default unsets it); and the
 default permission mode, Claude's six by their titles, with what the one
 chosen means under the row (bypass's in the warning tone); and
 auto-resume after a usage limit, a switch (gpui-component's), as every
-boolean setting is. The title,
+boolean setting is. Providers are the coding agents only. Source Control
+comes next: under "Repositories" the git settings (the worktree setup
+script, typed as a command, ADR 0021; and whether the git button asks
+before committing on the default branch); under "Version control" a
+card for the user's `git` (Available or Not found, its version and
+place); and under "Source control providers" one for GitHub (the user's
+`gh`: Authenticated as whom, or, muted, Not signed in and to run `gh auth
+login`; its version and place). They are the provider cards' shape
+(`view_model::settings::card::StatusCard`, drawn by one view), worded by
+`view_model::settings::source_control` from the daemon's `github`
+message, which carries the `git` check; their Check again is
+`check_providers`, which checks `gh` and `git` too. The title,
 description, scope, choices (each with its title, description and
 `x-oneiric-danger`) and the control a setting takes (`x-oneiric-control`:
-`program`, `model`; a boolean is a switch) come from the settings schema (`oneiric_protocol::settings::definitions`); the window
+`program`, `model`, `command`; a boolean is a switch) come from the settings schema (`oneiric_protocol::settings::definitions`); the window
 only groups settings into sections. `AppView` owns the daemon's settings as an
 `Entity<SettingsModel>`, so the window opens up to date; the view keeps
 only its search text and section. The connection thread sends
@@ -1003,6 +1088,82 @@ not with `settings.json`, which may roam. Only the app reads and writes that
 file; one that does not parse is left for the person to fix, never
 overwritten. A save still running when the app
 quits, or when its window closes first, is waited for.
+
+## Pull requests
+
+Each thread's pull request shows on its sidebar row ("#131", "CI
+failing", "#126" in the merged tone), and `gh`'s setup under the settings
+window's Source Control section, as a source control provider (ADR 0020). It is
+observed, like the git status, by one monitor for the whole daemon
+(`oneiric-server`'s `github`), since one query covers every thread and
+all of them share the user's 5,000 GraphQL points an hour.
+
+- **Cadence.** Only while some client watches (`watch_github`): a round
+  when the first does, then every minute, and at once on
+  `refresh_pull_requests` (for a client's refresh; the desktop app sends
+  none yet) or `check_providers` (Check again); never two at once.
+- **A round.** `gh` is checked (found on `PATH`, `gh --version`, `gh auth
+  status --json hosts`) on the first round, when asked, after a failed
+  query, and every round while it is missing or not signed in. Signed in, the monitor asks the engine for the working
+  folder of every shown thread in a project
+  (`EngineHandle::project_folders`), reads each distinct folder's push
+  target through `oneiric-git` (two git calls), keeps those on
+  github.com, and asks `oneiric-github` for every distinct branch in one
+  query (`gh api graphql`, a field per repository and branch, values as
+  variables, at most 50 branches a query).
+- **Git.** The user's `git` is checked whenever `gh` is (found on `PATH`
+  through `oneiric-git`, `git --version`), for the same section.
+- **Wire.** `github`: the `gh` check, the `git` check, each thread's pull request (number,
+  title, URL, state, review decision, checks, base and head branch), when
+  they were read, and why the last read failed (they are kept, stale).
+  Sent at once and on every change; the desktop app's connection thread
+  watches it on every connection and gives it to the workspace and the
+  settings window. `TestDaemon::start_with_github` reads a `FakeGh`
+  every 200 ms, so no test runs the real `gh` or calls GitHub.
+
+### The Pull requests panel
+
+The right pane's third panel lists the selected thread's pull requests,
+those opened from the branches it works on, by state (open, closed,
+merged), and opens one as GitHub's page shows it, with a comment box and
+the merge button at its foot (ADR 0023). It is read on demand for the one
+connection that shows it, not by the monitor:
+
+- **Which.** For a thread with its own worktree, every branch that
+  worktree has had checked out, from its own `HEAD` log
+  (`oneiric-git`'s `worktree_push_targets`); for one in its project's
+  folder, which others share, the branch checked out.
+- **Following.** `watch_pull_requests { thread_id, number }` starts a
+  follower task on the connection (`oneiric-server`'s `pull_requests`);
+  another thread replaces it, a new `number` only adds that pull
+  request's read, `null` stops it. The desktop app follows only while
+  the panel shows (`WorkspaceModel::follow_pull_requests`).
+- **Reads.** At once, every minute, on `refresh_pull_requests` and after
+  an action: the thread's branches, then
+  `oneiric_github::thread_pull_requests`, then, with a number,
+  `pull_request_overview` (one point, and two), which also works out its
+  stack and whether it can be merged. A failed read keeps what came
+  before, with the reason.
+- **Diffs.** With `changes` in `watch_pull_requests` (the Changes tab
+  shows), also `pull_request_changes`, from the REST API: once, and again
+  when its commits or its base branch's change or on
+  `refresh_pull_requests`.
+- **Acting.** `act_on_pull_request { request_id, thread_id, repository,
+  number, action }` comments on it, edits it, reviews it, closes it, merges
+  it or turns auto-merge on or off, through `gh` in a task that outlives the
+  connection (files marked as viewed one after another, in order). Replied
+  to as a command is; not logged.
+  `read_pull_request_options` answers with what one of its details can be
+  set to.
+- **Wire.** `pull_requests { thread_id, list }` and `pull_request
+  { thread_id, number, view }`, to that connection only.
+  `oneiric_ui::view_model::pull_request_panel` words them and keeps what
+  this window is doing to a pull request and what is being written; its
+  `changes` lays out the diffs and the review, its `editing` what is written
+  in place and the details' lists;
+  the view draws the list virtualized and the overview, diffs included, in
+  a GPUI `list`, laid out again only when the panel's revision changes,
+  the description and comments through gpui-component's Markdown view.
 
 ## Plan usage
 
@@ -1240,9 +1401,9 @@ events and UI that show it, come in a later slice.
 
 Pairing, per-install tokens and scoped auth (the daemon must stay on 127.0.0.1
 until they exist),
-seeing and removing the rules "always allow" had Claude save, choosing a
-thread's permission mode from its composer, purging a deleted thread's
-transcript,
+seeing and removing the rules "always allow" had Claude save, purging a
+deleted thread's transcript and the images pasted in it,
 persisted projections, git beyond a thread's worktree, status, commit,
-push and pull (pull requests, diffs, staging), and
+push and pull, showing its pull request and the Pull requests panel
+(opening pull requests, staging by line, the working tree's diffs), and
 auto-starting the daemon from the desktop app.

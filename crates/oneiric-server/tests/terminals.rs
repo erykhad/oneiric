@@ -1,4 +1,4 @@
-//! Terminals end to end (ADR 0020): a real daemon in-process, a client
+//! Terminals end to end (ADR 0026): a real daemon in-process, a client
 //! speaking the protocol, and this machine's real shell: typing into one,
 //! a second client that looks later, scripts, a restart, a terminal
 //! thread, and what goes with a deleted or archived thread.
@@ -131,6 +131,9 @@ impl Viewer {
         let thread = WireCommand::CreateThread {
             title: "t".into(),
             project_id: Some(ProjectId::new(1)),
+            model: None,
+            issue: None,
+            setup: Default::default(),
         };
         self.created(thread).await
     }
@@ -532,6 +535,7 @@ async fn a_terminal_thread_runs_its_command_in_its_shell() {
             title: "agent".into(),
             project_id: Some(ProjectId::new(1)),
             worktree: false,
+            start: None,
             command: "echo i-am-the-agent".into(),
         })
         .await;
@@ -556,6 +560,7 @@ async fn a_terminal_thread_runs_its_command_in_its_shell() {
     let message = WireCommand::SendMessage {
         thread_id: thread,
         text: "hi".into(),
+        attachments: Vec::new(),
     };
     assert!(matches!(viewer.send(message).await, Reply::Rejected(_)));
 }

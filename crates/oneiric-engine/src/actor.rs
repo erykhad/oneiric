@@ -8,8 +8,8 @@
 use std::time::Duration;
 
 use oneiric_core::{
-    Command, DecideContext, Decision, Project, State, Subject, Thread, ThreadId, Timestamp,
-    WorkingFolder,
+    Command, DecideContext, Decision, Project, ProjectId, ProjectRoot, State, Subject, Thread,
+    ThreadId, Timestamp, WorkingFolder,
 };
 use oneiric_store::{EffectId, Store, StoreError};
 use tokio::sync::{broadcast, mpsc, oneshot};
@@ -57,6 +57,13 @@ pub(crate) enum Request {
     GitFolder {
         thread_id: ThreadId,
         reply: oneshot::Sender<Result<WorkingFolder, oneiric_core::DecideError>>,
+    },
+    ProjectFolders {
+        reply: oneshot::Sender<Vec<(ThreadId, WorkingFolder)>>,
+    },
+    ProjectRoot {
+        project_id: ProjectId,
+        reply: oneshot::Sender<Option<ProjectRoot>>,
     },
     /// Stop the engine (see [`crate::EngineHandle::shutdown`]); `reply`
     /// is answered once it has stopped and closed the store.
@@ -212,6 +219,13 @@ impl<C: Clock> Actor<C> {
             }
             Request::GitFolder { thread_id, reply } => {
                 let _ = reply.send(oneiric_core::git_folder(&self.state, thread_id));
+            }
+            Request::ProjectFolders { reply } => {
+                let _ = reply.send(self.state.project_folders());
+            }
+            Request::ProjectRoot { project_id, reply } => {
+                let root = self.state.projects.get(&project_id);
+                let _ = reply.send(root.map(|project| project.root.clone()));
             }
             // `run` stops on it before handing requests here.
             Request::Shutdown { .. } => {}

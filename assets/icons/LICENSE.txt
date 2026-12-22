@@ -41,3 +41,9 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+---
+
+brand-git.svg and brand-github.svg are the Git and GitHub marks from
+Simple Icons (https://simpleicons.org, simple-icons 13.21.0), released under
+CC0 1.0 Universal. The marks themselves remain trademarks of their owners.

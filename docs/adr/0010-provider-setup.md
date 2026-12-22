@@ -140,3 +140,8 @@ None of them lists agents it cannot run as placeholders.
   plan in a mode, or always allowed edits, keeps that mode, and every
   later start of its `claude` sets it instead of
   `providers.claude.permissionMode`.
+- **A thread's own model** (2026-12-21): a thread may keep a model of its
+  own, picked in its composer, over the setting. Either one, changed, now
+  reaches a `claude` that is already running, before the thread's next
+  message (`set_model`), so the composer always names the model that
+  message runs on. If `claude` refuses, the turn fails.

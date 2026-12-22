@@ -126,6 +126,11 @@ impl SubagentsModel {
         }
     }
 
+    /// The thread's tasks, as the daemon last sent them.
+    pub fn all(&self) -> &[WireTask] {
+        &self.tasks
+    }
+
     /// The event at `seq` changed (or started) a task of `thread_id`. One
     /// event can change several tasks (a turn that failed loses every task
     /// still running), so a change as new as the last is taken too.
@@ -304,7 +309,7 @@ impl SubagentsModel {
     /// The open subagent's conversation as rows, as of `now_ms`: what it
     /// was asked, the agent's header, its entries laid out as a turn's,
     /// and how it ended.
-    pub fn subagent_rows(&self, now_ms: u64) -> Vec<Row> {
+    pub fn subagent_rows(&self, now_ms: u64, utc_offset_ms: i64) -> Vec<Row> {
         let (Some(open), Some(task)) = (&self.open, self.open_task()) else {
             return Vec::new();
         };
@@ -336,6 +341,7 @@ impl SubagentsModel {
         });
         let layout = Layout {
             toggled: &open.toggled,
+            utc_offset_ms,
         };
         for (index, entry) in open.entries.iter().enumerate() {
             let key = Key {
@@ -555,6 +561,9 @@ pub fn fixture_subagent() -> (String, Vec<WireEntry>) {
     use oneiric_protocol::transcript::{WireToolCall, WireToolStatus};
     let tool = |id: &str, tool: &str, kind, target: &str| {
         WireEntry::Tool(WireToolCall {
+            detail: None,
+            started_at_ms: None,
+            tests: None,
             id: id.into(),
             tool: tool.into(),
             tool_kind: kind,
@@ -563,7 +572,6 @@ pub fn fixture_subagent() -> (String, Vec<WireEntry>) {
             status: Some(WireToolStatus::Succeeded),
             output: None,
             background: false,
-            started_at_ms: None,
         })
     };
     (
@@ -734,7 +742,7 @@ mod tests {
         assert!(!model.subagent_loaded());
         let (prompt, entries) = fixture_subagent();
         model.subagent_transcript(THREAD, "export", 20, Some(prompt.clone()), entries);
-        let rows = model.subagent_rows(NOW);
+        let rows = model.subagent_rows(NOW, 0);
         assert_eq!(rows[0], Row::Asked { text: prompt });
         assert_eq!(
             rows[1],
@@ -773,6 +781,9 @@ mod tests {
         model.open("reports");
         model.subagent_transcript(THREAD, "reports", 20, None, Vec::new());
         let call = WireEntry::Tool(WireToolCall {
+            detail: None,
+            started_at_ms: None,
+            tests: None,
             id: "r1".into(),
             tool: "Read".into(),
             tool_kind: WireToolKind::Read,
@@ -781,7 +792,6 @@ mod tests {
             status: None,
             output: None,
             background: false,
-            started_at_ms: None,
         });
         // Stale, then for another subagent: ignored.
         model.subagent_changed(
@@ -802,7 +812,7 @@ mod tests {
                 entry: call.clone(),
             },
         );
-        assert_eq!(model.subagent_rows(NOW).len(), 1);
+        assert_eq!(model.subagent_rows(NOW, 0).len(), 1);
         model.subagent_changed(
             THREAD,
             "reports",
@@ -812,7 +822,7 @@ mod tests {
                 entry: call,
             },
         );
-        let rows = model.subagent_rows(NOW);
+        let rows = model.subagent_rows(NOW, 0);
         assert!(
             matches!(&rows[0], Row::AgentHeader { working: true, meta, .. } if meta == "Working · 1m 12s")
         );

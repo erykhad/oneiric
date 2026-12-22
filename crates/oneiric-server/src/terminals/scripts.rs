@@ -1,4 +1,4 @@
-//! A project's scripts: `oneiric.json` in its folder (ADR 0020).
+//! A project's scripts: `oneiric.json` in its folder (ADR 0026).
 //!
 //! ```jsonc
 //! {

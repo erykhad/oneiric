@@ -12,7 +12,7 @@
 use gpui::{TestAppContext, VisualContext as _};
 use oneiric::test_support::{Daemon, composer_text, has_row, open_app, wait_until};
 use oneiric_automation::driver;
-use oneiric_protocol::{ThreadId, WireThread};
+use oneiric_protocol::ThreadId;
 use oneiric_ui::elements::selector;
 
 #[gpui::test]
@@ -37,24 +37,14 @@ async fn the_driver_types_like_a_keyboard_against_the_daemon(cx: &mut TestAppCon
 
     wait_until(cx, &view, "the new row", |view| has_row(view, "abc"));
     assert_eq!(composer_text(&view, cx), "def");
+    // Its message is its first turn, so how it stands is that turn's to say.
+    let threads = daemon.threads();
+    let [thread] = &threads[..] else {
+        panic!("one thread: {threads:?}");
+    };
     assert_eq!(
-        daemon.threads(),
-        [WireThread {
-            thread_id: ThreadId::new(1),
-            project_id: None,
-            title: "abc".into(),
-            created_at_ms: 1_000,
-            archived_at_ms: None,
-            status: Default::default(),
-            queue: Vec::new(),
-            queue_paused: false,
-            retry_turns: Vec::new(),
-            approvals: Vec::new(),
-            auto_resume: None,
-            permission_mode: None,
-            worktree: None,
-            git: None,
-            terminal: None,
-        }]
+        (thread.thread_id, thread.project_id, thread.title.as_str()),
+        (ThreadId::new(1), None, "abc")
     );
+    assert_eq!(thread.created_at_ms, 1_000);
 }

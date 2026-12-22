@@ -357,14 +357,20 @@ async fn run(args: Args, settings: oneiric_server::DaemonSettings) -> anyhow::Re
     let drafter = std::sync::Arc::new(oneiric_provider_claude::UsersClaudeDrafter::new(
         claude_config.clone(),
     ));
+    // Reaches GitHub through the user's own gh: every thread's pull
+    // request, and what a worktree starts from.
+    let github = oneiric_server::GithubServices::users_gh();
     // Threads' worktrees go in the state directory, outside every project,
-    // and so does what their terminals showed.
-    let state = std::path::absolute(&state_dir).context("finding the state directory")?;
-    let terminals = oneiric_server::Terminals::new(&state, settings.changes.clone());
+    // and so do the images users paste into messages and what threads'
+    // terminals showed.
+    let kept = std::path::absolute(&state_dir).context("finding the state directory")?;
+    let images = kept.join("images");
+    let terminals = oneiric_server::Terminals::new(&kept, settings.changes.clone());
     let executor = DaemonExecutor::new(
         Some(executor),
-        state.join("worktrees"),
+        kept.join("worktrees"),
         drafter.clone(),
+        std::sync::Arc::clone(&github.gh),
         terminals.clone(),
     );
     let engine = oneiric_engine::spawn(store, SystemClock, executor).context("starting engine")?;
@@ -398,7 +404,14 @@ async fn run(args: Args, settings: oneiric_server::DaemonSettings) -> anyhow::Re
             usage,
             providers,
             drafter,
+            commands: std::sync::Arc::new(oneiric_provider_claude::UsersClaudeCommands::new(
+                claude_config,
+            )),
+            images,
         },
+        // Reads every thread's pull request through the user's gh, in one
+        // query, while clients watch.
+        github,
         streaming,
         terminals.clone(),
         stop_signal(),

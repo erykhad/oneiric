@@ -5,8 +5,8 @@
 //! finished piece, which is.
 
 use oneiric_core::{
-    FileChange, ItemKind, TaskEnded, TaskStarted, TaskStatus, ThreadId, ToolCall, ToolKind,
-    ToolStatus, TranscriptItem,
+    DiffHunk, FileChange, ItemKind, TaskEnded, TaskStarted, TaskStatus, TestRun, ThreadId,
+    ToolCall, ToolKind, ToolResult, ToolStatus, TranscriptItem,
 };
 use oneiric_provider_claude::{
     PieceKind, Streaming, TaskOutcome, ToolKind as ClaudeTool, ToolOutcome, TranscriptPiece,
@@ -74,19 +74,36 @@ pub(crate) fn item(piece: TranscriptPiece, thinking_ms: Option<u64>) -> Transcri
                 added: change.added,
                 lines_removed: change.lines_removed,
                 lines_added: change.lines_added,
+                // Its result says.
+                hunks: Vec::new(),
             }),
+            // `decide` stamps it as it commits.
             started_at: None,
         }),
-        PieceKind::ToolResult { id, status, output } => ItemKind::ToolResult {
-            id,
-            status: match status {
+        PieceKind::ToolResult(end) => ItemKind::ToolResult(ToolResult {
+            id: end.id,
+            status: match end.status {
                 ToolOutcome::Succeeded => ToolStatus::Succeeded,
                 ToolOutcome::Failed => ToolStatus::Failed,
                 ToolOutcome::Denied => ToolStatus::Denied,
                 ToolOutcome::Stopped => ToolStatus::Stopped,
             },
-            output,
-        },
+            output: end.output,
+            detail: end.detail,
+            tests: end.tests.map(|tests| TestRun {
+                passed: tests.passed,
+                failed: tests.failed,
+            }),
+            hunks: end
+                .hunks
+                .into_iter()
+                .map(|hunk| DiffHunk {
+                    old_start: hunk.old_start,
+                    new_start: hunk.new_start,
+                    lines: hunk.lines,
+                })
+                .collect(),
+        }),
         PieceKind::TaskStarted {
             task_id,
             tool_id,

@@ -1,4 +1,4 @@
-//! The terminal panel (canvas boards 1 to 4, ADR 0020): the selected
+//! The terminal panel (canvas boards 1 to 4, ADR 0026): the selected
 //! thread's terminals in tabs under (or beside) its conversation, the
 //! commands its agent ran in a tab of their own, the project's scripts
 //! behind Run, and a terminal thread's own terminal in the conversation's

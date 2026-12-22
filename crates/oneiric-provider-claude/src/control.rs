@@ -201,6 +201,13 @@ impl Initialized {
                 Some(ModelInfo {
                     display_name: text("displayName").unwrap_or_else(|| value.clone()),
                     description: text("description"),
+                    resolved: text("resolvedModel"),
+                    efforts: model["supportedEffortLevels"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|level| level.as_str().map(str::to_owned))
+                        .collect(),
                     default: value == DEFAULT_MODEL,
                     value,
                 })
@@ -211,7 +218,7 @@ impl Initialized {
 
 /// The name `claude` gives the model it picks itself, listed first as
 /// "Default (recommended)": what it runs with no `--model`.
-const DEFAULT_MODEL: &str = "default";
+pub const DEFAULT_MODEL: &str = "default";
 
 /// A model `claude` offers (`initialize`'s `models`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -221,6 +228,11 @@ pub struct ModelInfo {
     /// What `claude` calls it (`Opus`).
     pub display_name: String,
     pub description: Option<String>,
+    /// The full name of the model it stands for (`claude-opus-5-5`).
+    pub resolved: Option<String>,
+    /// How hard it can be told to think (`low` to `max`), least first;
+    /// empty when it takes no level.
+    pub efforts: Vec<String>,
     /// It is `claude`'s own pick, used when no model is given.
     pub default: bool,
 }

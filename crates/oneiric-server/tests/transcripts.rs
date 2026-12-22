@@ -47,6 +47,9 @@ async fn send(client: &mut Client<()>, command: WireCommand) -> Reply {
 
 async fn create_thread(client: &mut Client<()>) -> ThreadId {
     let command = WireCommand::CreateThread {
+        setup: Default::default(),
+        issue: None,
+        model: None,
         title: "t".into(),
         project_id: None,
     };
@@ -59,6 +62,7 @@ async fn create_thread(client: &mut Client<()>) -> ThreadId {
 /// Send `text` to thread `id` and wait for its turn to run and end.
 async fn run_turn(client: &mut Client<()>, id: ThreadId, text: &str) {
     let command = WireCommand::SendMessage {
+        attachments: Vec::new(),
         thread_id: id,
         text: text.into(),
     };
@@ -121,7 +125,7 @@ async fn a_turns_reply_tool_calls_and_subagent_are_kept_in_the_log() {
     )));
     assert!(main.iter().any(|i| matches!(
         &i.kind,
-        ItemKind::ToolResult { status: ToolStatus::Succeeded, id, .. } if *id == call.id
+        ItemKind::ToolResult(result) if result.status == ToolStatus::Succeeded && result.id == call.id
     )));
     assert_eq!(
         main.last().map(|i| &i.kind),
@@ -195,6 +199,7 @@ async fn a_running_turn_streams_then_changes_in_place() {
     assert!(turns.is_empty());
 
     let command = WireCommand::SendMessage {
+        attachments: Vec::new(),
         thread_id: id,
         text: "hi".into(),
     };
@@ -258,7 +263,7 @@ async fn until_asked(client: &mut Client<()>, id: ThreadId) -> WireThread {
                 && thread.thread_id == id
                 && thread.status == WireThreadStatus::NeedsApproval
             {
-                return thread;
+                return *thread;
             }
         }
     };
@@ -274,6 +279,7 @@ async fn a_denied_approval_shows_as_answered_and_its_tool_as_denied() {
     let mut client = connect(&daemon).await;
     let id = create_thread(&mut client).await;
     let command = WireCommand::SendMessage {
+        attachments: Vec::new(),
         thread_id: id,
         text: "Use the Edit tool".into(),
     };
@@ -459,6 +465,7 @@ async fn a_running_subagent_is_followed_as_it_goes() {
     assert!(tasks.is_empty());
 
     let command = WireCommand::SendMessage {
+        attachments: Vec::new(),
         thread_id: id,
         text: "count in the background".into(),
     };
@@ -487,14 +494,25 @@ async fn a_running_subagent_is_followed_as_it_goes() {
     let mut entries = Vec::new();
     let mut ended = None;
     let mut seen_running_activity = false;
-    // Its end and its last words come apart, in either order.
-    let last_words = WireEntry::Text { text: "2".into() };
+    // The task's end and the subagent's entries reach the connection by
+    // two listeners, so the end can come before its last entries (or
+    // before the transcript answers the watch): read on until both the
+    // end and the subagent's last reply have come.
+    let last = WireEntry::Text { text: "2".into() };
+    let done = |entries: &Vec<WireEntry>, ended: &Option<WireTask>| {
+        ended.is_some() && entries.last() == Some(&last)
+    };
     let wait = async {
-        while ended.is_none() || entries.last() != Some(&last_words) {
+        loop {
             match client.next_message().await.unwrap() {
                 Incoming::Message(ServerMessage::SubagentTranscript {
                     entries: so_far, ..
-                }) => entries = so_far,
+                }) => {
+                    entries = so_far;
+                    if done(&entries, &ended) {
+                        return;
+                    }
+                }
                 Incoming::Message(ServerMessage::SubagentChanged { entry, .. }) => {
                     let index = entry.index as usize;
                     if index < entries.len() {
@@ -503,11 +521,17 @@ async fn a_running_subagent_is_followed_as_it_goes() {
                         assert_eq!(index, entries.len());
                         entries.push(entry.entry);
                     }
+                    if done(&entries, &ended) {
+                        return;
+                    }
                 }
                 Incoming::Message(ServerMessage::TaskChanged { task, .. }) => {
                     seen_running_activity |= task.status.is_none() && task.activity.is_some();
                     if task.status.is_some() {
                         ended = Some(task);
+                        if done(&entries, &ended) {
+                            return;
+                        }
                     }
                 }
                 _ => {}
@@ -516,7 +540,7 @@ async fn a_running_subagent_is_followed_as_it_goes() {
     };
     tokio::time::timeout(Duration::from_secs(10), wait)
         .await
-        .expect("the subagent's end and its last words");
+        .unwrap_or_else(|_| panic!("the subagent never ended, or its last reply never came"));
     let ended = ended.unwrap();
     assert_eq!(ended.status, Some(WireTaskStatus::Completed));
     assert_eq!(ended.tool_uses, 2);
@@ -529,4 +553,5 @@ async fn a_running_subagent_is_followed_as_it_goes() {
         })
         .collect();
     assert_eq!(calls, [WireToolKind::Search, WireToolKind::Command]);
+    assert_eq!(entries.last(), Some(&WireEntry::Text { text: "2".into() }));
 }

@@ -62,10 +62,30 @@ pub use file::{footprint, remove, restore, snapshot};
 /// git button's actions: the `git_action_started`, `git_step_done` and
 /// `git_action_ended` events and the `run_git_action` effect, which a
 /// build at 14 cannot read. 16 added turn snapshots: the `snapshot_turn`
-/// and `drop_snapshots` effects, which a build at 15 cannot read. 17 added
-/// terminal threads (ADR 0020): the `terminal_thread_started` event, which
-/// a build at 16 cannot read.
-pub const SCHEMA_VERSION: u32 = 17;
+/// and `drop_snapshots` effects, which a build at 15 cannot read. 17 added a
+/// worktree's setup script and its steps: the `worktree_setup_started`,
+/// `worktree_setup_ended`, `worktree_copy_started`, `worktree_retried` and
+/// `worktree_setup_skipped` events, `worktree_requested`'s and
+/// `create_worktree`'s optional `setup_script`, and `create_worktree`'s
+/// optional `start`, which a build at 16 cannot read (or would ignore). 18
+/// added what a worktree starts from (ADR 0022): `worktree_requested`'s
+/// optional `start`, `create_worktree`'s optional `from`, the
+/// `first_message_seeded` event, and a `remove_worktree` effect with no
+/// `branch` (a branch the thread checked out, which stays); a thread's own
+/// model: `thread_model_set` and `run_turn`'s and `resume_turn`'s optional
+/// `model`; and an issue for a thread in its project's own checkout:
+/// `issue_requested` and the `read_issue` effect; which a build at 17 cannot read (or would misread, branching from the current
+/// commit); what was stored before reads as it did. 19 added what the
+/// composer sends (ADR 0025): `attachments` in `turn_started`,
+/// `message_queued` and `run_turn`; how hard a thread's model thinks
+/// (`thread_effort_set`, and `effort` in the turn effects); every
+/// permission mode for a thread, and the `apply_permission_mode` effect;
+/// the `undo_turn` git action; and what a turn's end and a tool's result
+/// say besides; which a build at 18 cannot read (or would ignore, sending a
+/// message without what was attached). 20 added terminal threads (ADR
+/// 0026): the `terminal_thread_started` event, which a build at 19 cannot
+/// read.
+pub const SCHEMA_VERSION: u32 = 20;
 
 #[cfg(feature = "test-support")]
 pub use event_log::testing;

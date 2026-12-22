@@ -4590,11 +4590,13 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 name = "oneiric"
 version = "0.0.0"
 dependencies = [
+ "base64 0.23.1",
  "embed-resource",
  "futures-util",
  "gpui",
  "gpui-component",
  "gpui_platform",
+ "image",
  "oneiric",
  "oneiric-client",
  "oneiric-install",
@@ -4682,6 +4684,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "oneiric-github"
+version = "0.0.0"
+dependencies = [
+ "jiff 1.1.1",
+ "oneiric-github",
+ "oneiric-process",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "oneiric-install"
 version = "0.0.0"
 dependencies = [
@@ -4755,6 +4771,7 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "axum",
+ "base64 0.23.1",
  "clap",
  "dirs",
  "jsonc-parser",
@@ -4762,6 +4779,7 @@ dependencies = [
  "oneiric-core",
  "oneiric-engine",
  "oneiric-git",
+ "oneiric-github",
  "oneiric-install",
  "oneiric-loopback",
  "oneiric-process",

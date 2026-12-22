@@ -88,6 +88,31 @@
 //! again whenever any of it changes. The daemon checks when first asked, when a provider's settings
 //! change, and when a client sends [`ClientMessage::CheckProviders`].
 //!
+//! A client that sends [`ClientMessage::WatchGithub`] gets GitHub as the
+//! daemon sees it through the user's `gh` ([`ServerMessage::Github`]:
+//! whether `gh` is installed and signed in, and every thread's pull
+//! request; the user's `git` too, checked with `gh`) at once and again
+//! whenever it changes. The daemon reads it in one query for every
+//! thread, every minute while some client watches, and at once when one
+//! sends [`ClientMessage::RefreshPullRequests`] or
+//! [`ClientMessage::CheckProviders`].
+//!
+//! A client that sends [`ClientMessage::WatchPullRequests`] for a thread
+//! gets that thread's pull requests, those opened from the branches it
+//! works on ([`ServerMessage::PullRequests`]), and, for the number it
+//! names, that pull request in full ([`ServerMessage::PullRequest`]):
+//! read for it alone through the user's `gh`, at once, every minute while
+//! it follows them, and at once on [`ClientMessage::RefreshPullRequests`]
+//! and after it comments on one, edits, reviews, merges or closes it
+//! ([`ClientMessage::ActOnPullRequest`]). Asked for that pull request's
+//! changes, it also gets its diffs
+//! ([`ServerMessage::PullRequestChanges`]).
+//!
+//! A client starting a thread in its own worktree can ask what it may
+//! start from with [`ClientMessage::FindStartPoints`]: the project's
+//! branches, or its open pull requests or issues on GitHub, searched as
+//! the user types ([`ServerMessage::StartPoints`]).
+//!
 //! A client that sends [`ClientMessage::WatchTerminals`] gets a thread's
 //! terminals and what they show, then what they write ([`terminal`]).
 //!
@@ -99,9 +124,13 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+pub mod composer;
 pub mod git;
+pub mod github;
 pub mod providers;
+pub mod pull_requests;
 pub mod settings;
+pub mod start;
 pub mod terminal;
 pub mod transcript;
 pub mod usage;
@@ -139,10 +168,69 @@ pub enum ClientMessage {
     /// Sending it again sends them again.
     WatchProviders,
     /// Check every provider's setup again: find its program, read its
-    /// version and ask it about its sign-in. Watching clients get the
-    /// result as it changes (first with `checking: true`). Nothing else
-    /// replies.
+    /// version and ask it about its sign-in; `gh` and `git` too, as
+    /// `refresh_pull_requests` does. Watching clients get the result as it
+    /// changes (first with `checking: true`). Nothing else replies.
     CheckProviders,
+    /// Send GitHub as the daemon sees it through the user's `gh` (whether
+    /// it is installed and signed in, and every thread's pull request; the
+    /// user's `git` too) now and whenever it changes (`github`). The
+    /// daemon reads the pull requests, in one query for every thread, only
+    /// while some client watches: when the first does, then every minute.
+    /// Sending it again sends it again.
+    WatchGithub,
+    /// Check `gh` and `git` and read every thread's pull request again
+    /// now, for a client's refresh. Watching clients get the result as it
+    /// changes (first with `checking: true`). The pull requests this
+    /// client follows (`watch_pull_requests`) are read again too. Nothing
+    /// else replies.
+    RefreshPullRequests,
+    /// Follow thread `thread_id`'s Pull requests panel: the pull requests
+    /// opened from the branches it works on (`pull_requests`), and, with
+    /// `number`, that pull request in full (`pull_request`). Read
+    /// through the user's `gh` at once, then every minute while followed,
+    /// and at once on `refresh_pull_requests`. One thread at a time:
+    /// another replaces it, and a new `number` (or none) with the same
+    /// thread changes only the pull request followed; `null` stops. With
+    /// `changes`, that pull request's diffs come too
+    /// (`pull_request_changes`): at once, when its commits change, and on
+    /// `refresh_pull_requests`.
+    WatchPullRequests {
+        thread_id: Option<ThreadId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        number: Option<u64>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        changes: bool,
+    },
+    /// Read what detail `field` of pull request `number` of `repository`,
+    /// thread `thread_id`'s, can be set to. The reply is
+    /// `pull_request_options`, or `rejected` or `failed` as
+    /// `act_on_pull_request`'s.
+    ReadPullRequestOptions {
+        request_id: u64,
+        thread_id: ThreadId,
+        repository: pull_requests::WireGithubRepository,
+        number: u64,
+        field: pull_requests::WireDetailField,
+    },
+    /// Do `action` to pull request `number` of `repository`, the one
+    /// thread `thread_id`'s branches are pushed to, through the user's own
+    /// `gh`.
+    /// Done on GitHub at once and not logged (ADR 0023). The reply is
+    /// `accepted` once GitHub has done it, `rejected` (a blank comment, a
+    /// thread whose branches are not on GitHub, or by now go to another
+    /// repository) or `failed` (GitHub
+    /// refused, or `gh` could not ask it, in its own words); the pull
+    /// requests are read again either way. It goes on if the client goes
+    /// away: one that lost its connection reads the pull request to see
+    /// what became of it.
+    ActOnPullRequest {
+        request_id: u64,
+        thread_id: ThreadId,
+        repository: pull_requests::WireGithubRepository,
+        number: u64,
+        action: pull_requests::WirePullRequestAction,
+    },
     /// Follow thread `thread_id`'s transcript: its newest page now, then
     /// each change and what its agent is writing. One thread at a time:
     /// another stops the last; `null` stops following.
@@ -293,6 +381,51 @@ pub enum ClientMessage {
         request_id: u64,
         thread_id: ThreadId,
     },
+    /// List what a thread in project `project_id` can start its worktree
+    /// from (ADR 0022): its branches, or its open pull requests or issues
+    /// on GitHub (through the user's `gh`), whose names or titles match
+    /// `query` (all, when empty), at most 20. The reply is
+    /// `start_points` (with `no_repository` when the project's folder has
+    /// none), `rejected` (no such project) or `failed` (git or `gh` could
+    /// not list them: not on GitHub, not signed in, …, in `reason`). Each reply answers its own request; a
+    /// client typing a search keeps only the latest's.
+    FindStartPoints {
+        request_id: u64,
+        project_id: ProjectId,
+        kind: start::WireStartKind,
+        #[serde(default)]
+        query: String,
+    },
+    /// Find files and folders in `place`'s folder to attach or mention
+    /// (ADR 0025): those git keeps, or all but hidden ones where there is
+    /// no repository, whose path matches `query` (each of its words, in
+    /// any case), best first, at most 50. The reply is `files`, `rejected`
+    /// (no such thread or project) or `failed`.
+    FindFiles {
+        request_id: u64,
+        place: composer::WirePlace,
+        #[serde(default)]
+        query: String,
+    },
+    /// List the commands and skills a message in `place` can start with,
+    /// as its agent offers them there. It may take seconds: the agent is
+    /// asked, unless it was a moment ago. The reply is `slash_commands`,
+    /// `rejected` (no such thread or project) or `failed` (the agent could
+    /// not say).
+    ListSlashCommands {
+        request_id: u64,
+        place: composer::WirePlace,
+    },
+    /// Keep an image the user pasted, so it can be attached: `data` is its
+    /// bytes in base64, at most 10 MB of them, of `media_type`
+    /// (`image/png`, `image/jpeg`, `image/gif` or `image/webp`). The reply
+    /// is `image_saved`, `rejected` (not such an image, or too large) or
+    /// `failed`.
+    SaveImage {
+        request_id: u64,
+        media_type: String,
+        data: String,
+    },
 }
 
 /// Messages the daemon sends to a client.
@@ -311,7 +444,8 @@ pub enum ServerMessage {
         /// connected to.
         machine: WireMachine,
     },
-    /// The command was committed (or the setting written). A
+    /// The command was committed (or the setting written, or the pull
+    /// request acted on). A
     /// `create_thread` names the thread it created, so the client that
     /// asked can open it.
     Accepted {
@@ -346,7 +480,8 @@ pub enum ServerMessage {
     ProjectUpserted { seq: u64, project: WireProject },
     /// One thread as it is after the event at `seq`, its latest change: its
     /// row, new or not, moves to the top of the threads.
-    ThreadUpserted { seq: u64, thread: WireThread },
+    // Boxed to keep every message small.
+    ThreadUpserted { seq: u64, thread: Box<WireThread> },
     /// The project was deleted by the event at `seq`: drop its row. Its
     /// threads came as `thread_removed` before it. A client that never saw
     /// the project may get this too.
@@ -378,6 +513,37 @@ pub enum ServerMessage {
     /// which replaces what the client knew of the providers.
     Providers {
         providers: Vec<providers::WireProviderStatus>,
+    },
+    /// GitHub as the daemon last read it through the user's `gh`, to a
+    /// client watching it: it replaces what the client knew. Observed, not
+    /// logged, so it carries no `seq`.
+    Github(github::WireGithub),
+    /// The pull requests of the thread a client follows with
+    /// `watch_pull_requests`, as just read: they replace what it had.
+    /// Observed, not logged, so it carries no `seq`.
+    PullRequests {
+        thread_id: ThreadId,
+        list: pull_requests::WirePullRequestList,
+    },
+    /// The pull request a client follows with `watch_pull_requests`, as
+    /// just read: it replaces what it had.
+    PullRequest {
+        thread_id: ThreadId,
+        number: u64,
+        // Boxed: far larger than most messages.
+        view: Box<pull_requests::WirePullRequestView>,
+    },
+    /// What the pull request a client follows with `watch_pull_requests`
+    /// and `changes` changes, as just read: it replaces what it had.
+    PullRequestChanges {
+        thread_id: ThreadId,
+        number: u64,
+        changes: Box<pull_requests::WirePullRequestChanges>,
+    },
+    /// The reply to `read_pull_request_options`.
+    PullRequestOptions {
+        request_id: u64,
+        options: pull_requests::WireDetailOptions,
     },
     /// Some of a thread's turns, oldest first, as of the event at `seq`:
     /// the newest (`before` left out), or those before `before`. `earlier`
@@ -441,7 +607,7 @@ pub enum ServerMessage {
         thread_id: ThreadId,
         task_id: String,
         seq: u64,
-        entry: transcript::WireEntryAt,
+        entry: Box<transcript::WireEntryAt>,
     },
     /// The git status of the thread a client follows, as the daemon just
     /// read it from the thread's working folder: it replaces the one the
@@ -471,6 +637,34 @@ pub enum ServerMessage {
         subject: String,
         body: String,
     },
+    /// What a `find_start_points` found, best match first. `base` is
+    /// where a new branch starts by default: `origin`'s default branch
+    /// (`origin/main`), when the project knows it without asking `origin`,
+    /// or with no `origin` the branch or commit checked out. `no_repository` (left
+    /// out when false): the project's folder is in no git repository, or
+    /// git is not installed, so it has nothing to start from and no
+    /// worktree can be made of it.
+    StartPoints {
+        request_id: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base: Option<String>,
+        points: Vec<start::WireStartPoint>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        no_repository: bool,
+    },
+    /// What a `find_files` found.
+    Files {
+        request_id: u64,
+        files: Vec<composer::WireFoundFile>,
+    },
+    /// What a `list_slash_commands` asked for: the project's own first,
+    /// then the user's, then the agent's.
+    SlashCommands {
+        request_id: u64,
+        commands: Vec<composer::WireSlashCommand>,
+    },
+    /// Where a `save_image`'s image is, to attach it (`image`).
+    ImageSaved { request_id: u64, path: String },
     /// The terminals of the thread a client follows, in the order they
     /// are shown, whenever that list or anything in it changes: it replaces
     /// the last one.
@@ -559,30 +753,65 @@ pub enum WireCommand {
         name: String,
     },
     /// Start a thread in the project `project_id`, or in none when absent.
+    /// With an `issue` of the project's GitHub repository (read through
+    /// `gh`), the issue goes before the first message the user sends (the
+    /// row's `seed` until then); one sent before it is read waits in the
+    /// queue. An `issue` with no project is rejected.
     CreateThread {
         title: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         project_id: Option<ProjectId>,
+        /// The model its agent runs, as `set_thread_model`'s.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        issue: Option<start::WireIssueRef>,
+        #[serde(flatten)]
+        setup: composer::WireThreadSetup,
     },
     /// Start a thread in the project `project_id` that works in a git
-    /// worktree of its own, on a new branch, outside the project's folder.
+    /// worktree of its own, outside the project's folder, starting from
+    /// `start` (left out: the folder's current commit, on a new branch).
     /// The thread's row shows the worktree being made, then ready or
     /// failed; messages sent before it is ready wait in the queue.
     CreateThreadInWorktree {
         title: String,
         project_id: ProjectId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        start: Option<start::WireStartFrom>,
+        /// The model its agent runs, as `set_thread_model`'s.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(flatten)]
+        setup: composer::WireThreadSetup,
+    },
+    /// Retry the step of setting up the thread's worktree that failed
+    /// (its `setup.can_retry`): making it, copying files into it, or its
+    /// setup script, as the settings give it now. Accepted with no change
+    /// when nothing failed.
+    RetryWorktreeSetup {
+        thread_id: ThreadId,
+    },
+    /// Go on without the thread's failed setup script (its
+    /// `setup.can_skip`): the warning clears and the first queued message
+    /// is sent. Accepted with no change when no script failed.
+    SkipWorktreeSetup {
+        thread_id: ThreadId,
     },
     /// Start a thread whose agent is a program in a terminal (`claude`,
     /// `codex`), run in the user's shell in the thread's folder, or the
     /// shell alone when `command` is empty. It takes no messages; the user
     /// types into its terminal. With `worktree`, and in a project, it works
-    /// in a git worktree of its own, as `create_thread_in_worktree`'s does.
+    /// in a git worktree of its own, starting from `start`, as
+    /// `create_thread_in_worktree`'s does.
     CreateTerminalThread {
         title: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         project_id: Option<ProjectId>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         worktree: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        start: Option<start::WireStartFrom>,
         command: String,
     },
     RenameThread {
@@ -648,10 +877,13 @@ pub enum WireCommand {
     /// `status` goes to `running` and back to `idle` when the turn ends.
     /// While a turn runs it is queued instead (the row's `queue`), and
     /// sent when the turn completes. Sent as typed; one with nothing but
-    /// whitespace is rejected. Either way a paused queue resumes.
+    /// whitespace and nothing attached is rejected. Either way a paused
+    /// queue resumes.
     SendMessage {
         thread_id: ThreadId,
         text: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<composer::WireAttachment>,
     },
     /// Answer the approval `request_id` the thread's row lists: the agent
     /// runs the tool call (`allow`, this once) or is told the user declined
@@ -712,6 +944,28 @@ pub enum WireCommand {
     SetAutoResume {
         thread_id: ThreadId,
         auto_resume: Option<bool>,
+    },
+    /// Choose the model the thread's agent runs, by the `value` its
+    /// provider's status lists it under (`providers`' `models`), or `null`
+    /// to follow the user's setting (`providers.claude.model`). It takes
+    /// effect with the thread's next turn.
+    SetThreadModel {
+        thread_id: ThreadId,
+        model: Option<String>,
+    },
+    /// Choose how hard the thread's model thinks, by a level its provider's
+    /// status lists for the model (`efforts`), or `null` for as hard as the
+    /// agent has it by itself. It takes effect with the thread's next turn.
+    SetThreadEffort {
+        thread_id: ThreadId,
+        effort: Option<String>,
+    },
+    /// Choose the permission mode the thread keeps as its own. It applies
+    /// at once, to a turn running now too, except bypassing permissions,
+    /// which its agent takes only from its next turn on.
+    SetPermissionMode {
+        thread_id: ThreadId,
+        mode: WirePermissionMode,
     },
 }
 
@@ -806,9 +1060,9 @@ pub enum WireAlwaysAllow {
     Rules { label: String },
 }
 
-/// A permission mode a thread is switched to from oneiric: the one an
-/// accepted plan leaves plan mode in, or accepting edits from "always
-/// allow".
+/// A permission mode a thread keeps as its own: the one the user picked,
+/// the one an accepted plan leaves plan mode in (`default` or
+/// `accept_edits`), or accepting edits from "always allow".
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum WirePermissionMode {
@@ -816,6 +1070,16 @@ pub enum WirePermissionMode {
     Default,
     /// File edits go ahead without asking.
     AcceptEdits,
+    /// The agent reads and plans, and changes nothing until its plan is
+    /// accepted.
+    Plan,
+    /// The agent decides which calls to ask about.
+    Auto,
+    /// What the agent's own settings do not allow is denied without
+    /// asking.
+    DontAsk,
+    /// Every call goes ahead without asking.
+    BypassPermissions,
 }
 
 /// A project's id on the wire: a bare number, allocated by the daemon,
@@ -918,14 +1182,27 @@ pub struct WireThread {
     /// thread follows the user's setting (`providers.claude.autoResume`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_resume: Option<bool>,
+    /// The model its agent runs, by the name its provider gives it: the
+    /// thread's own choice. Left out while the thread follows the user's
+    /// setting (`providers.claude.model`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// How hard its model thinks: the thread's own choice. Left out while
+    /// it thinks as hard as the agent has it by itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    /// How much of its model's context its conversation took at the end
+    /// of its last turn that said. Left out until one has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<WireContextUse>,
     /// The turns that offer Retry (`retry_turn`), by number, oldest first:
     /// each that failed, or that the daemon's stop cut off, until it is
     /// retried. Left out while empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub retry_turns: Vec<u64>,
     /// The permission mode the thread keeps as its own, which each start
-    /// of its agent sets: an accepted plan's, or accepting edits from
-    /// "always allow". Left out while it starts in the user's setting's
+    /// of its agent sets: the one the user picked, an accepted plan's, or
+    /// accepting edits from "always allow". Left out while it starts in the user's setting's
     /// (`providers.claude.permissionMode`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_mode: Option<WirePermissionMode>,
@@ -937,6 +1214,11 @@ pub struct WireThread {
     // Boxed, as `worktree`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git: Option<Box<git::WireGitRun>>,
+    /// What goes before the first message the user sends it, in its
+    /// first turn: the issue it started from (ADR 0022). Left
+    /// out once that turn has started, or if it has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<String>,
     /// The command its agent is, for a thread that runs one in a terminal
     /// (`create_terminal_thread`); empty for the user's shell alone. Left
     /// out for every other thread.
@@ -944,12 +1226,87 @@ pub struct WireThread {
     pub terminal: Option<String>,
 }
 
+/// How much of a model's context a conversation takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WireContextUse {
+    pub tokens: u64,
+    /// How many tokens the context holds.
+    pub window: u64,
+}
+
 /// A thread's own git worktree.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct WireWorktree {
-    /// The branch it was made on.
+    /// The branch it works on.
     pub branch: String,
     pub status: WireWorktreeStatus,
+    /// Why its setup script failed, until the thread's next turn starts;
+    /// left out if it did not. The thread can still run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup_failure: Option<WireSetupFailure>,
+    /// Its setup as steps, to show above the thread's composer while it
+    /// is made and set up, or a step failed; left out once it is ready
+    /// with no failed setup script.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup: Option<WireWorktreeSetup>,
+}
+
+/// A new worktree's setup, step by step, and what the user can do about
+/// a step that failed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WireWorktreeSetup {
+    /// In order. The script's step is there only when there is a script.
+    pub steps: Vec<WireSetupStep>,
+    /// The setup script's command line, when there is one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script: Option<String>,
+    /// A step failed: `retry_worktree_setup` starts again from it.
+    pub can_retry: bool,
+    /// The setup script failed: `skip_worktree_setup` goes on without it.
+    pub can_skip: bool,
+}
+
+/// One step of setting up a new worktree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WireSetupStep {
+    pub step: WireSetupStepKind,
+    pub state: WireSetupStepState,
+    /// Why it failed, and for the script the end of what it printed;
+    /// only when it failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<WireSetupFailure>,
+}
+
+/// Which step of setting up a new worktree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WireSetupStepKind {
+    /// `git worktree add`.
+    CreateWorktree,
+    /// Copying in the untracked files `.worktreeinclude` names.
+    CopyFiles,
+    /// Running the user's setup script (`git.setupScript`).
+    RunScript,
+}
+
+/// How a step of setting up a new worktree stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WireSetupStepState {
+    Pending,
+    Running,
+    Done,
+    Failed,
+}
+
+/// Why a worktree's setup script failed (the `git.setupScript` setting).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WireSetupFailure {
+    /// What went wrong, for people: its exit code, a timeout, or why it
+    /// could not start.
+    pub message: String,
+    /// The end of what it printed, stdout and stderr together.
+    pub output: String,
 }
 
 /// Whether a thread's worktree is there.
@@ -958,12 +1315,20 @@ pub struct WireWorktree {
 pub enum WireWorktreeStatus {
     /// Being made; messages wait in the thread's queue.
     Creating,
+    /// Made at `path`, where the user's setup script `script` runs now;
+    /// messages still wait in the thread's queue.
+    SettingUp { path: String, script: String },
     /// Ready at `path`, an absolute path on the daemon's machine, where the
     /// thread's agent works.
     Ready { path: String },
     /// It could not be made, for the reason `message`; the thread takes no
-    /// message.
-    Failed { message: String },
+    /// message. `path` is where git made it, when only copying files into
+    /// it failed: deleting the thread removes that folder and its branch.
+    Failed {
+        message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+    },
 }
 
 /// A tool call the agent asks to run, waiting for the user's answer, in
@@ -1001,6 +1366,9 @@ pub struct WireQueuedMessage {
     pub message_id: u64,
     /// The message, as typed.
     pub text: String,
+    /// What the user attached to it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<composer::WireAttachment>,
     /// It is being sent now: the running turn is being stopped, and it
     /// goes once that turn has ended. Left out while false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1081,6 +1449,9 @@ mod tests {
     #[test]
     fn create_thread_without_a_project_is_unchanged() {
         let command = WireCommand::CreateThread {
+            setup: Default::default(),
+            issue: None,
+            model: None,
             title: "t".into(),
             project_id: None,
         };
@@ -1093,6 +1464,7 @@ mod tests {
     #[test]
     fn send_message_wire_format() {
         let command = WireCommand::SendMessage {
+            attachments: Vec::new(),
             thread_id: ThreadId::new(7),
             text: " hi\n".into(),
         };
@@ -1105,6 +1477,9 @@ mod tests {
     #[test]
     fn a_threads_status_is_on_its_row_unless_idle() {
         let thread = |status| WireThread {
+            context: None,
+            effort: None,
+            model: None,
             thread_id: ThreadId::new(7),
             project_id: None,
             title: "t".into(),
@@ -1119,6 +1494,7 @@ mod tests {
             permission_mode: None,
             worktree: None,
             git: None,
+            seed: None,
             terminal: None,
         };
         let running = thread(WireThreadStatus::Running);
@@ -1159,6 +1535,9 @@ mod tests {
     #[test]
     fn a_thread_needing_approval_lists_its_requests() {
         let thread = WireThread {
+            context: None,
+            effort: None,
+            model: None,
             thread_id: ThreadId::new(7),
             project_id: None,
             title: "t".into(),
@@ -1182,6 +1561,7 @@ mod tests {
             permission_mode: None,
             worktree: None,
             git: None,
+            seed: None,
             terminal: None,
         };
         let json = r#"{"thread_id":7,"project_id":null,"title":"t","created_at_ms":0,"archived_at_ms":null,"status":{"state":"needs_approval"},"approvals":[{"request_id":"r1","tool":"Bash","subject":"cargo test","requested_at_ms":5}]}"#;
@@ -1252,6 +1632,9 @@ mod tests {
     #[test]
     fn a_threads_queue_is_on_its_row_unless_empty() {
         let thread = WireThread {
+            context: None,
+            effort: None,
+            model: None,
             thread_id: ThreadId::new(7),
             project_id: None,
             title: "t".into(),
@@ -1260,11 +1643,13 @@ mod tests {
             status: WireThreadStatus::Running,
             queue: vec![
                 WireQueuedMessage {
+                    attachments: Vec::new(),
                     message_id: 1,
                     text: "a".into(),
                     sending: true,
                 },
                 WireQueuedMessage {
+                    attachments: Vec::new(),
                     message_id: 2,
                     text: "b".into(),
                     sending: false,
@@ -1277,6 +1662,7 @@ mod tests {
             permission_mode: None,
             worktree: None,
             git: None,
+            seed: None,
             terminal: None,
         };
         let json = r#"{"thread_id":7,"project_id":null,"title":"t","created_at_ms":0,"archived_at_ms":null,"status":{"state":"running"},"queue":[{"message_id":1,"text":"a","sending":true},{"message_id":2,"text":"b"}],"queue_paused":true}"#;
@@ -1312,6 +1698,46 @@ mod tests {
     }
 
     #[test]
+    fn set_thread_model_wire_format() {
+        for (model, json) in [
+            (
+                Some("opus".to_owned()),
+                r#"{"type":"set_thread_model","thread_id":7,"model":"opus"}"#,
+            ),
+            (
+                None,
+                r#"{"type":"set_thread_model","thread_id":7,"model":null}"#,
+            ),
+        ] {
+            let command = WireCommand::SetThreadModel {
+                thread_id: ThreadId::new(7),
+                model,
+            };
+            assert_eq!(serde_json::to_string(&command).unwrap(), json);
+            assert_eq!(serde_json::from_str::<WireCommand>(json).unwrap(), command);
+        }
+    }
+
+    /// A thread can be started with a model of its own, and from an issue
+    /// in its project's own checkout.
+    #[test]
+    fn create_thread_with_a_model_and_an_issue_wire_format() {
+        let command = WireCommand::CreateThread {
+            setup: Default::default(),
+            title: "t".into(),
+            project_id: Some(ProjectId::new(1)),
+            model: Some("opus".into()),
+            issue: Some(start::WireIssueRef {
+                number: 418,
+                title: "CSV emoji".into(),
+            }),
+        };
+        let json = r#"{"type":"create_thread","title":"t","project_id":1,"model":"opus","issue":{"number":418,"title":"CSV emoji"}}"#;
+        assert_eq!(serde_json::to_string(&command).unwrap(), json);
+        assert_eq!(serde_json::from_str::<WireCommand>(json).unwrap(), command);
+    }
+
+    #[test]
     fn retry_turn_wire_format() {
         let command = WireCommand::RetryTurn {
             thread_id: ThreadId::new(7),
@@ -1342,6 +1768,90 @@ mod tests {
         let json = r#"{"type":"commit_message_draft","request_id":4,"subject":"Add a thing","body":"Because."}"#;
         assert_eq!(serde_json::to_string(&draft).unwrap(), json);
         assert_eq!(serde_json::from_str::<ServerMessage>(json).unwrap(), draft);
+    }
+
+    /// A worktree without `start` starts from the current commit, as
+    /// before ADR 0022; with it, from what the user picked.
+    #[test]
+    fn create_thread_in_worktree_wire_format() {
+        let old = r#"{"type":"create_thread_in_worktree","title":"t","project_id":1}"#;
+        assert_eq!(
+            serde_json::from_str::<WireCommand>(old).unwrap(),
+            WireCommand::CreateThreadInWorktree {
+                setup: Default::default(),
+                model: None,
+                title: "t".into(),
+                project_id: ProjectId::new(1),
+                start: None,
+            }
+        );
+        let command = WireCommand::CreateThreadInWorktree {
+            setup: Default::default(),
+            model: None,
+            title: "t".into(),
+            project_id: ProjectId::new(1),
+            start: Some(start::WireStartFrom::Issue {
+                base: None,
+                number: 418,
+                title: "CSV export breaks on emoji".into(),
+                seed: true,
+            }),
+        };
+        let json = r#"{"type":"create_thread_in_worktree","title":"t","project_id":1,"start":{"from":"issue","number":418,"title":"CSV export breaks on emoji","seed":true}}"#;
+        assert_eq!(serde_json::to_string(&command).unwrap(), json);
+        assert_eq!(serde_json::from_str::<WireCommand>(json).unwrap(), command);
+        let based = start::WireStartFrom::BaseBranch {
+            name: "release/2".into(),
+        };
+        let json = r#"{"from":"base_branch","name":"release/2"}"#;
+        assert_eq!(serde_json::to_string(&based).unwrap(), json);
+        assert_eq!(
+            serde_json::from_str::<start::WireStartFrom>(json).unwrap(),
+            based
+        );
+        let pull = r#"{"from":"pull_request","number":131,"branch":"eng-412"}"#;
+        assert_eq!(
+            serde_json::from_str::<start::WireStartFrom>(pull).unwrap(),
+            start::WireStartFrom::PullRequest {
+                number: 131,
+                branch: "eng-412".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn find_start_points_wire_format() {
+        let request = ClientMessage::FindStartPoints {
+            request_id: 5,
+            project_id: ProjectId::new(1),
+            kind: start::WireStartKind::Issue,
+            query: "csv".into(),
+        };
+        let json = r#"{"type":"find_start_points","request_id":5,"project_id":1,"kind":"issue","query":"csv"}"#;
+        assert_eq!(serde_json::to_string(&request).unwrap(), json);
+        assert_eq!(
+            serde_json::from_str::<ClientMessage>(json).unwrap(),
+            request
+        );
+        let found = ServerMessage::StartPoints {
+            request_id: 5,
+            base: Some("origin/main".into()),
+            points: vec![
+                start::WireStartPoint::Issue {
+                    number: 418,
+                    title: "CSV export breaks on emoji".into(),
+                    branch: "418-csv-export-breaks-on-emoji".into(),
+                },
+                start::WireStartPoint::Branch {
+                    name: "main".into(),
+                    local: true,
+                },
+            ],
+            no_repository: false,
+        };
+        let json = r#"{"type":"start_points","request_id":5,"base":"origin/main","points":[{"kind":"issue","number":418,"title":"CSV export breaks on emoji","branch":"418-csv-export-breaks-on-emoji"},{"kind":"branch","name":"main","local":true}]}"#;
+        assert_eq!(serde_json::to_string(&found).unwrap(), json);
+        assert_eq!(serde_json::from_str::<ServerMessage>(json).unwrap(), found);
     }
 
     #[test]
@@ -1428,6 +1938,9 @@ mod tests {
     #[test]
     fn ids_are_bare_numbers_on_the_wire() {
         let thread = WireThread {
+            context: None,
+            effort: None,
+            model: None,
             thread_id: ThreadId::new(7),
             project_id: Some(ProjectId::new(3)),
             title: "t".into(),
@@ -1442,12 +1955,249 @@ mod tests {
             permission_mode: None,
             worktree: None,
             git: None,
+            seed: None,
             terminal: None,
         };
         let json =
             r#"{"thread_id":7,"project_id":3,"title":"t","created_at_ms":0,"archived_at_ms":null}"#;
         assert_eq!(serde_json::to_string(&thread).unwrap(), json);
         assert_eq!(serde_json::from_str::<WireThread>(json).unwrap(), thread);
+    }
+
+    /// GitHub is watched and refreshed with bare messages, and arrives as
+    /// its own fields beside the tag.
+    #[test]
+    fn github_wire_format_is_stable() {
+        assert_eq!(
+            serde_json::to_string(&ClientMessage::WatchGithub).unwrap(),
+            r#"{"type":"watch_github"}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&ClientMessage::RefreshPullRequests).unwrap(),
+            r#"{"type":"refresh_pull_requests"}"#
+        );
+        let message = ServerMessage::Github(github::WireGithub {
+            checking: false,
+            checked_at_ms: Some(1_000),
+            cli: github::WireGhCli::Found {
+                path: "/usr/bin/gh".into(),
+                version: Some("2.106.0".into()),
+                sign_in: github::WireGhSignIn::SignedIn {
+                    login: "octocat".into(),
+                },
+            },
+            git: git::WireGitProgram::Found {
+                path: "/usr/bin/git".into(),
+                version: Some("2.47.1".into()),
+            },
+            pull_requests: vec![github::WireThreadPullRequest {
+                thread_id: ThreadId::new(7),
+                pull_request: github::WirePullRequest {
+                    number: 131,
+                    title: "Rate-limit /api/export".into(),
+                    url: "https://github.com/o/n/pull/131".into(),
+                    state: github::WirePullRequestState::Open,
+                    review: None,
+                    checks: Some(github::WireChecks::Failing),
+                    base_branch: "main".into(),
+                    head_branch: "eng-412".into(),
+                },
+            }],
+            read_at_ms: Some(1_000),
+            stale: false,
+            problem: None,
+        });
+        let json = r#"{"type":"github","checking":false,"checked_at_ms":1000,"cli":{"state":"found","path":"/usr/bin/gh","version":"2.106.0","sign_in":{"state":"signed_in","login":"octocat"}},"git":{"state":"found","path":"/usr/bin/git","version":"2.47.1"},"pull_requests":[{"thread_id":7,"pull_request":{"number":131,"title":"Rate-limit /api/export","url":"https://github.com/o/n/pull/131","state":"open","checks":"failing","base_branch":"main","head_branch":"eng-412"}}],"read_at_ms":1000,"stale":false}"#;
+        assert_eq!(serde_json::to_string(&message).unwrap(), json);
+        assert_eq!(
+            serde_json::from_str::<ServerMessage>(json).unwrap(),
+            message
+        );
+        // A daemon from before `git` was sent: not checked.
+        let older = json.replace(
+            r#""git":{"state":"found","path":"/usr/bin/git","version":"2.47.1"},"#,
+            "",
+        );
+        let ServerMessage::Github(github) = serde_json::from_str::<ServerMessage>(&older).unwrap()
+        else {
+            panic!("not github");
+        };
+        assert_eq!(github.git, git::WireGitProgram::Unchecked);
+    }
+
+    /// A thread's pull requests are followed with its id and the number
+    /// open, if any; they arrive under the thread, one pull request under
+    /// its number too.
+    #[test]
+    fn pull_requests_wire_format_is_stable() {
+        assert_eq!(
+            serde_json::to_string(&ClientMessage::WatchPullRequests {
+                thread_id: Some(ThreadId::new(7)),
+                number: Some(131),
+                changes: false,
+            })
+            .unwrap(),
+            r#"{"type":"watch_pull_requests","thread_id":7,"number":131}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<ClientMessage>(
+                r#"{"type":"watch_pull_requests","thread_id":null}"#
+            )
+            .unwrap(),
+            ClientMessage::WatchPullRequests {
+                thread_id: None,
+                number: None,
+                changes: false,
+            }
+        );
+        let summary = pull_requests::WirePullRequestSummary {
+            number: 131,
+            title: "Rate-limit /api/export".into(),
+            url: "https://github.com/o/n/pull/131".into(),
+            state: github::WirePullRequestState::Open,
+            author: Some("octocat".into()),
+            created_at_ms: Some(1_000),
+            review: Some(github::WireReviewDecision::Approved),
+            checks: Some(github::WireChecks::Failing),
+            failing_checks: 1,
+            comments: 2,
+            base_branch: "eng-410".into(),
+            head_branch: "eng-412".into(),
+        };
+        let message = ServerMessage::PullRequests {
+            thread_id: ThreadId::new(7),
+            list: pull_requests::WirePullRequestList {
+                repository: Some(pull_requests::WireGithubRepository {
+                    owner: "o".into(),
+                    name: "n".into(),
+                }),
+                pull_requests: vec![pull_requests::WireListedPullRequest {
+                    checked_out: true,
+                    pull_request: summary,
+                }],
+                read_at_ms: Some(2_000),
+                problem: None,
+            },
+        };
+        let json = r#"{"type":"pull_requests","thread_id":7,"list":{"repository":{"owner":"o","name":"n"},"pull_requests":[{"checked_out":true,"pull_request":{"number":131,"title":"Rate-limit /api/export","url":"https://github.com/o/n/pull/131","state":"open","author":"octocat","created_at_ms":1000,"review":"approved","checks":"failing","failing_checks":1,"comments":2,"base_branch":"eng-410","head_branch":"eng-412"}}],"read_at_ms":2000}}"#;
+        assert_eq!(serde_json::to_string(&message).unwrap(), json);
+        assert_eq!(
+            serde_json::from_str::<ServerMessage>(json).unwrap(),
+            message
+        );
+        let missing = ServerMessage::PullRequest {
+            thread_id: ThreadId::new(7),
+            number: 999,
+            view: Box::new(pull_requests::WirePullRequestView {
+                pull_request: None,
+                read_at_ms: Some(2_000),
+                problem: Some("No pull request #999".into()),
+            }),
+        };
+        let json = r#"{"type":"pull_request","thread_id":7,"number":999,"view":{"read_at_ms":2000,"problem":"No pull request #999"}}"#;
+        assert_eq!(serde_json::to_string(&missing).unwrap(), json);
+        let activity = pull_requests::WireActivity::Review {
+            author: Some("ana-r".into()),
+            at_ms: None,
+            verdict: pull_requests::WireVerdict::ChangesRequested,
+            body: String::new(),
+            comments: 2,
+            threads: Vec::new(),
+            url: "u".into(),
+        };
+        assert_eq!(
+            serde_json::to_string(&activity).unwrap(),
+            r#"{"kind":"review","author":"ana-r","verdict":"changes_requested","body":"","comments":2,"url":"u"}"#
+        );
+        let commit = pull_requests::WireActivity::Commit(pull_requests::WirePullRequestCommit {
+            author: None,
+            at_ms: Some(1),
+            oid: "c19e0a4f".into(),
+            short_oid: "c19e0a4".into(),
+            headline: "Add it".into(),
+        });
+        assert_eq!(
+            serde_json::to_string(&commit).unwrap(),
+            r#"{"kind":"commit","at_ms":1,"oid":"c19e0a4f","short_oid":"c19e0a4","headline":"Add it"}"#
+        );
+    }
+
+    /// An action names the thread, the pull request and what to do to it;
+    /// a merge, the commit the user saw.
+    #[test]
+    fn acting_on_a_pull_request_wire_format_is_stable() {
+        use pull_requests::{
+            WireDetailField, WireDiffSide, WireLineRange, WireLineSpot, WireMergeBlock,
+            WireMergeMethod, WirePullRequestAction,
+        };
+        let act = |action| ClientMessage::ActOnPullRequest {
+            request_id: 5,
+            thread_id: ThreadId::new(7),
+            repository: pull_requests::WireGithubRepository {
+                owner: "o".into(),
+                name: "n".into(),
+            },
+            number: 131,
+            action,
+        };
+        let head = r#"{"type":"act_on_pull_request","request_id":5,"thread_id":7,"repository":{"owner":"o","name":"n"},"number":131,"action":"#;
+        for (action, json) in [
+            (
+                WirePullRequestAction::Comment { body: "Hi".into() },
+                r#"{"kind":"comment","body":"Hi"}"#,
+            ),
+            (
+                WirePullRequestAction::Merge {
+                    method: WireMergeMethod::Squash,
+                    head_oid: "8d2b771e".into(),
+                },
+                r#"{"kind":"merge","method":"squash","head_oid":"8d2b771e"}"#,
+            ),
+            (
+                WirePullRequestAction::SetDetails {
+                    field: WireDetailField::Labels,
+                    add: vec!["L1".into()],
+                    remove: Vec::new(),
+                },
+                r#"{"kind":"set_details","field":"labels","add":["L1"],"remove":[]}"#,
+            ),
+            (
+                WirePullRequestAction::CommentOnLines {
+                    lines: WireLineRange {
+                        path: "a.rs".into(),
+                        end: WireLineSpot {
+                            side: WireDiffSide::New,
+                            line: 14,
+                        },
+                        start: None,
+                    },
+                    body: "Why?".into(),
+                    head_oid: "8d2b771e".into(),
+                    in_review: true,
+                },
+                r#"{"kind":"comment_on_lines","lines":{"path":"a.rs","end":{"side":"new","line":14}},"body":"Why?","head_oid":"8d2b771e","in_review":true}"#,
+            ),
+            (
+                WirePullRequestAction::CancelMergeWhenReady,
+                r#"{"kind":"cancel_merge_when_ready"}"#,
+            ),
+        ] {
+            let message = act(action);
+            let json = format!("{head}{json}}}");
+            assert_eq!(serde_json::to_string(&message).unwrap(), json);
+            assert_eq!(
+                serde_json::from_str::<ClientMessage>(&json).unwrap(),
+                message
+            );
+        }
+        assert_eq!(
+            serde_json::to_string(&WireMergeBlock::StackedOn {
+                number: 129,
+                mergeable: true
+            })
+            .unwrap(),
+            r#"{"reason":"stacked_on","number":129,"mergeable":true}"#
+        );
     }
 
     /// Usage is watched with a bare message, and arrives as the usage's
@@ -1503,6 +2253,7 @@ mod tests {
                 plan: "Claude Pro".into(),
             },
             models: vec![providers::WireModel {
+                efforts: Vec::new(),
                 value: "opus".into(),
                 label: "Opus".into(),
                 description: None,
@@ -1558,10 +2309,12 @@ mod tests {
             seq: 30,
             turns: vec![WireTurn {
                 header: WireTurnHeader {
+                    attachments: Vec::new(),
                     turn: 2,
                     prompt: Some("run the tests".into()),
                     started_at_ms: 1_000,
                     ending: Some(WireTurnEnding {
+                        model: None,
                         outcome: WireTurnOutcome::Interrupted { by_user: true },
                         ended_at_ms: 2_000,
                         usage: None,
@@ -1573,6 +2326,9 @@ mod tests {
                         duration_ms: Some(8_000),
                     },
                     WireEntry::Tool(WireToolCall {
+                        started_at_ms: None,
+                        detail: None,
+                        tests: None,
                         id: "toolu_1".into(),
                         tool: "Bash".into(),
                         tool_kind: WireToolKind::Command,
@@ -1581,7 +2337,6 @@ mod tests {
                         status: Some(WireToolStatus::Stopped),
                         output: None,
                         background: false,
-                        started_at_ms: None,
                     }),
                 ],
             }],
@@ -1595,6 +2350,7 @@ mod tests {
             seq: 31,
             change: Box::new(TranscriptChange {
                 turn: WireTurnHeader {
+                    attachments: Vec::new(),
                     turn: 3,
                     prompt: None,
                     started_at_ms: 3_000,
@@ -1706,10 +2462,10 @@ mod tests {
                 thread_id: ThreadId::new(4),
                 task_id: "k1".into(),
                 seq: 33,
-                entry: WireEntryAt {
+                entry: Box::new(WireEntryAt {
                     index: 1,
                     entry: WireEntry::Text { text: "3".into() },
-                },
+                }),
             },
             r#"{"type":"subagent_changed","thread_id":4,"task_id":"k1","seq":33,"entry":{"index":1,"entry":{"kind":"text","text":"3"}}}"#,
         );
@@ -1743,6 +2499,9 @@ mod tests {
             r#""allow_always""#
         );
         let thread = WireThread {
+            context: None,
+            effort: None,
+            model: None,
             thread_id: ThreadId::new(7),
             project_id: None,
             title: "t".into(),
@@ -1757,6 +2516,7 @@ mod tests {
             permission_mode: Some(WirePermissionMode::AcceptEdits),
             worktree: None,
             git: None,
+            seed: None,
             terminal: None,
         };
         let json = r#"{"thread_id":7,"project_id":null,"title":"t","created_at_ms":0,"archived_at_ms":null,"permission_mode":"accept_edits"}"#;

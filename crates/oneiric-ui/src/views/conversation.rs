@@ -10,25 +10,31 @@
 //! conversation with the same rows ([`Conversation::Subagent`]).
 
 use gpui::{
-    Anchor, AnyElement, App, Context, FollowMode, InteractiveElement as _, IntoElement, ListOffset,
-    ListState, ParentElement, Pixels, Role, StatefulInteractiveElement as _, Styled, div, list,
-    prelude::FluentBuilder as _, px, svg,
+    Anchor, AnyElement, App, ClipboardItem, Context, FollowMode, InteractiveElement as _,
+    IntoElement, ListOffset, ListState, ParentElement, Pixels, Role,
+    StatefulInteractiveElement as _, Styled, div, list, prelude::FluentBuilder as _, px, svg,
 };
+use gpui_component::Icon;
 use gpui_component::menu::DropdownMenu as _;
 use gpui_component::text::TextView;
+use oneiric_protocol::git::WireChangesSource;
 
-use super::{COMPOSER_MAX_WIDTH, WorkspaceEvent, WorkspaceView};
-use crate::components::{ActionButton, AgentMark, EmptyState};
-use crate::components::{MenuTrigger, TriggerFace};
+use super::{COMPOSER_MAX_WIDTH, WorkspaceEvent, WorkspaceView, composer};
+use crate::components::{
+    ActionButton, AgentMark, EmptyState, IconButton, MenuTrigger, TriggerFace,
+};
 use crate::elements::{Accessible as _, Tag, selector};
 use crate::theme::{
     ActiveColors as _, Color, ControlSize, Elevation, IconSize, Radius, StyledTypography as _,
     TextSize,
 };
 use crate::view_model::auto_resume::AUTO_RESUME_LABEL;
+use crate::view_model::composer::Chip;
+use crate::view_model::git_bar::GitChoice;
 use crate::view_model::subagents::ASKED_LABEL;
 use crate::view_model::transcript::{
-    EMPTY_LABEL, Key, NoticeMenu, RetryButton, Row, Splice, ToolRow, ToolState,
+    ChangeCard, DiffKind, DiffLine, Key, NoticeMenu, RetryButton, Row, Splice, ToolRow, ToolState,
+    TurnActions, TurnSummary,
 };
 use crate::view_model::{AgentKind, Tone};
 
@@ -41,6 +47,24 @@ const CHEVRON_RIGHT_ICON: &str = "icons/chevron-right.svg";
 const CHEVRON_DOWN_ICON: &str = "icons/chevron-down.svg";
 /// What a turn's Retry button says (the canvas's ConvError board).
 const RETRY_LABEL: &str = "Retry";
+const COPY_ICON: &str = "icons/copy.svg";
+const UNDO_ICON: &str = "icons/undo-2.svg";
+const COPY_LABEL: &str = "Copy";
+const COPY_ERROR_LABEL: &str = "Copy the error";
+/// The buttons under the last turn (board 5).
+const REVIEW_LABEL: &str = "Review changes";
+const COMMIT_LABEL: &str = "Commit";
+const OPEN_PULL_REQUEST_LABEL: &str = "Open pull request";
+const COPY_REPLY_LABEL: &str = "Copy the reply";
+const UNDO_TURN_LABEL: &str = "Undo this turn";
+const OPEN_IN_CHANGES_LABEL: &str = "Open in Changes";
+/// An edit's card (board 11): its header, and a line of code with the
+/// column its number is in.
+const CHANGE_HEADER_HEIGHT: Pixels = px(32.);
+const CODE_LINE_HEIGHT: Pixels = px(20.);
+const LINE_NUMBER_WIDTH: Pixels = px(44.);
+/// A row of the changes a turn made.
+const SUMMARY_ROW_HEIGHT: Pixels = px(26.);
 const ARROW_DOWN_ICON: &str = "icons/arrow-down.svg";
 /// The button that brings the newest row back, over the list's foot.
 const JUMP_TO_LATEST_LABEL: &str = "Jump to latest";
@@ -117,7 +141,7 @@ impl WorkspaceView {
         self.sync_conversation();
         let transcript = self.model.transcript();
         if transcript.is_empty() {
-            return EmptyState::new(EMPTY_LABEL).into_any_element();
+            return EmptyState::new(self.model.empty_label()).into_any_element();
         }
         if !transcript.loaded() {
             return div().flex_1().into_any_element();
@@ -203,6 +227,8 @@ impl WorkspaceView {
             // Tool rows sit together; their output under them.
             (Row::Tool(_), Some(Row::Tool(_))) => px(0.),
             (Row::Output { .. } | Row::Change { .. }, Some(Row::Tool(_))) => px(4.),
+            // The buttons belong to what is over them.
+            (Row::Actions(_), _) => px(8.),
             _ => ENTRY_GAP,
         };
         let content = match row {
@@ -212,7 +238,7 @@ impl WorkspaceView {
                 }
                 loading_earlier(cx)
             }
-            Row::User { text } => user_message(text, cx),
+            Row::User { text, chips } => user_message(index, text, &chips, cx),
             Row::Asked { text } => asked(text, cx),
             Row::AgentHeader {
                 meta,
@@ -229,7 +255,10 @@ impl WorkspaceView {
             } => self.thinking(conversation, key, label, text, open, cx),
             Row::Tool(tool) => self.tool_row(conversation, tool, cx),
             Row::Output { text, tone, .. } => output(text, tone, cx),
-            Row::Change { removed, added, .. } => change(removed, added, cx),
+            Row::Change { key, change } => self.change_card(conversation, key, change, cx),
+            Row::Approval(card) => self.approval_card(card, cx).into_any_element(),
+            Row::Summary(summary) => self.turn_summary(summary, cx),
+            Row::Actions(actions) => self.turn_actions(actions, cx),
             Row::Marker { text } | Row::Day { label: text } => marker(text, cx),
             Row::Ask(card) => self.ask_card(card, cx),
             Row::Answered(card) => self.answered_card(card, cx),
@@ -242,12 +271,16 @@ impl WorkspaceView {
                 lines_label,
                 menu,
                 retry,
+                copy,
             } => {
-                // A wait's auto-resume menu, or a failure's Retry.
-                let action = menu
+                // A wait's auto-resume menu, or a failure's Copy and Retry.
+                let actions: Vec<AnyElement> = menu
                     .and_then(|NoticeMenu::AutoResume| self.auto_resume_trigger(cx))
-                    .or_else(|| retry.map(|retry| self.retry_button(retry, cx)));
-                notice(tone, title, detail, lines, lines_label, action, cx)
+                    .into_iter()
+                    .chain(copy.map(|error| copy_error(index, error)))
+                    .chain(retry.map(|retry| self.retry_button(retry, cx)))
+                    .collect();
+                notice(tone, title, detail, lines, lines_label, actions, cx)
             }
         };
         match conversation {
@@ -313,6 +346,206 @@ impl WorkspaceView {
             this.emit_submitted(submitted, cx);
         }))
         .into_any_element()
+    }
+
+    /// Show what turn `turn` changed in the Changes tab.
+    pub(super) fn review_turn(&mut self, turn: u64, cx: &mut Context<Self>) {
+        if let Some(request) = self.model.open_changes(WireChangesSource::Turn { turn }) {
+            self.request_changes(request, cx);
+        }
+        cx.notify();
+    }
+
+    /// An open edit's change: its file over its lines, tinted as they were
+    /// added or removed.
+    fn change_card(
+        &self,
+        conversation: Conversation,
+        key: Key,
+        change: ChangeCard,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let colors = cx.colors();
+        // A subagent's edits are among its thread's turn's.
+        let open = (conversation == Conversation::Thread).then(|| {
+            ActionButton::new(Tag::new(
+                selector::open_in_changes(key.turn, key.index),
+                Role::Button,
+                OPEN_IN_CHANGES_LABEL,
+            ))
+            .subtle()
+            .control_size(ControlSize::Chip)
+            .on_click(cx.listener(move |this, _, _, cx| this.review_turn(key.turn, cx)))
+        });
+        let header = div()
+            .h(CHANGE_HEADER_HEIGHT)
+            .pl_3()
+            .pr(if open.is_some() { px(4.) } else { px(12.) })
+            .flex()
+            .items_center()
+            .gap_2()
+            .border_b_1()
+            .border_color(colors.border_variant)
+            .child(file_name(&change.name, &change.folder, cx))
+            .child(counts(change.added, change.removed, cx))
+            .children(open);
+        let more = (change.more > 0).then(|| {
+            div()
+                .pl(LINE_NUMBER_WIDTH)
+                .typography(TextSize::Meta, cx)
+                .text_color(colors.color(Color::Placeholder))
+                .child(match change.more {
+                    1 => "1 more line".to_owned(),
+                    more => format!("{more} more lines"),
+                })
+        });
+        div()
+            .overflow_hidden()
+            .rounded(Radius::Block.px())
+            .border_1()
+            .border_color(colors.border_variant)
+            .bg(colors.window_background)
+            .child(header)
+            .child(
+                div()
+                    .py_1()
+                    .typography(TextSize::CodeSmall, cx)
+                    .children(change.lines.iter().map(|line| code_line(line, cx)))
+                    .children(more),
+            )
+            .into_any_element()
+    }
+
+    /// What a turn changed, file by file (board 5); a click shows it in the
+    /// Changes tab.
+    fn turn_summary(&self, summary: TurnSummary, cx: &mut Context<Self>) -> AnyElement {
+        let colors = cx.colors();
+        let turn = summary.turn;
+        let row = || {
+            div()
+                .h(SUMMARY_ROW_HEIGHT)
+                .px_3()
+                .flex()
+                .items_center()
+                .gap(px(10.))
+        };
+        let tests = summary.tests.map(|(text, passed)| {
+            let (path, tone) = if passed {
+                (CHECK_ICON, Tone::Success)
+            } else {
+                (X_ICON, Tone::Error)
+            };
+            div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap_1()
+                .text_color(colors.tone(tone))
+                .child(icon(path, IconSize::XSmall, colors.tone(tone)))
+                .child(text)
+        });
+        let title = row()
+            .justify_between()
+            .typography(TextSize::Meta, cx)
+            .text_color(colors.color(Color::Muted))
+            .child(summary.title)
+            .children(tests);
+        let more = (summary.more > 0).then(|| {
+            row()
+                .typography(TextSize::Meta, cx)
+                .text_color(colors.color(Color::Placeholder))
+                .child(format!("{} more", summary.more))
+        });
+        let hover = colors.ghost_element_hover;
+        let files = summary.files.into_iter().enumerate().map(|(index, file)| {
+            row()
+                .id(selector::turn_action(turn, &format!("file-{index}")))
+                .cursor_pointer()
+                .hover(move |style| style.bg(hover))
+                .child(file_name(&file.name, &file.folder, cx))
+                .child(counts(file.added, file.removed, cx))
+                .on_click(cx.listener(move |this, _, _, cx| this.review_turn(turn, cx)))
+        });
+        div()
+            .py_1()
+            .rounded(Radius::Block.px())
+            .border_1()
+            .border_color(colors.border_variant)
+            .child(title)
+            .children(files)
+            .children(more)
+            .into_any_element()
+    }
+
+    /// What to do about the last turn (board 5).
+    fn turn_actions(&self, actions: TurnActions, cx: &mut Context<Self>) -> AnyElement {
+        let turn = actions.turn;
+        let button = |action: &str, label: &'static str| {
+            ActionButton::new(Tag::new(
+                selector::turn_action(turn, action),
+                Role::Button,
+                label,
+            ))
+            .control_size(ControlSize::Small)
+        };
+        let small = |action: &str, label: &'static str, path: &'static str| {
+            IconButton::new(
+                Tag::new(selector::turn_action(turn, action), Role::Button, label),
+                Icon::empty().path(path),
+            )
+            .tooltip(label)
+        };
+        let changed =
+            actions.changed.then(|| {
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_1()
+                    .child(
+                        button("review", REVIEW_LABEL).subtle().on_click(
+                            cx.listener(move |this, _, _, cx| this.review_turn(turn, cx)),
+                        ),
+                    )
+                    .child(
+                        button("commit", COMMIT_LABEL)
+                            .subtle()
+                            .disabled(actions.undoing)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.click_git(GitChoice::Commit, window, cx);
+                            })),
+                    )
+                    .when(actions.open_pull_request, |buttons| {
+                        buttons.child(button("open-pr", OPEN_PULL_REQUEST_LABEL).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                let submitted = this.model.submit_open_pull_request();
+                                this.emit_submitted(submitted, cx);
+                            }),
+                        ))
+                    })
+            });
+        let copy = actions.reply.map(|reply| {
+            small("copy", COPY_REPLY_LABEL, COPY_ICON).on_click(move |_, _, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(reply.clone()));
+            })
+        });
+        let undo = actions.changed.then(|| {
+            small("undo", UNDO_TURN_LABEL, UNDO_ICON)
+                .disabled(actions.undoing)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.confirm_undo(turn, window, cx);
+                }))
+        });
+        div()
+            // The first label lines up with the reply.
+            .ml(px(-10.))
+            .flex()
+            // A narrow pane puts the icons on a row of their own.
+            .flex_wrap()
+            .items_center()
+            .gap_1()
+            .children(changed)
+            .child(div().ml_auto().flex().gap_1().children(copy).children(undo))
+            .into_any_element()
     }
 
     fn thinking(
@@ -417,23 +650,9 @@ impl WorkspaceView {
             )
             .text_color(colors.color(Color::Secondary))
             .child(tool.target.clone());
-        let counts = tool.counts.map(|(added, removed)| {
-            div()
-                .flex_none()
-                .flex()
-                .gap_1()
-                .typography(TextSize::Meta, cx)
-                .child(
-                    div()
-                        .text_color(colors.tone(Tone::Added))
-                        .child(format!("+{added}")),
-                )
-                .child(
-                    div()
-                        .text_color(colors.tone(Tone::Deleted))
-                        .child(format!("−{removed}")),
-                )
-        });
+        let counts = tool
+            .counts
+            .map(|(added, removed)| counts(added, removed, cx));
         let meta = tool.meta.clone().map(|(text, tone)| {
             div()
                 .flex_none()
@@ -586,9 +805,138 @@ fn loading_earlier(cx: &App) -> AnyElement {
         .into_any_element()
 }
 
-/// The user's message: a bubble at the right, at most 86% as wide.
-fn user_message(text: String, cx: &App) -> AnyElement {
+/// Lines added and removed: `+48 −0`.
+fn counts(added: u32, removed: u32, cx: &App) -> gpui::Div {
     let colors = cx.colors();
+    div()
+        .flex_none()
+        .flex()
+        .gap_1()
+        .typography(TextSize::Meta, cx)
+        .child(
+            div()
+                .text_color(colors.tone(Tone::Added))
+                .child(format!("+{added}")),
+        )
+        .child(
+            div()
+                .text_color(colors.tone(Tone::Deleted))
+                .child(format!("−{removed}")),
+        )
+}
+
+/// A file's name, then the folder it is in, dimmer.
+fn file_name(name: &str, folder: &str, cx: &App) -> gpui::Div {
+    let colors = cx.colors();
+    div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .gap_2()
+        .child(
+            div()
+                .flex_none()
+                .max_w(gpui::relative(0.7))
+                .truncate()
+                .typography(TextSize::Ui, cx)
+                .text_color(colors.color(Color::Default))
+                .child(name.to_owned()),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .typography(TextSize::Meta, cx)
+                .text_color(colors.color(Color::Muted))
+                .child(folder.to_owned()),
+        )
+}
+
+/// A line of an edit: its number, then its text, tinted if it was added
+/// or removed.
+fn code_line(line: &DiffLine, cx: &App) -> AnyElement {
+    let colors = cx.colors();
+    let (background, number) = match line.kind {
+        DiffKind::Added => (Some(colors.added_background), colors.added_gutter),
+        DiffKind::Removed => (Some(colors.deleted_background), colors.deleted_gutter),
+        DiffKind::Kept => (None, colors.color(Color::Placeholder)),
+        DiffKind::Gap => {
+            return div()
+                .h(CODE_LINE_HEIGHT)
+                .pl(LINE_NUMBER_WIDTH)
+                .text_color(colors.color(Color::Placeholder))
+                .child("⋯")
+                .into_any_element();
+        }
+    };
+    let sign = match line.kind {
+        DiffKind::Added => "+",
+        DiffKind::Removed => "−",
+        DiffKind::Kept | DiffKind::Gap => "",
+    };
+    // Its number, or how it changed where that is not known.
+    let mark = line
+        .number
+        .map_or_else(|| sign.to_owned(), |number| number.to_string());
+    div()
+        .h(CODE_LINE_HEIGHT)
+        .flex()
+        .items_center()
+        .when_some(background, |line, background| line.bg(background))
+        .whitespace_nowrap()
+        .child(
+            div()
+                .w(LINE_NUMBER_WIDTH)
+                .flex_none()
+                .pr_3()
+                .flex()
+                .justify_end()
+                .text_color(number)
+                .child(mark),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .text_color(colors.text_code)
+                .child(line.text.replace('\t', "    ")),
+        )
+        .into_any_element()
+}
+
+/// A failed turn's Copy: the error, whole.
+fn copy_error(index: usize, error: String) -> AnyElement {
+    let id = format!("copy-error-{index}");
+    ActionButton::new(Tag::new(id, Role::Button, COPY_ERROR_LABEL))
+        .text(COPY_LABEL)
+        .subtle()
+        .control_size(ControlSize::Small)
+        .on_click(move |_, _, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(error.clone()));
+        })
+        .into_any_element()
+}
+
+/// The user's message: a bubble at the right, at most 86% as wide, what
+/// they attached over its words.
+fn user_message(index: usize, text: String, chips: &[Chip], cx: &App) -> AnyElement {
+    let colors = cx.colors();
+    let chips = (!chips.is_empty()).then(|| {
+        div()
+            .flex()
+            .flex_wrap()
+            .gap_1()
+            .when(!text.is_empty(), |chips| chips.mb(px(6.)))
+            .children(
+                chips
+                    .iter()
+                    .enumerate()
+                    .map(|(at, chip)| composer::chip(format!("sent-{index}-{at}"), chip, None, cx)),
+            )
+    });
     div()
         .flex()
         .justify_end()
@@ -604,7 +952,8 @@ fn user_message(text: String, cx: &App) -> AnyElement {
                 .bg(colors.surface_raised)
                 .typography(TextSize::Prose, cx)
                 .text_color(colors.color(Color::Default))
-                .child(text),
+                .children(chips)
+                .when(!text.is_empty(), |bubble| bubble.child(text)),
         )
         .into_any_element()
 }
@@ -712,41 +1061,6 @@ fn output(text: String, tone: Option<Tone>, cx: &App) -> AnyElement {
         .into_any_element()
 }
 
-/// An edit's change: the lines it removes, then those it adds, tinted.
-fn change(removed: Vec<String>, added: Vec<String>, cx: &App) -> AnyElement {
-    let colors = cx.colors();
-    let line = |text: String, sign: &'static str, background, color| {
-        div()
-            .px_3()
-            .flex()
-            .gap_2()
-            .bg(background)
-            .whitespace_nowrap()
-            .child(div().w(px(10.)).flex_none().text_color(color).child(sign))
-            .child(
-                div()
-                    .text_color(colors.text_code)
-                    .child(if text.is_empty() {
-                        " ".to_owned()
-                    } else {
-                        text
-                    }),
-            )
-    };
-    well(cx)
-        .children(
-            removed
-                .into_iter()
-                .map(|text| line(text, "−", colors.deleted_background, colors.deleted_gutter)),
-        )
-        .children(
-            added
-                .into_iter()
-                .map(|text| line(text, "+", colors.added_background, colors.added_gutter)),
-        )
-        .into_any_element()
-}
-
 fn well(cx: &App) -> gpui::Div {
     let colors = cx.colors();
     div()
@@ -784,7 +1098,7 @@ fn notice(
     detail: String,
     lines: Vec<String>,
     lines_label: Option<String>,
-    action: Option<AnyElement>,
+    actions: Vec<AnyElement>,
     cx: &App,
 ) -> AnyElement {
     let colors = cx.colors();
@@ -823,7 +1137,7 @@ fn notice(
             div()
                 .pl_3()
                 // The canvas's 6 at the button's end, else 12.
-                .pr(if action.is_some() { px(6.) } else { px(12.) })
+                .pr(if actions.is_empty() { px(12.) } else { px(6.) })
                 .py(px(10.))
                 .flex()
                 .items_center()
@@ -850,7 +1164,7 @@ fn notice(
                             )
                         }),
                 )
-                .children(action),
+                .children(actions),
         )
         .children(well)
         .into_any_element()

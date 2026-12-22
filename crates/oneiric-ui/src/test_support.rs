@@ -16,27 +16,37 @@ use gpui::{
     Styled as _, Subscription, TestAppContext, VisualTestContext, Window, px, size,
 };
 use gpui_component::Root;
+use oneiric_protocol::composer::{WireThreadSetup, WireUserMessage};
 use oneiric_protocol::git::WireChangesSource;
+use oneiric_protocol::start::WireStartKind;
 use oneiric_protocol::{ThreadId, WireCommand};
 
 use crate::elements::frame_root;
+use crate::view_model::pull_request_panel::PullRequestRequest;
+use crate::view_model::pull_request_panel::editing::OptionsRequest;
 use crate::view_model::terminals::TerminalRequest;
 use crate::view_model::{SubmissionId, WorkspaceModel};
 use crate::views::{WorkspaceEvent, WorkspaceView};
 
-/// The commands a workspace submitted, and the changes it asked the
-/// daemon to read, in order.
+/// The commands a workspace submitted, the changes it asked the daemon to
+/// read, and what it asked of pull requests, in order.
 #[derive(Clone, Default)]
 pub struct Recorder {
     sent: Rc<RefCell<Vec<(SubmissionId, WireCommand)>>>,
     reads: Rc<RefCell<Vec<(ThreadId, WireChangesSource)>>>,
+    acts: Rc<RefCell<Vec<PullRequestRequest>>>,
+    options: Rc<RefCell<Vec<OptionsRequest>>>,
+    searches: Rc<RefCell<Vec<(u64, WireStartKind, String)>>>,
+    events: Rc<RefCell<Vec<WorkspaceEvent>>>,
     terminal: Rc<RefCell<Vec<TerminalRequest>>>,
 }
 
 impl Recorder {
-    /// Record a submitted command or a read of a source's changes;
-    /// asking for an earlier page of the conversation sends none.
+    /// Record a submitted command, a read of a source's changes or an
+    /// action on a pull request; asking for an earlier page of the
+    /// conversation sends none.
     fn record(&self, event: &WorkspaceEvent) {
+        self.events.borrow_mut().push(event.clone());
         match event {
             WorkspaceEvent::Submit { id, command } => {
                 self.sent.borrow_mut().push((*id, command.clone()));
@@ -44,6 +54,21 @@ impl Recorder {
             WorkspaceEvent::ReadChanges {
                 thread_id, source, ..
             } => self.reads.borrow_mut().push((*thread_id, source.clone())),
+            WorkspaceEvent::ActOnPullRequest(request) => {
+                self.acts.borrow_mut().push(request.clone());
+            }
+            WorkspaceEvent::ReadPullRequestOptions(request) => {
+                self.options.borrow_mut().push(request.clone());
+            }
+            WorkspaceEvent::FindStartPoints {
+                search,
+                kind,
+                query,
+                ..
+            } => self
+                .searches
+                .borrow_mut()
+                .push((*search, *kind, query.clone())),
             WorkspaceEvent::Terminal(request) => {
                 self.terminal.borrow_mut().push(request.clone());
             }
@@ -54,6 +79,27 @@ impl Recorder {
     /// What was asked of terminals since this was last called.
     pub fn take_terminal(&self) -> Vec<TerminalRequest> {
         std::mem::take(&mut self.terminal.borrow_mut())
+    }
+
+    /// Every event, in order.
+    pub fn events(&self) -> Vec<WorkspaceEvent> {
+        self.events.borrow().clone()
+    }
+
+    /// The details' lists asked for.
+    pub fn options(&self) -> Vec<OptionsRequest> {
+        self.options.borrow().clone()
+    }
+
+    /// What was asked of pull requests.
+    pub fn acts(&self) -> Vec<PullRequestRequest> {
+        self.acts.borrow().clone()
+    }
+
+    /// What a draft's pickers asked to find: each search's id, kind and
+    /// query.
+    pub fn searches(&self) -> Vec<(u64, WireStartKind, String)> {
+        self.searches.borrow().clone()
     }
 
     /// The sources whose changes were asked for, and for which thread.
@@ -121,6 +167,17 @@ pub fn click(cx: &mut VisualTestContext, selector: &'static str) {
         .unwrap_or_else(|| panic!("{selector} was not painted"));
     cx.simulate_click(bounds.center(), Modifiers::none());
     cx.run_until_parked();
+}
+
+/// What a new thread starts with when only `text` was typed in its draft.
+pub fn first_message(text: &str) -> WireThreadSetup {
+    WireThreadSetup {
+        message: Some(WireUserMessage {
+            text: text.to_owned(),
+            attachments: Vec::new(),
+        }),
+        ..WireThreadSetup::default()
+    }
 }
 
 pub fn composer_text(view: &Entity<WorkspaceView>, cx: &mut VisualTestContext) -> String {

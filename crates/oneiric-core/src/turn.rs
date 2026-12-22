@@ -4,7 +4,7 @@
 //! provider's final reply and what it used ([`TurnUsage`]). What the
 //! provider streams in between is not kept.
 
-use crate::{PendingApproval, ProjectRoot, Timestamp};
+use crate::{Attachment, PendingApproval, ProjectRoot, Timestamp, UserMessage};
 
 /// How a turn ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,6 +32,17 @@ pub struct TurnUsage {
     /// What the turn cost, in millionths of a US dollar, if the provider
     /// said (on a plan it is an estimate of what the API would charge).
     pub cost_micro_usd: Option<u64>,
+    /// How full the model's context was at the turn's end, if the provider
+    /// said.
+    pub context: Option<ContextUse>,
+}
+
+/// How much of a model's context a thread's conversation takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContextUse {
+    pub tokens: u64,
+    /// How many the context holds.
+    pub window: u64,
 }
 
 /// What a thread is doing, worked out from its current turn, or, while
@@ -67,6 +78,8 @@ pub struct CurrentTurn {
     /// The user's message, or `None` for a turn the provider began
     /// itself.
     pub text: Option<String>,
+    /// What the user attached to the message.
+    pub attachments: Vec<Attachment>,
     pub started_at: Timestamp,
     /// While it waits for a usage limit: when the limit resets, if known.
     pub waiting: Option<Option<Timestamp>>,
@@ -87,9 +100,21 @@ pub struct QueuedMessage {
     pub id: u64,
     /// The message, as typed.
     pub text: String,
+    /// What the user attached to it.
+    pub attachments: Vec<Attachment>,
     /// The user asked to send it now: the running turn is being
     /// interrupted, and it goes as soon as that turn ends.
     pub sending: bool,
+}
+
+impl QueuedMessage {
+    /// What it sends.
+    pub fn message(&self) -> UserMessage {
+        UserMessage {
+            text: self.text.clone(),
+            attachments: self.attachments.clone(),
+        }
+    }
 }
 
 /// Where a thread's provider runs: its project's root, its own worktree,

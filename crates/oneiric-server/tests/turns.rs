@@ -44,6 +44,9 @@ async fn send(client: &mut Client<()>, command: WireCommand) -> Reply {
 
 async fn create_thread(client: &mut Client<()>) -> ThreadId {
     let command = WireCommand::CreateThread {
+        setup: Default::default(),
+        issue: None,
+        model: None,
         title: "t".into(),
         project_id: None,
     };
@@ -55,6 +58,7 @@ async fn create_thread(client: &mut Client<()>) -> ThreadId {
 
 fn message(thread_id: ThreadId, text: &str) -> WireCommand {
     WireCommand::SendMessage {
+        attachments: Vec::new(),
         thread_id,
         text: text.into(),
     }
@@ -124,6 +128,131 @@ async fn a_message_runs_a_turn_on_claude_and_the_thread_goes_back_to_idle() {
     assert_eq!(launches[0].resume, None);
 }
 
+/// The thread's own model starts `claude`, and one chosen later reaches
+/// the running process before the next turn's message.
+#[tokio::test]
+async fn a_threads_own_model_starts_claude_and_a_later_choice_switches_it() {
+    let claude = FakeClaude::playing([Recorded::new("synthetic", "set-model-when-idle", 0)]);
+    let daemon = TestDaemon::start_on_disk_with_claude(claude.clone()).await;
+    let mut client = connect(&daemon).await;
+    let command = WireCommand::CreateThread {
+        setup: Default::default(),
+        title: "t".into(),
+        project_id: None,
+        model: Some("haiku".into()),
+        issue: None,
+    };
+    let Reply::Created(id) = send(&mut client, command).await else {
+        panic!("the thread was not created");
+    };
+    let one = message(id, "Reply with exactly the word: one");
+    assert_eq!(send(&mut client, one).await, Reply::Accepted);
+    until_status(&mut client, id, WireThreadStatus::Running).await;
+    until_status(&mut client, id, WireThreadStatus::Idle).await;
+
+    let choose = WireCommand::SetThreadModel {
+        thread_id: id,
+        model: Some("sonnet".into()),
+    };
+    assert_eq!(send(&mut client, choose).await, Reply::Accepted);
+    let two = message(id, "Reply with exactly the word: two");
+    assert_eq!(send(&mut client, two).await, Reply::Accepted);
+    until_logged(&daemon, |events| turn_ends(events).len() == 2).await;
+
+    assert_eq!(
+        turn_ends(&daemon.events()),
+        [
+            (TurnOutcome::Completed, Some("one".into())),
+            (TurnOutcome::Completed, Some("two".into())),
+        ]
+    );
+    let launches = claude.launches();
+    assert_eq!(launches.len(), 1, "one process ran both");
+    assert_eq!(launches[0].model.as_deref(), Some("haiku"));
+}
+
+/// A thread with no model of its own follows the setting with its next
+/// message, on the `claude` it has running too.
+#[tokio::test]
+async fn a_changed_model_setting_reaches_a_running_claude() {
+    let claude = FakeClaude::playing([Recorded::new("synthetic", "set-model-when-idle", 0)]);
+    let daemon = TestDaemon::start_on_disk_with_claude(claude.clone()).await;
+    let mut client = connect(&daemon).await;
+    let id = create_thread(&mut client).await;
+    let one = message(id, "Reply with exactly the word: one");
+    assert_eq!(send(&mut client, one).await, Reply::Accepted);
+    until_logged(&daemon, |events| turn_ends(events).len() == 1).await;
+
+    std::fs::write(
+        daemon.settings_file(),
+        r#"{ "providers": { "claude": { "model": "sonnet" } } }"#,
+    )
+    .unwrap();
+    daemon
+        .until_claude_config(|config| config.model.as_deref() == Some("sonnet"))
+        .await;
+    let two = message(id, "Reply with exactly the word: two");
+    assert_eq!(send(&mut client, two).await, Reply::Accepted);
+    // The recording goes on only once it is sent `set_model`.
+    until_logged(&daemon, |events| turn_ends(events).len() == 2).await;
+    assert_eq!(
+        turn_ends(&daemon.events())[1],
+        (TurnOutcome::Completed, Some("two".into()))
+    );
+    assert_eq!(claude.launches().len(), 1);
+}
+
+/// A model `claude` refuses fails the turn: it never runs on another one
+/// than the user chose.
+#[tokio::test]
+async fn a_model_claude_refuses_fails_the_turn() {
+    let claude = FakeClaude::playing([Recorded::new("synthetic", "set-model-refused", 0)]);
+    let daemon = TestDaemon::start_on_disk_with_claude(claude.clone()).await;
+    let mut client = connect(&daemon).await;
+    let id = create_thread(&mut client).await;
+    let one = message(id, "Reply with exactly the word: one");
+    assert_eq!(send(&mut client, one).await, Reply::Accepted);
+    until_logged(&daemon, |events| turn_ends(events).len() == 1).await;
+
+    let choose = WireCommand::SetThreadModel {
+        thread_id: id,
+        model: Some("no-such-model".into()),
+    };
+    assert_eq!(send(&mut client, choose).await, Reply::Accepted);
+    let two = message(id, "Reply with exactly the word: two");
+    assert_eq!(send(&mut client, two).await, Reply::Accepted);
+    until_logged(&daemon, |events| turn_ends(events).len() == 2).await;
+    let (outcome, reply) = turn_ends(&daemon.events()).remove(1);
+    assert!(
+        matches!(&outcome, TurnOutcome::Failed { message } if message.contains("no-such-model")),
+        "{outcome:?}"
+    );
+    assert_eq!(reply, None);
+}
+
+/// Choosing Claude's own pick for a thread overrides the setting: `claude`
+/// starts with no model named.
+#[tokio::test]
+async fn claudes_own_pick_names_no_model() {
+    let claude = FakeClaude::playing([Recorded::new(VERSION, "plain-turn", 0)]);
+    let daemon = TestDaemon::start_on_disk_with_claude(claude.clone()).await;
+    let mut client = connect(&daemon).await;
+    let command = WireCommand::CreateThread {
+        setup: Default::default(),
+        title: "t".into(),
+        project_id: None,
+        model: Some("default".into()),
+        issue: None,
+    };
+    let Reply::Created(id) = send(&mut client, command).await else {
+        panic!("the thread was not created");
+    };
+    let hello = message(id, "Reply with exactly the word: hello");
+    assert_eq!(send(&mut client, hello).await, Reply::Accepted);
+    until_logged(&daemon, |events| turn_ends(events).len() == 1).await;
+    assert_eq!(claude.launches()[0].model, None);
+}
+
 /// Wait (up to 10 s) until the daemon's log satisfies `done`.
 async fn until_logged(daemon: &TestDaemon, done: impl Fn(&[Event]) -> bool) {
     let wait = async {
@@ -156,7 +285,7 @@ async fn until_queue(
                     .eq(queued.iter().copied())
                 && thread.queue_paused == paused
             {
-                return thread;
+                return *thread;
             }
         }
     };
@@ -304,7 +433,7 @@ async fn until_asked(client: &mut Client<()>, id: ThreadId) -> WireThread {
                 && thread.thread_id == id
                 && thread.status == WireThreadStatus::NeedsApproval
             {
-                return thread;
+                return *thread;
             }
         }
     };
@@ -437,6 +566,45 @@ async fn always_allowing_an_edit_keeps_the_thread_accepting_edits_after_a_restar
     assert_eq!(launches.len(), 2);
     assert_eq!(launches[0].permission_mode, PermissionMode::Default);
     assert_eq!(launches[1].permission_mode, PermissionMode::AcceptEdits);
+}
+
+/// Always allowing an edit has Claude accept edits by itself, so going back
+/// to Supervised is told to it, though that is the mode it started in.
+#[tokio::test]
+async fn supervised_after_always_allowing_edits_reaches_claude() {
+    let claude = FakeClaude::playing([Recorded::new(VERSION, "tool-allowed", 0)]);
+    let daemon = TestDaemon::start_on_disk_with_claude(claude.clone()).await;
+    let mut client = connect(&daemon).await;
+    let id = create_thread(&mut client).await;
+    send(&mut client, message(id, "Write hi to hello.txt")).await;
+    until_asked(&mut client, id).await;
+    let always = resolve(id, WRITE_REQUEST, WireApprovalDecision::AllowAlways);
+    assert_eq!(send(&mut client, always).await, Reply::Accepted);
+    until_status(&mut client, id, WireThreadStatus::Idle).await;
+    let told = |claude: &FakeClaude| {
+        claude
+            .written()
+            .iter()
+            .filter(|line| {
+                line["request"]["subtype"] == "set_permission_mode"
+                    && line["request"]["mode"] == "default"
+            })
+            .count()
+    };
+    let before = told(&claude);
+    let supervised = WireCommand::SetPermissionMode {
+        thread_id: id,
+        mode: WirePermissionMode::Default,
+    };
+    assert_eq!(send(&mut client, supervised).await, Reply::Accepted);
+    let wait = async {
+        while told(&claude) == before {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), wait)
+        .await
+        .expect("claude was not told to ask again");
 }
 
 #[tokio::test]
