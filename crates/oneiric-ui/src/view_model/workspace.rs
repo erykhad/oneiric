@@ -40,7 +40,7 @@ use oneiric_protocol::github::{WireGithub, WirePullRequest};
 use oneiric_protocol::providers::{WireModel, WireProviderStatus};
 use oneiric_protocol::usage::{WireProvider, WireUsage};
 use oneiric_protocol::{
-    ProjectId, ThreadId, WireApproval, WireApprovalDecision, WireCommand, WireMachine,
+    ProjectId, ThreadId, WireApproval, WireApprovalDecision, WireCommand, WireMachine, WireParent,
     WirePermissionMode, WireProject, WireQueuedMessage, WireThread, WireThreadStatus, WireWorktree,
     WireWorktreeStatus,
 };
@@ -137,6 +137,8 @@ pub struct ThreadRow {
     /// What goes before the first message sent to it (an issue it
     /// started from), until its first turn.
     pub seed: Option<String>,
+    /// The thread it was started for (a review's), if any.
+    pub parent: Option<WireParent>,
 }
 
 /// What a thread's composer says about its ready worktree, at the end of
@@ -215,15 +217,16 @@ struct Opening {
 
 /// What deleting a project or thread asks before it is sent: what goes
 /// and what stays, and what the button that deletes says. A project's
-/// prompt keeps the threads it named, so the daemon can refuse the delete
-/// if the project has others by the time it arrives.
+/// prompt keeps the threads it named, and a thread's its reviews, so the
+/// daemon can refuse the delete if there are others by the time it arrives.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeletePrompt {
     pub target: Target,
     pub title: String,
     pub body: String,
     pub confirm: String,
-    /// The project's threads, archived ones too; empty for a thread.
+    /// The threads that go with it, archived ones too: the project's, or a
+    /// thread's reviews.
     pub thread_ids: Vec<ThreadId>,
 }
 
@@ -1705,16 +1708,22 @@ impl WorkspaceModel {
                         )
                     })
                     .unwrap_or_default();
+                let started_for_it = |thread: &&ThreadRow| {
+                    let parent = thread.parent.as_ref();
+                    parent.is_some_and(|parent| parent.thread_id == id)
+                };
+                let reviews: Vec<&ThreadRow> = self.threads.iter().filter(started_for_it).collect();
                 Some(DeletePrompt {
                     target,
                     title: "Delete this thread?".into(),
                     body: format!(
-                        "\u{201c}{}\u{201d} and its history will be deleted{stays}.{worktree} \
+                        "\u{201c}{}\u{201d} and its history will be deleted{stays}.{}{worktree} \
                          {FINAL}",
-                        thread.title
+                        thread.title,
+                        reviews_go_too(&reviews)
                     ),
                     confirm: "Delete thread".into(),
-                    thread_ids: Vec::new(),
+                    thread_ids: reviews.iter().map(|review| review.id).collect(),
                 })
             }
             Target::Project(id) => {
@@ -1771,7 +1780,7 @@ impl WorkspaceModel {
             },
             Target::Thread(thread_id) => WireCommand::DeleteThread {
                 thread_id,
-                child_ids: Vec::new(),
+                child_ids: prompt.thread_ids.clone(),
             },
         };
         self.submit(Pending::Delete, command)
@@ -2220,6 +2229,24 @@ fn thread_row(thread: &WireThread) -> ThreadRow {
         git: thread.git.as_deref().cloned(),
         seed: thread.seed.clone(),
         model: thread.model.clone(),
+        parent: thread.parent.as_deref().cloned(),
+    }
+}
+
+/// What deleting a thread says of its `reviews`, which go with it.
+fn reviews_go_too(reviews: &[&ThreadRow]) -> String {
+    let names: Vec<String> = reviews
+        .iter()
+        .map(|review| format!("\u{201c}{}\u{201d}", review.title))
+        .collect();
+    match &names[..] {
+        [] => String::new(),
+        [one] => format!(" Its review {one} goes too."),
+        [first @ .., last] => format!(
+            " Its {} reviews go too: {} and {last}.",
+            names.len(),
+            first.join(", ")
+        ),
     }
 }
 
@@ -2237,7 +2264,8 @@ fn has_worktree(thread: &ThreadRow) -> bool {
 #[cfg(test)]
 mod tests {
     use oneiric_protocol::{
-        WireSetupFailure, WireSetupStep, WireSetupStepKind, WireSetupStepState, WireWorktreeSetup,
+        WireChildRole, WireReviewState, WireSetupFailure, WireSetupStep, WireSetupStepKind,
+        WireSetupStepState, WireWorktreeSetup,
     };
 
     use super::*;
@@ -5122,6 +5150,56 @@ mod tests {
              C:\\work\\the-zed stays as it is. This cannot be undone."
         );
         assert_eq!(model.delete_prompt(Target::Thread(ThreadId::new(9))), None);
+    }
+
+    /// A thread's reviews go with it: its prompt names each, archived ones
+    /// too, and the confirmed delete says which were shown. Deleting a
+    /// review takes nothing else.
+    #[test]
+    fn a_delete_names_the_threads_reviews_and_sends_them() {
+        let mut model = WorkspaceModel::fixture_with_projects();
+        let review = |id, title: &str| {
+            archived(thread(id, Some(2), title), |t| {
+                t.parent = Some(Box::new(WireParent {
+                    thread_id: ThreadId::new(2),
+                    role: WireChildRole::Review {
+                        source: WireChangesSource::Uncommitted,
+                        review: WireReviewState::Running,
+                    },
+                }));
+            })
+        };
+        model.upsert_thread(&review(5, "Review: groups"));
+        let target = Target::Thread(ThreadId::new(2));
+        let prompt = model.delete_prompt(target).unwrap();
+        assert_eq!(
+            prompt.body,
+            "\u{201c}Read how the sidebar groups threads\u{201d} and its history will be \
+             deleted; the project \u{201c}the-zed\u{201d} stays. Its review \
+             \u{201c}Review: groups\u{201d} goes too. This cannot be undone."
+        );
+        model.upsert_thread(&archived(review(6, "Second look"), |t| {
+            t.archived_at_ms = Some(5);
+        }));
+        let prompt = model.delete_prompt(target).unwrap();
+        assert!(
+            prompt.body.contains(
+                " Its 2 reviews go too: \u{201c}Second look\u{201d} and \
+                 \u{201c}Review: groups\u{201d}. "
+            ),
+            "{}",
+            prompt.body
+        );
+        let (_, command) = model.submit_delete(&prompt).unwrap();
+        assert_eq!(
+            command,
+            WireCommand::DeleteThread {
+                thread_id: ThreadId::new(2),
+                child_ids: vec![ThreadId::new(6), ThreadId::new(5)],
+            }
+        );
+        let alone = model.delete_prompt(Target::Thread(ThreadId::new(5)));
+        assert_eq!(alone.unwrap().thread_ids, []);
     }
 
     /// A thread with a worktree says its worktree and branch go too, with
