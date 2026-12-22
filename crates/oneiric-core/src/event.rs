@@ -2,9 +2,9 @@
 //! the [`Subject`] each one changes.
 
 use crate::{
-    ApprovalOutcome, ApprovalRequest, GitAction, GitStep, IssueRef, PermissionMode, ProjectId,
-    ProjectRoot, SetupFailure, StartFrom, ThreadId, Timestamp, TranscriptItem, TurnOutcome,
-    TurnUsage,
+    ApprovalOutcome, ApprovalRequest, GitAction, GitStep, IssueRef, MessageOrigin, Parent,
+    PermissionMode, ProjectId, ProjectRoot, SetupFailure, StartFrom, ThreadId, Timestamp,
+    TranscriptItem, TurnOutcome, TurnUsage,
 };
 
 /// A fact that happened. Events are never rejected once committed.
@@ -28,6 +28,8 @@ pub enum Event {
         project_id: Option<ProjectId>,
         title: String,
         created_at: Timestamp,
+        /// The thread it was started for, if it is a child thread.
+        parent: Option<Parent>,
     },
     ThreadRenamed {
         thread_id: ThreadId,
@@ -83,13 +85,15 @@ pub enum Event {
         thread_id: ThreadId,
         mode: PermissionMode,
     },
-    /// The thread's turn number `turn` began: with the user's message,
+    /// The thread's turn number `turn` began: with the message `text`,
     /// or, with `text: None`, by the provider itself (a background task
     /// it ran finished and it went on with it).
     TurnStarted {
         thread_id: ThreadId,
         turn: u64,
         text: Option<String>,
+        /// Who the message is from ([`MessageOrigin::User`] with none).
+        origin: MessageOrigin,
         started_at: Timestamp,
     },
     /// The thread's provider session is now `session_id` (Claude's
@@ -141,6 +145,7 @@ pub enum Event {
         thread_id: ThreadId,
         message_id: u64,
         text: String,
+        origin: MessageOrigin,
     },
     /// A queued message's text changed.
     QueuedMessageEdited {

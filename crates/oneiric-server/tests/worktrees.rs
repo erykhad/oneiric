@@ -244,7 +244,10 @@ async fn deleting_a_thread_removes_its_worktree_and_archiving_keeps_it() {
     );
     assert!(branches(&root).contains(&branch));
 
-    let delete = WireCommand::DeleteThread { thread_id: id };
+    let delete = WireCommand::DeleteThread {
+        child_ids: Vec::new(),
+        thread_id: id,
+    };
     assert_eq!(send(&mut client, delete).await, Reply::Accepted);
     until(|| !path.exists() && !branches(&root).contains(&branch)).await;
     assert_eq!(
@@ -263,7 +266,10 @@ async fn a_thread_deleted_while_its_worktree_is_made_leaves_nothing() {
     let daemon = TestDaemon::start().await;
     let mut client = connect(&daemon).await;
     let id = thread_in_worktree(&mut client, &root).await;
-    let delete = WireCommand::DeleteThread { thread_id: id };
+    let delete = WireCommand::DeleteThread {
+        child_ids: Vec::new(),
+        thread_id: id,
+    };
     assert_eq!(send(&mut client, delete).await, Reply::Accepted);
     let path = daemon
         .worktrees()
@@ -411,7 +417,10 @@ async fn a_thread_deleted_during_its_setup_stops_it_and_leaves_nothing() {
     let branch = format!("oneiric/thread-{}", id.get());
 
     let begun = std::time::Instant::now();
-    let delete = WireCommand::DeleteThread { thread_id: id };
+    let delete = WireCommand::DeleteThread {
+        child_ids: Vec::new(),
+        thread_id: id,
+    };
     assert_eq!(send(&mut client, delete).await, Reply::Accepted);
     until(|| !path.exists() && !branches(&root).contains(&branch)).await;
     assert!(

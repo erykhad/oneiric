@@ -298,6 +298,7 @@ impl Recovered {
 
 fn created(id: u64) -> Event {
     Event::ThreadCreated {
+        parent: None,
         thread_id: ThreadId::new(id),
         project_id: None,
         title: format!("thread {id}"),
@@ -1334,6 +1335,7 @@ fn grow_log(f: &Fixture, mib: u64) {
     let mut store = Store::open(&f.db()).unwrap();
     for id in 0..mib {
         let event = Event::ThreadCreated {
+            parent: None,
             thread_id: ThreadId::new(1000 + id),
             project_id: None,
             title: "x".repeat(1024 * 1024),

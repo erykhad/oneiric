@@ -494,8 +494,14 @@ expression: json_schema()
             "type": "object"
           },
           {
-            "description": "Delete a thread; deleting it again is accepted and changes nothing.\nIts agent, if running, is stopped.",
+            "description": "Delete a thread; deleting it again is accepted and changes nothing.\nIts agent, if running, is stopped. `child_ids` are the threads\nstarted for it (rows whose `parent` names it) that the user was\nshown when they confirmed it; left out when there are none. Nothing\nstarts one yet, so nothing is checked.",
             "properties": {
+              "child_ids": {
+                "items": {
+                  "$ref": "#/$defs/ThreadId"
+                },
+                "type": "array"
+              },
               "thread_id": {
                 "$ref": "#/$defs/ThreadId"
               },
@@ -1660,6 +1666,17 @@ expression: json_schema()
             ],
             "description": "What `allow_always` would grant; left out when the request offers\nnothing to always allow (the agent suggested nothing, or said not\nto)."
           },
+          "asked_by": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WireAsker"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The subagent that asks; left out when the thread's own agent does."
+          },
           "description": {
             "description": "What the agent says the call does, if it says.",
             "type": [
@@ -1791,6 +1808,40 @@ expression: json_schema()
             "type": "object"
           }
         ]
+      },
+      "WireAsker": {
+        "description": "The subagent an approval comes from. One with nothing but its\n`agent_id` is a subagent the daemon does not know.",
+        "properties": {
+          "agent_id": {
+            "description": "The agent's id for it: its task's `task_id`, unless it has a\n`workflow`.",
+            "type": "string"
+          },
+          "agent_type": {
+            "description": "Its type (`general-purpose`), if known.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "description": {
+            "description": "What it was started to do, if known.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "workflow": {
+            "description": "The name of the workflow whose agent it is; left out for a subagent\nof the thread's own.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "agent_id"
+        ],
+        "type": "object"
       },
       "WireBranchCommits": {
         "description": "The commits a thread's `HEAD` reaches, newest first, at most 500 in\nall (ADR 0019).",
@@ -2145,6 +2196,17 @@ expression: json_schema()
           {
             "description": "The agent asked for the user's say: to run a tool call, its\nquestions, its plan (`request`). `outcome` is left out while it waits\n(the thread's row lists it, to answer).",
             "properties": {
+              "asked_by": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/WireAsker"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The subagent that asked; left out when the thread's own agent\ndid."
+              },
               "kind": {
                 "const": "approval",
                 "type": "string"
@@ -2927,6 +2989,57 @@ expression: json_schema()
         ],
         "type": "object"
       },
+      "WireMessageOrigin": {
+        "description": "Who a message is from.",
+        "oneOf": [
+          {
+            "properties": {
+              "kind": {
+                "const": "user",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The daemon wrote it: what a review is asked.",
+            "properties": {
+              "kind": {
+                "const": "brief",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A review's findings. `title` is what the review was called when it\nreported; it may have been renamed or deleted since.",
+            "properties": {
+              "kind": {
+                "const": "review",
+                "type": "string"
+              },
+              "thread_id": {
+                "$ref": "#/$defs/ThreadId"
+              },
+              "title": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "thread_id",
+              "title"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "WireMissing": {
         "description": "Why no program can be run.",
         "oneOf": [
@@ -2979,6 +3092,41 @@ expression: json_schema()
         "required": [
           "value",
           "label"
+        ],
+        "type": "object"
+      },
+      "WireParent": {
+        "description": "The thread another was started for. A thread's children are the rows\nwhose `parent` names it: nothing on its own row repeats them.",
+        "oneOf": [
+          {
+            "description": "Reviews the parent's changes from `source` (a `turn` is one of the\nparent's), and reports what it found to it once. `review` says how\nthat stands.",
+            "properties": {
+              "review": {
+                "$ref": "#/$defs/WireReviewState"
+              },
+              "role": {
+                "const": "review",
+                "type": "string"
+              },
+              "source": {
+                "$ref": "#/$defs/WireChangesSource"
+              }
+            },
+            "required": [
+              "role",
+              "source",
+              "review"
+            ],
+            "type": "object"
+          }
+        ],
+        "properties": {
+          "thread_id": {
+            "$ref": "#/$defs/ThreadId"
+          }
+        },
+        "required": [
+          "thread_id"
         ],
         "type": "object"
       },
@@ -3285,6 +3433,10 @@ expression: json_schema()
             "minimum": 0,
             "type": "integer"
           },
+          "origin": {
+            "$ref": "#/$defs/WireMessageOrigin",
+            "description": "Who it is from; left out for the user."
+          },
           "sending": {
             "description": "It is being sent now: the running turn is being stopped, and it\ngoes once that turn has ended. Left out while false.",
             "type": "boolean"
@@ -3442,6 +3594,92 @@ expression: json_schema()
           "review_required"
         ],
         "type": "string"
+      },
+      "WireReviewState": {
+        "description": "How a review stands.",
+        "oneOf": [
+          {
+            "description": "It has not reported, and a turn of it runs: the row's `status` says\nif that waits for an approval or a usage limit.",
+            "properties": {
+              "state": {
+                "const": "running",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Its findings went to its parent, whatever it does afterwards.",
+            "properties": {
+              "state": {
+                "const": "reported",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Its last turn failed, or ended without findings: why.",
+            "properties": {
+              "message": {
+                "type": "string"
+              },
+              "state": {
+                "const": "failed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state",
+              "message"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Its last turn was stopped: by the user (`by_user`), or because the\ndaemon stopped.",
+            "properties": {
+              "by_user": {
+                "type": "boolean"
+              },
+              "state": {
+                "const": "stopped",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state",
+              "by_user"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A plan's usage limit stopped its last turn; it resets at\n`resets_at_ms` if known.",
+            "properties": {
+              "resets_at_ms": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "state": {
+                "const": "usage_limited",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          }
+        ]
       },
       "WireSetupFailure": {
         "description": "Why a worktree's setup script failed (the `git.setupScript` setting).",
@@ -3775,7 +4013,7 @@ expression: json_schema()
         "type": "object"
       },
       "WireTask": {
-        "description": "A subagent or a background command a thread's turn started, as it\nstands.",
+        "description": "A subagent, a background command or a workflow a thread's turn\nstarted, as it stands.",
         "properties": {
           "activity": {
             "anyOf": [
@@ -3823,6 +4061,13 @@ expression: json_schema()
           },
           "kind": {
             "$ref": "#/$defs/WireTaskKind"
+          },
+          "model": {
+            "description": "The model its subagent runs, as the agent names it\n(`claude-haiku-5-5`), once known.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "started_at_ms": {
             "description": "When it started, if known.",
@@ -3875,6 +4120,13 @@ expression: json_schema()
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
+          },
+          "workflow_name": {
+            "description": "A workflow's name, if the agent said.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -3917,6 +4169,11 @@ expression: json_schema()
           {
             "const": "command",
             "description": "A command run in the background: only its status is shown.",
+            "type": "string"
+          },
+          {
+            "const": "workflow",
+            "description": "A script that starts agents of its own: only its name\n(`workflow_name`) and status are shown.",
             "type": "string"
           }
         ]
@@ -3979,6 +4236,17 @@ expression: json_schema()
               "string",
               "null"
             ]
+          },
+          "parent": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WireParent"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The thread it was started for, and what it does for it; left out if\nit was started for none."
           },
           "permission_mode": {
             "anyOf": [
@@ -4283,7 +4551,7 @@ expression: json_schema()
         ]
       },
       "WireTurn": {
-        "description": "One turn of a thread: the user's message, what the agent showed, and\nhow it ended.",
+        "description": "One turn of a thread: the message it was sent, what the agent showed, and\nhow it ended.",
         "properties": {
           "ending": {
             "anyOf": [
@@ -4302,8 +4570,12 @@ expression: json_schema()
             },
             "type": "array"
           },
+          "origin": {
+            "$ref": "#/$defs/WireMessageOrigin",
+            "description": "Who the message is from; left out for the user."
+          },
           "prompt": {
-            "description": "The user's message; left out for a turn the agent began itself\n(going on with a background task that ended).",
+            "description": "The message it was sent; left out for a turn the agent began\nitself (going on with a background task that ended).",
             "type": [
               "string",
               "null"
@@ -4371,8 +4643,12 @@ expression: json_schema()
             ],
             "description": "How it ended; left out while it runs."
           },
+          "origin": {
+            "$ref": "#/$defs/WireMessageOrigin",
+            "description": "Who the message is from; left out for the user."
+          },
           "prompt": {
-            "description": "The user's message; left out for a turn the agent began itself\n(going on with a background task that ended).",
+            "description": "The message it was sent; left out for a turn the agent began\nitself (going on with a background task that ended).",
             "type": [
               "string",
               "null"
@@ -5350,7 +5626,7 @@ expression: json_schema()
         "type": "object"
       },
       {
-        "description": "The tasks of the thread a client follows (its subagents and\nbackground commands), in the order they started, as of the event\nat `seq`: they replace the ones the client knew.",
+        "description": "The tasks of the thread a client follows (its subagents,\nbackground commands and workflows), in the order they started, as of the event\nat `seq`: they replace the ones the client knew.",
         "properties": {
           "seq": {
             "format": "uint64",
@@ -5407,7 +5683,7 @@ expression: json_schema()
         "type": "object"
       },
       {
-        "description": "The subagent a client follows, as of the event at `seq`: what it\nwas asked (`prompt`, if known) and its conversation so far. A task\nthe thread does not have, or a command, has no entries.",
+        "description": "The subagent a client follows, as of the event at `seq`: what it\nwas asked (`prompt`, if known) and its conversation so far. A task\nthe thread does not have, a command or a workflow has no entries.",
         "properties": {
           "entries": {
             "items": {

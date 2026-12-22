@@ -618,7 +618,7 @@ async fn serve(
                         Update::ChangeSources { thread_id, sources }
                     }
                     Ok(Incoming::Message(ServerMessage::TaskChanged { thread_id, seq, task })) => {
-                        Update::TaskChanged { thread_id, seq, task }
+                        Update::TaskChanged { thread_id, seq, task: *task }
                     }
                     Ok(Incoming::Message(ServerMessage::SubagentTranscript {
                         thread_id,
@@ -632,7 +632,7 @@ async fn serve(
                         task_id,
                         seq,
                         entry,
-                    })) => Update::SubagentChanged { thread_id, task_id, seq, entry },
+                    })) => Update::SubagentChanged { thread_id, task_id, seq, entry: *entry },
                     // The daemon is about to close the connection.
                     Ok(Incoming::Message(ServerMessage::Error { message })) => break Stop::Lost(message),
                     // Nothing else is sent once connected.

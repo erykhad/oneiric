@@ -6,12 +6,15 @@
 //! of the protocol.
 
 use oneiric_core::{
-    AlwaysAllow, Answer, ApprovalDecision, Command, Event, GitAction, GitRun, GitRunState, GitStep,
-    IssueRef, PermissionMode, Project, ProjectId, RequestKind, SetupFailure, SetupStepKind,
-    SetupStepState, StartFrom, Thread, ThreadId, ThreadStatus, Worktree, WorktreeState,
+    AlwaysAllow, Answer, ApprovalDecision, Asker, ChangesSource, ChildRole, Command, Event,
+    GitAction, GitRun, GitRunState, GitStep, IssueRef, MessageOrigin, PermissionMode, Project,
+    ProjectId, RequestKind, ReviewState, SetupFailure, SetupStepKind, SetupStepState, StartFrom,
+    Thread, ThreadId, ThreadStatus, Worktree, WorktreeState,
 };
 use oneiric_engine::{Change, CommittedEvent};
-use oneiric_protocol::git::{WireGitAction, WireGitRun, WireGitRunState, WireGitStep};
+use oneiric_protocol::git::{
+    WireChangesSource, WireGitAction, WireGitRun, WireGitRunState, WireGitStep,
+};
 use oneiric_protocol::providers::{
     WireFoundBy, WireMissing, WireModel, WireProgram, WireProviderStatus, WireSignIn, WireVersion,
 };
@@ -20,8 +23,9 @@ use oneiric_protocol::start::{WireIssueRef, WireStartFrom};
 use oneiric_protocol::usage::{WireProvider, WireUsage, WireUsageStatus, WireUsageWindow};
 use oneiric_protocol::{
     self as protocol, ServerMessage, WireAlwaysAllow, WireAnswer, WireApproval,
-    WireApprovalDecision, WireCommand, WireMachine, WirePermissionMode, WireProject, WireQuestion,
-    WireQuestionOption, WireQueuedMessage, WireRequestKind, WireSetupStep, WireSetupStepKind,
+    WireApprovalDecision, WireAsker, WireChildRole, WireCommand, WireMachine, WireMessageOrigin,
+    WireParent, WirePermissionMode, WireProject, WireQuestion, WireQuestionOption,
+    WireQueuedMessage, WireRequestKind, WireReviewState, WireSetupStep, WireSetupStepKind,
     WireSetupStepState, WireThread, WireThreadStatus, WireWorktree, WireWorktreeStatus,
 };
 use oneiric_provider_claude::{
@@ -106,8 +110,12 @@ pub(crate) fn command(command: WireCommand, settings: &Loaded) -> Command {
             project_id: project_id_from_wire(project_id),
             thread_ids: thread_ids.into_iter().map(thread_id_from_wire).collect(),
         },
-        WireCommand::DeleteThread { thread_id } => Command::DeleteThread {
+        WireCommand::DeleteThread {
+            thread_id,
+            child_ids,
+        } => Command::DeleteThread {
             thread_id: thread_id_from_wire(thread_id),
+            child_ids: child_ids.into_iter().map(thread_id_from_wire).collect(),
         },
         WireCommand::SendMessage { thread_id, text } => Command::SendMessage {
             thread_id: thread_id_from_wire(thread_id),
@@ -235,6 +243,7 @@ pub(crate) fn thread(thread: &Thread) -> WireThread {
                 description: pending.request.description.clone(),
                 tool_call: pending.request.tool_call.clone(),
                 kind: request_kind(&pending.request.kind),
+                asked_by: pending.request.asked_by.as_ref().map(asker),
                 always: pending.request.always.as_ref().map(wire_always),
                 requested_at_ms: pending.requested_at.as_millis(),
             })
@@ -245,6 +254,7 @@ pub(crate) fn thread(thread: &Thread) -> WireThread {
             .map(|message| WireQueuedMessage {
                 message_id: message.id,
                 text: message.text.clone(),
+                origin: message_origin(&message.origin),
                 sending: message.sending,
             })
             .collect(),
@@ -259,6 +269,57 @@ pub(crate) fn thread(thread: &Thread) -> WireThread {
             .map(|w| Box::new(worktree(w, thread))),
         git: thread.git.as_ref().map(|run| Box::new(git_run(run))),
         seed: thread.seed.clone(),
+        parent: parent(thread).map(Box::new),
+    }
+}
+
+/// The thread `thread` was started for, if any, and how what it does for
+/// it stands.
+fn parent(thread: &Thread) -> Option<WireParent> {
+    let parent = thread.parent.as_ref()?;
+    Some(WireParent {
+        thread_id: thread_id_to_wire(parent.thread_id),
+        role: match &parent.role {
+            ChildRole::Review { source } => WireChildRole::Review {
+                source: changes_source(source),
+                review: review_state(thread.review_state()?),
+            },
+        },
+    })
+}
+
+fn changes_source(source: &ChangesSource) -> WireChangesSource {
+    match source {
+        ChangesSource::Uncommitted => WireChangesSource::Uncommitted,
+        ChangesSource::Base { branch } => WireChangesSource::Base {
+            branch: branch.clone(),
+        },
+        ChangesSource::Commit { sha } => WireChangesSource::Commit { sha: sha.clone() },
+        ChangesSource::Turn { turn } => WireChangesSource::Turn { turn: *turn },
+    }
+}
+
+fn review_state(state: ReviewState) -> WireReviewState {
+    match state {
+        ReviewState::Running => WireReviewState::Running,
+        ReviewState::Reported => WireReviewState::Reported,
+        ReviewState::Failed { message } => WireReviewState::Failed { message },
+        ReviewState::Stopped { by_user } => WireReviewState::Stopped { by_user },
+        ReviewState::UsageLimited { resets_at } => WireReviewState::UsageLimited {
+            resets_at_ms: resets_at.map(|at| at.as_millis()),
+        },
+    }
+}
+
+/// Who a message is from, as clients show it.
+pub(crate) fn message_origin(origin: &MessageOrigin) -> WireMessageOrigin {
+    match origin {
+        MessageOrigin::User => WireMessageOrigin::User,
+        MessageOrigin::Brief => WireMessageOrigin::Brief,
+        MessageOrigin::Review { thread_id, title } => WireMessageOrigin::Review {
+            thread_id: thread_id_to_wire(*thread_id),
+            title: title.clone(),
+        },
     }
 }
 
@@ -408,6 +469,16 @@ fn worktree_setup(worktree: &Worktree, thread: &Thread) -> Option<protocol::Wire
         can_retry: thread.can_retry_setup(),
         can_skip: worktree.can_skip(),
     })
+}
+
+/// The subagent a request comes from, as clients show it.
+pub(crate) fn asker(asker: &Asker) -> WireAsker {
+    WireAsker {
+        agent_id: asker.agent_id.clone(),
+        agent_type: asker.agent_type.clone(),
+        description: asker.description.clone(),
+        workflow: asker.workflow.clone(),
+    }
 }
 
 /// What "always allow" grants, as clients show it.
@@ -780,6 +851,8 @@ mod tests {
     #[test]
     fn a_thread_leaves_as_its_row() {
         let row = Thread {
+            parent: None,
+            reported: false,
             model: None,
             reading_issue: false,
             id: ThreadId::new(2),
@@ -825,14 +898,83 @@ mod tests {
                     worktree: None,
                     git: None,
                     seed: None,
+                    ..WireThread::default()
                 },
             }
         );
     }
 
     #[test]
+    fn a_reviews_row_names_its_parent_and_how_it_stands() {
+        let mut state = oneiric_core::State::default();
+        let id = ThreadId::new(2);
+        let findings = MessageOrigin::Review {
+            thread_id: ThreadId::new(3),
+            title: "Review: t".into(),
+        };
+        for event in [
+            Event::ThreadCreated {
+                thread_id: id,
+                project_id: None,
+                title: "Review: Add export".into(),
+                created_at: Timestamp::from_millis(5),
+                parent: Some(oneiric_core::Parent {
+                    thread_id: ThreadId::new(1),
+                    role: ChildRole::Review {
+                        source: ChangesSource::Base {
+                            branch: "main".into(),
+                        },
+                    },
+                }),
+            },
+            Event::MessageQueued {
+                thread_id: id,
+                message_id: 1,
+                text: "x".into(),
+                origin: findings,
+            },
+        ] {
+            state.apply(&event);
+        }
+        let mut review = state.threads[&id].clone();
+        let row = thread(&review);
+        assert_eq!(
+            row.queue[0].origin,
+            WireMessageOrigin::Review {
+                thread_id: protocol::ThreadId::new(3),
+                title: "Review: t".into(),
+            }
+        );
+        let named = |review| {
+            Some(Box::new(WireParent {
+                thread_id: protocol::ThreadId::new(1),
+                role: WireChildRole::Review {
+                    source: WireChangesSource::Base {
+                        branch: "main".into(),
+                    },
+                    review,
+                },
+            }))
+        };
+        assert_eq!(row.parent, named(WireReviewState::Running));
+        review.last_outcome = Some(oneiric_core::TurnOutcome::UsageLimited {
+            resets_at: Some(Timestamp::from_millis(9_000)),
+        });
+        assert_eq!(
+            thread(&review).parent,
+            named(WireReviewState::UsageLimited {
+                resets_at_ms: Some(9_000)
+            })
+        );
+        review.reported = true;
+        assert_eq!(thread(&review).parent, named(WireReviewState::Reported));
+    }
+
+    #[test]
     fn a_threads_status_leaves_on_its_row() {
         let waiting = Thread {
+            parent: None,
+            reported: false,
             model: None,
             reading_issue: false,
             id: ThreadId::new(2),
@@ -842,6 +984,7 @@ mod tests {
             archived_at: None,
             turns: 1,
             turn: Some(oneiric_core::CurrentTurn {
+                origin: oneiric_core::MessageOrigin::User,
                 turn: 1,
                 text: Some("hi".into()),
                 started_at: Timestamp::from_millis(6),
@@ -869,6 +1012,7 @@ mod tests {
         );
         let running = Thread {
             turn: Some(oneiric_core::CurrentTurn {
+                origin: oneiric_core::MessageOrigin::User,
                 turn: 1,
                 text: Some("hi".into()),
                 started_at: Timestamp::from_millis(6),
@@ -881,12 +1025,19 @@ mod tests {
         assert_eq!(thread(&running).status, WireThreadStatus::Running);
         let asking = Thread {
             turn: Some(oneiric_core::CurrentTurn {
+                origin: oneiric_core::MessageOrigin::User,
                 turn: 1,
                 text: Some("hi".into()),
                 started_at: Timestamp::from_millis(6),
                 waiting: None,
                 approvals: vec![oneiric_core::PendingApproval {
                     request: oneiric_core::ApprovalRequest {
+                        asked_by: Some(oneiric_core::Asker {
+                            agent_id: "a1".into(),
+                            agent_type: Some("general-purpose".into()),
+                            description: None,
+                            workflow: None,
+                        }),
                         request_id: "r1".into(),
                         tool: "Edit".into(),
                         subject: "src/lib.rs".into(),
@@ -926,6 +1077,12 @@ mod tests {
         assert_eq!(
             row.approvals,
             [WireApproval {
+                asked_by: Some(WireAsker {
+                    agent_id: "a1".into(),
+                    agent_type: Some("general-purpose".into()),
+                    description: None,
+                    workflow: None,
+                }),
                 request_id: "r1".into(),
                 tool: "Edit".into(),
                 subject: "src/lib.rs".into(),

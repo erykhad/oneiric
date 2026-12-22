@@ -460,12 +460,14 @@ mod tests {
         let asked = Decision {
             events: vec![
                 Event::ThreadCreated {
+                    parent: None,
                     thread_id: ThreadId::new(1),
                     project_id: None,
                     title: "t".into(),
                     created_at: Timestamp::from_millis(1),
                 },
                 Event::TurnStarted {
+                    origin: oneiric_core::MessageOrigin::User,
                     thread_id: ThreadId::new(1),
                     turn: 1,
                     text: Some("hi".into()),
@@ -524,6 +526,7 @@ mod tests {
         let run = running(&engine, &mut started).await;
         engine
             .execute(Command::DeleteThread {
+                child_ids: Vec::new(),
                 thread_id: ThreadId::new(1),
             })
             .await

@@ -56,6 +56,7 @@ async fn the_driver_types_like_a_keyboard_against_the_daemon(cx: &mut TestAppCon
             worktree: None,
             git: None,
             seed: None,
+            ..WireThread::default()
         }]
     );
 }

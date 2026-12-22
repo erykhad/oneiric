@@ -66,7 +66,7 @@
 //! [`ClientMessage::ReadTranscript`]. A page holds whole turns, oldest
 //! first; a change no newer than the page (by `seq`) is already in it.
 //! After the page come the thread's tasks ([`ServerMessage::Tasks`]: its
-//! subagents and background commands), then each change to one
+//! subagents, background commands and workflows), then each change to one
 //! ([`ServerMessage::TaskChanged`]), and the git status of its working
 //! folder ([`ServerMessage::GitStatus`]), again after each turn ends, when
 //! its worktree becomes ready, when the client sends
@@ -382,8 +382,8 @@ pub enum ServerMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         streaming: Option<transcript::WireStreaming>,
     },
-    /// The tasks of the thread a client follows (its subagents and
-    /// background commands), in the order they started, as of the event
+    /// The tasks of the thread a client follows (its subagents,
+    /// background commands and workflows), in the order they started, as of the event
     /// at `seq`: they replace the ones the client knew.
     Tasks {
         thread_id: ThreadId,
@@ -396,11 +396,12 @@ pub enum ServerMessage {
     TaskChanged {
         thread_id: ThreadId,
         seq: u64,
-        task: transcript::WireTask,
+        // Boxed, as `transcript_changed`'s entry.
+        task: Box<transcript::WireTask>,
     },
     /// The subagent a client follows, as of the event at `seq`: what it
     /// was asked (`prompt`, if known) and its conversation so far. A task
-    /// the thread does not have, or a command, has no entries.
+    /// the thread does not have, a command or a workflow has no entries.
     SubagentTranscript {
         thread_id: ThreadId,
         task_id: String,
@@ -415,7 +416,8 @@ pub enum ServerMessage {
         thread_id: ThreadId,
         task_id: String,
         seq: u64,
-        entry: transcript::WireEntryAt,
+        // Boxed, as `transcript_changed`'s.
+        entry: Box<transcript::WireEntryAt>,
     },
     /// The git status of the thread a client follows, as the daemon just
     /// read it from the thread's working folder: it replaces the one the
@@ -576,9 +578,14 @@ pub enum WireCommand {
         thread_ids: Vec<ThreadId>,
     },
     /// Delete a thread; deleting it again is accepted and changes nothing.
-    /// Its agent, if running, is stopped.
+    /// Its agent, if running, is stopped. `child_ids` are the threads
+    /// started for it (rows whose `parent` names it) that the user was
+    /// shown when they confirmed it; left out when there are none. Nothing
+    /// starts one yet, so nothing is checked.
     DeleteThread {
         thread_id: ThreadId,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        child_ids: Vec<ThreadId>,
     },
     /// Send `text` to the thread's agent, starting a turn: its row's
     /// `status` goes to `running` and back to `idle` when the turn ends.
@@ -783,7 +790,18 @@ impl ProjectId {
 /// A thread's id on the wire: a bare number, allocated by the daemon,
 /// never by clients.
 #[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    JsonSchema,
 )]
 #[serde(transparent)]
 pub struct ThreadId(u64);
@@ -829,7 +847,8 @@ pub struct WireProject {
 }
 
 /// A thread as clients show it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+// The default is an idle thread with nothing set, for tests and fixtures.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct WireThread {
     pub thread_id: ThreadId,
     /// The project the thread belongs to; `null` for none.
@@ -891,6 +910,74 @@ pub struct WireThread {
     /// out once that turn has started, or if it has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed: Option<String>,
+    /// The thread it was started for, and what it does for it; left out if
+    /// it was started for none.
+    // Boxed, as `worktree`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<Box<WireParent>>,
+}
+
+/// The thread another was started for. A thread's children are the rows
+/// whose `parent` names it: nothing on its own row repeats them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WireParent {
+    pub thread_id: ThreadId,
+    #[serde(flatten)]
+    pub role: WireChildRole,
+}
+
+/// What a thread does for its parent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "role", rename_all = "snake_case")]
+pub enum WireChildRole {
+    /// Reviews the parent's changes from `source` (a `turn` is one of the
+    /// parent's), and reports what it found to it once. `review` says how
+    /// that stands.
+    Review {
+        source: git::WireChangesSource,
+        review: WireReviewState,
+    },
+}
+
+/// How a review stands.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum WireReviewState {
+    /// It has not reported, and a turn of it runs: the row's `status` says
+    /// if that waits for an approval or a usage limit.
+    Running,
+    /// Its findings went to its parent, whatever it does afterwards.
+    Reported,
+    /// Its last turn failed, or ended without findings: why.
+    Failed { message: String },
+    /// Its last turn was stopped: by the user (`by_user`), or because the
+    /// daemon stopped.
+    Stopped { by_user: bool },
+    /// A plan's usage limit stopped its last turn; it resets at
+    /// `resets_at_ms` if known.
+    UsageLimited {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resets_at_ms: Option<u64>,
+    },
+}
+
+/// Who a message is from.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WireMessageOrigin {
+    #[default]
+    User,
+    /// The daemon wrote it: what a review is asked.
+    Brief,
+    /// A review's findings. `title` is what the review was called when it
+    /// reported; it may have been renamed or deleted since.
+    Review { thread_id: ThreadId, title: String },
+}
+
+impl WireMessageOrigin {
+    pub fn is_user(&self) -> bool {
+        *self == Self::User
+    }
 }
 
 /// A thread's own git worktree.
@@ -1015,7 +1102,29 @@ pub struct WireApproval {
     /// to).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub always: Option<WireAlwaysAllow>,
+    /// The subagent that asks; left out when the thread's own agent does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked_by: Option<WireAsker>,
     pub requested_at_ms: u64,
+}
+
+/// The subagent an approval comes from. One with nothing but its
+/// `agent_id` is a subagent the daemon does not know.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WireAsker {
+    /// The agent's id for it: its task's `task_id`, unless it has a
+    /// `workflow`.
+    pub agent_id: String,
+    /// Its type (`general-purpose`), if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_type: Option<String>,
+    /// What it was started to do, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// The name of the workflow whose agent it is; left out for a subagent
+    /// of the thread's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow: Option<String>,
 }
 
 /// A message waiting in a thread's queue.
@@ -1025,6 +1134,9 @@ pub struct WireQueuedMessage {
     pub message_id: u64,
     /// The message, as typed.
     pub text: String,
+    /// Who it is from; left out for the user.
+    #[serde(default, skip_serializing_if = "WireMessageOrigin::is_user")]
+    pub origin: WireMessageOrigin,
     /// It is being sent now: the running turn is being stopped, and it
     /// goes once that turn has ended. Left out while false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1147,6 +1259,7 @@ mod tests {
             worktree: None,
             git: None,
             seed: None,
+            ..WireThread::default()
         };
         let running = thread(WireThreadStatus::Running);
         let json = r#"{"thread_id":7,"project_id":null,"title":"t","created_at_ms":0,"archived_at_ms":null,"status":{"state":"running"}}"#;
@@ -1194,6 +1307,7 @@ mod tests {
             archived_at_ms: None,
             status: WireThreadStatus::NeedsApproval,
             approvals: vec![WireApproval {
+                asked_by: None,
                 request_id: "r1".into(),
                 tool: "Bash".into(),
                 subject: "cargo test".into(),
@@ -1211,10 +1325,170 @@ mod tests {
             worktree: None,
             git: None,
             seed: None,
+            ..WireThread::default()
         };
         let json = r#"{"thread_id":7,"project_id":null,"title":"t","created_at_ms":0,"archived_at_ms":null,"status":{"state":"needs_approval"},"approvals":[{"request_id":"r1","tool":"Bash","subject":"cargo test","requested_at_ms":5}]}"#;
         assert_eq!(serde_json::to_string(&thread).unwrap(), json);
         assert_eq!(serde_json::from_str::<WireThread>(json).unwrap(), thread);
+    }
+
+    /// A review's row names the thread it was started for, what it reads
+    /// there and how it stands.
+    #[test]
+    fn a_reviews_row_names_its_parent() {
+        let row = |source, review| WireThread {
+            thread_id: ThreadId::new(9),
+            title: "t".into(),
+            parent: Some(Box::new(WireParent {
+                thread_id: ThreadId::new(7),
+                role: WireChildRole::Review { source, review },
+            })),
+            ..WireThread::default()
+        };
+        for (thread, parent) in [
+            (
+                row(
+                    git::WireChangesSource::Uncommitted,
+                    WireReviewState::Running,
+                ),
+                r#"{"thread_id":7,"role":"review","source":{"kind":"uncommitted"},"review":{"state":"running"}}"#,
+            ),
+            (
+                row(
+                    git::WireChangesSource::Base {
+                        branch: "main".into(),
+                    },
+                    WireReviewState::Reported,
+                ),
+                r#"{"thread_id":7,"role":"review","source":{"kind":"base","branch":"main"},"review":{"state":"reported"}}"#,
+            ),
+            (
+                row(
+                    git::WireChangesSource::Turn { turn: 3 },
+                    WireReviewState::Failed {
+                        message: "It ended without findings.".into(),
+                    },
+                ),
+                r#"{"thread_id":7,"role":"review","source":{"kind":"turn","turn":3},"review":{"state":"failed","message":"It ended without findings."}}"#,
+            ),
+            (
+                row(
+                    git::WireChangesSource::Uncommitted,
+                    WireReviewState::Stopped { by_user: true },
+                ),
+                r#"{"thread_id":7,"role":"review","source":{"kind":"uncommitted"},"review":{"state":"stopped","by_user":true}}"#,
+            ),
+            (
+                row(
+                    git::WireChangesSource::Uncommitted,
+                    WireReviewState::UsageLimited { resets_at_ms: None },
+                ),
+                r#"{"thread_id":7,"role":"review","source":{"kind":"uncommitted"},"review":{"state":"usage_limited"}}"#,
+            ),
+        ] {
+            let json = format!(
+                r#"{{"thread_id":9,"project_id":null,"title":"t","created_at_ms":0,"archived_at_ms":null,"parent":{parent}}}"#
+            );
+            assert_eq!(serde_json::to_string(&thread).unwrap(), json);
+            assert_eq!(serde_json::from_str::<WireThread>(&json).unwrap(), thread);
+        }
+    }
+
+    /// A message says who it is from, unless it is the user's.
+    #[test]
+    fn a_message_not_from_the_user_says_so() {
+        let queued = |origin| WireQueuedMessage {
+            message_id: 1,
+            text: "x".into(),
+            origin,
+            sending: false,
+        };
+        for (message, json) in [
+            (
+                queued(WireMessageOrigin::User),
+                r#"{"message_id":1,"text":"x"}"#,
+            ),
+            (
+                queued(WireMessageOrigin::Brief),
+                r#"{"message_id":1,"text":"x","origin":{"kind":"brief"}}"#,
+            ),
+            (
+                queued(WireMessageOrigin::Review {
+                    thread_id: ThreadId::new(9),
+                    title: "Review: Add export".into(),
+                }),
+                r#"{"message_id":1,"text":"x","origin":{"kind":"review","thread_id":9,"title":"Review: Add export"}}"#,
+            ),
+        ] {
+            assert_eq!(serde_json::to_string(&message).unwrap(), json);
+            assert_eq!(
+                serde_json::from_str::<WireQueuedMessage>(json).unwrap(),
+                message
+            );
+        }
+        let header = transcript::WireTurnHeader {
+            turn: 2,
+            prompt: Some("x".into()),
+            origin: WireMessageOrigin::Brief,
+            started_at_ms: 5,
+            ending: None,
+        };
+        let json = r#"{"turn":2,"prompt":"x","origin":{"kind":"brief"},"started_at_ms":5}"#;
+        assert_eq!(serde_json::to_string(&header).unwrap(), json);
+    }
+
+    /// Deleting a thread names the threads started for it, if any.
+    #[test]
+    fn delete_thread_wire_format() {
+        for (child_ids, json) in [
+            (vec![], r#"{"type":"delete_thread","thread_id":7}"#),
+            (
+                vec![ThreadId::new(9)],
+                r#"{"type":"delete_thread","thread_id":7,"child_ids":[9]}"#,
+            ),
+        ] {
+            let command = WireCommand::DeleteThread {
+                thread_id: ThreadId::new(7),
+                child_ids,
+            };
+            assert_eq!(serde_json::to_string(&command).unwrap(), json);
+            assert_eq!(serde_json::from_str::<WireCommand>(json).unwrap(), command);
+        }
+    }
+
+    /// A request a subagent makes says which; one it does not know has
+    /// only its id.
+    #[test]
+    fn an_approval_says_which_subagent_asks() {
+        let asked = |asked_by| WireApproval {
+            request_id: "r1".into(),
+            tool: "Write".into(),
+            subject: "hello.txt".into(),
+            description: None,
+            tool_call: None,
+            kind: WireRequestKind::Tool,
+            always: None,
+            asked_by: Some(asked_by),
+            requested_at_ms: 5,
+        };
+        let known = asked(WireAsker {
+            agent_id: "a1".into(),
+            agent_type: Some("general-purpose".into()),
+            description: Some("Audit routes".into()),
+            workflow: None,
+        });
+        let json = r#"{"request_id":"r1","tool":"Write","subject":"hello.txt","asked_by":{"agent_id":"a1","agent_type":"general-purpose","description":"Audit routes"},"requested_at_ms":5}"#;
+        assert_eq!(serde_json::to_string(&known).unwrap(), json);
+        assert_eq!(serde_json::from_str::<WireApproval>(json).unwrap(), known);
+        let unknown = asked(WireAsker {
+            agent_id: "a3".into(),
+            agent_type: None,
+            description: None,
+            workflow: None,
+        });
+        let json = r#"{"request_id":"r1","tool":"Write","subject":"hello.txt","asked_by":{"agent_id":"a3"},"requested_at_ms":5}"#;
+        assert_eq!(serde_json::to_string(&unknown).unwrap(), json);
+        assert_eq!(serde_json::from_str::<WireApproval>(json).unwrap(), unknown);
     }
 
     /// A question's and a plan's request say what they ask; their
@@ -1222,6 +1496,7 @@ mod tests {
     #[test]
     fn questions_and_plans_and_their_answers_wire_format() {
         let question = WireApproval {
+            asked_by: None,
             request_id: "q".into(),
             tool: "AskUserQuestion".into(),
             subject: "Which?".into(),
@@ -1289,11 +1564,13 @@ mod tests {
             status: WireThreadStatus::Running,
             queue: vec![
                 WireQueuedMessage {
+                    origin: WireMessageOrigin::User,
                     message_id: 1,
                     text: "a".into(),
                     sending: true,
                 },
                 WireQueuedMessage {
+                    origin: WireMessageOrigin::User,
                     message_id: 2,
                     text: "b".into(),
                     sending: false,
@@ -1307,6 +1584,7 @@ mod tests {
             worktree: None,
             git: None,
             seed: None,
+            ..WireThread::default()
         };
         let json = r#"{"thread_id":7,"project_id":null,"title":"t","created_at_ms":0,"archived_at_ms":null,"status":{"state":"running"},"queue":[{"message_id":1,"text":"a","sending":true},{"message_id":2,"text":"b"}],"queue_paused":true}"#;
         assert_eq!(serde_json::to_string(&thread).unwrap(), json);
@@ -1537,6 +1815,7 @@ mod tests {
             worktree: None,
             git: None,
             seed: None,
+            ..WireThread::default()
         };
         let json =
             r#"{"thread_id":7,"project_id":3,"title":"t","created_at_ms":0,"archived_at_ms":null}"#;
@@ -1713,6 +1992,7 @@ mod tests {
             seq: 30,
             turns: vec![WireTurn {
                 header: WireTurnHeader {
+                    origin: WireMessageOrigin::User,
                     turn: 2,
                     prompt: Some("run the tests".into()),
                     started_at_ms: 1_000,
@@ -1749,6 +2029,7 @@ mod tests {
             seq: 31,
             change: Box::new(TranscriptChange {
                 turn: WireTurnHeader {
+                    origin: WireMessageOrigin::User,
                     turn: 3,
                     prompt: None,
                     started_at_ms: 3_000,
@@ -1797,6 +2078,8 @@ mod tests {
             r#"{"type":"watch_subagent","thread_id":4,"task_id":"k1"}"#
         );
         let running = WireTask {
+            model: None,
+            workflow_name: None,
             task_id: "k1".into(),
             kind: WireTaskKind::Subagent,
             tool_call: Some("toolu_1".into()),
@@ -1820,7 +2103,7 @@ mod tests {
             ServerMessage::Tasks {
                 thread_id: ThreadId::new(4),
                 seq: 30,
-                tasks: vec![running],
+                tasks: vec![running.clone()],
             },
             r#"{"type":"tasks","thread_id":4,"seq":30,"tasks":[{"task_id":"k1","kind":"subagent","tool_call":"toolu_1","description":"Audit routes/reports","agent_type":"general-purpose","turn":2,"started_at_ms":1000,"tool_uses":1,"activity":{"tool":"Read","tool_kind":"read","target":"src/routes/reports.ts"}}]}"#,
         );
@@ -1828,7 +2111,9 @@ mod tests {
             ServerMessage::TaskChanged {
                 thread_id: ThreadId::new(4),
                 seq: 31,
-                task: WireTask {
+                task: Box::new(WireTask {
+                    model: None,
+                    workflow_name: None,
                     task_id: "b1".into(),
                     kind: WireTaskKind::Command,
                     tool_call: None,
@@ -1843,9 +2128,45 @@ mod tests {
                     tool_uses: 0,
                     tokens: None,
                     activity: None,
-                },
+                }),
             },
             r#"{"type":"task_changed","thread_id":4,"seq":31,"task":{"task_id":"b1","kind":"command","description":"pnpm dev","background":true,"turn":2,"status":"failed","started_at_ms":1000,"ended_at_ms":3000,"duration_ms":2000}}"#,
+        );
+        round_trip(
+            ServerMessage::TaskChanged {
+                thread_id: ThreadId::new(4),
+                seq: 32,
+                task: Box::new(WireTask {
+                    model: Some("claude-haiku-5-5".into()),
+                    ..running
+                }),
+            },
+            r#"{"type":"task_changed","thread_id":4,"seq":32,"task":{"task_id":"k1","kind":"subagent","tool_call":"toolu_1","description":"Audit routes/reports","agent_type":"general-purpose","model":"claude-haiku-5-5","turn":2,"started_at_ms":1000,"tool_uses":1,"activity":{"tool":"Read","tool_kind":"read","target":"src/routes/reports.ts"}}}"#,
+        );
+        round_trip(
+            ServerMessage::TaskChanged {
+                thread_id: ThreadId::new(4),
+                seq: 32,
+                task: Box::new(WireTask {
+                    task_id: "w1".into(),
+                    kind: WireTaskKind::Workflow,
+                    tool_call: None,
+                    description: "Run two agents".into(),
+                    agent_type: None,
+                    model: None,
+                    workflow_name: Some("red-blue".into()),
+                    background: true,
+                    turn: 2,
+                    status: None,
+                    started_at_ms: Some(1_000),
+                    ended_at_ms: None,
+                    duration_ms: None,
+                    tool_uses: 0,
+                    tokens: None,
+                    activity: None,
+                }),
+            },
+            r#"{"type":"task_changed","thread_id":4,"seq":32,"task":{"task_id":"w1","kind":"workflow","description":"Run two agents","workflow_name":"red-blue","background":true,"turn":2,"started_at_ms":1000}}"#,
         );
         round_trip(
             ServerMessage::SubagentTranscript {
@@ -1862,10 +2183,10 @@ mod tests {
                 thread_id: ThreadId::new(4),
                 task_id: "k1".into(),
                 seq: 33,
-                entry: WireEntryAt {
+                entry: Box::new(WireEntryAt {
                     index: 1,
                     entry: WireEntry::Text { text: "3".into() },
-                },
+                }),
             },
             r#"{"type":"subagent_changed","thread_id":4,"task_id":"k1","seq":33,"entry":{"index":1,"entry":{"kind":"text","text":"3"}}}"#,
         );
@@ -1876,6 +2197,7 @@ mod tests {
     #[test]
     fn always_allow_and_a_threads_own_mode_wire_format() {
         let rules = WireApproval {
+            asked_by: None,
             request_id: "r1".into(),
             tool: "Bash".into(),
             subject: "cargo test -p api".into(),
@@ -1915,6 +2237,7 @@ mod tests {
             worktree: None,
             git: None,
             seed: None,
+            ..WireThread::default()
         };
         let json = r#"{"thread_id":7,"project_id":null,"title":"t","created_at_ms":0,"archived_at_ms":null,"permission_mode":"accept_edits"}"#;
         assert_eq!(serde_json::to_string(&thread).unwrap(), json);

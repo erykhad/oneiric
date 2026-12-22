@@ -40,6 +40,7 @@ impl WorkspaceModel {
                 worktree: None,
                 git: None,
                 seed: None,
+                ..WireThread::default()
             })
             .collect();
         model.show_snapshot(&[], &threads);
@@ -77,6 +78,7 @@ impl WorkspaceModel {
             worktree: None,
             git: None,
             seed: None,
+            ..WireThread::default()
         };
         model.show_snapshot(
             &[
@@ -134,6 +136,7 @@ impl WorkspaceModel {
             queue: (1..)
                 .zip(queued)
                 .map(|(message_id, text)| WireQueuedMessage {
+                    origin: oneiric_protocol::WireMessageOrigin::User,
                     message_id,
                     text: (*text).to_owned(),
                     sending: false,
@@ -152,6 +155,7 @@ impl WorkspaceModel {
             })),
             git: None,
             seed: None,
+            ..WireThread::default()
         });
         model.select_thread(ThreadId::new(4));
         model
@@ -187,6 +191,7 @@ impl WorkspaceModel {
             worktree: None,
             git: None,
             seed: None,
+            ..WireThread::default()
         });
         model.upsert_thread(&WireThread {
             model: None,
@@ -205,6 +210,7 @@ impl WorkspaceModel {
             worktree: None,
             git: None,
             seed: None,
+            ..WireThread::default()
         });
         model.toggle_archived();
         model
@@ -238,6 +244,7 @@ impl WorkspaceModel {
             worktree: None,
             git: None,
             seed: None,
+            ..WireThread::default()
         });
         model.upsert_thread(&WireThread {
             model: None,
@@ -258,6 +265,7 @@ impl WorkspaceModel {
             worktree: None,
             git: None,
             seed: None,
+            ..WireThread::default()
         });
         model.upsert_thread(&WireThread {
             model: None,
@@ -276,6 +284,7 @@ impl WorkspaceModel {
             worktree: None,
             git: None,
             seed: None,
+            ..WireThread::default()
         });
         model.upsert_thread(&WireThread {
             model: None,
@@ -294,6 +303,7 @@ impl WorkspaceModel {
             worktree: None,
             git: None,
             seed: None,
+            ..WireThread::default()
         });
         model.set_now(now);
         model.select_thread(ThreadId::new(4));
@@ -314,6 +324,7 @@ impl WorkspaceModel {
             archived_at_ms: None,
             status: WireThreadStatus::NeedsApproval,
             approvals: vec![WireApproval {
+                asked_by: None,
                 request_id: "r1".into(),
                 tool: "Bash".into(),
                 subject: "cargo add gpui-component --features tree-sitter".into(),
@@ -331,6 +342,7 @@ impl WorkspaceModel {
             worktree: None,
             git: None,
             seed: None,
+            ..WireThread::default()
         });
         model.set_now(now);
         model.select_thread(ThreadId::new(4));
@@ -346,6 +358,7 @@ impl WorkspaceModel {
     pub fn fixture_with_queue(sending: bool, paused: bool) -> Self {
         let mut model = Self::fixture_with_turns();
         let queued = |id: u64, text: &str, sending| WireQueuedMessage {
+            origin: oneiric_protocol::WireMessageOrigin::User,
             message_id: id,
             text: text.into(),
             sending,
@@ -379,6 +392,7 @@ impl WorkspaceModel {
             worktree: None,
             git: None,
             seed: None,
+            ..WireThread::default()
         });
         model
     }
@@ -440,6 +454,7 @@ mod conversation {
     ) -> WireTurn {
         WireTurn {
             header: WireTurnHeader {
+                origin: oneiric_protocol::WireMessageOrigin::User,
                 turn: number,
                 prompt: prompt.map(str::to_owned),
                 started_at_ms,
@@ -527,6 +542,7 @@ mod conversation {
 
     pub(super) fn answered(subject: &str, outcome: WireApprovalOutcome) -> WireEntry {
         WireEntry::Approval {
+            asked_by: None,
             request_id: "r0".into(),
             tool: "Bash".into(),
             subject: subject.into(),
@@ -592,6 +608,7 @@ mod conversation {
         [
             WireEntry::Tool(hidden),
             WireEntry::Approval {
+                asked_by: None,
                 request_id: request_id.into(),
                 tool: tool.into(),
                 subject: String::new(),
@@ -622,6 +639,7 @@ mod conversation {
         now: u64,
     ) -> WireApproval {
         WireApproval {
+            asked_by: None,
             request_id: request_id.into(),
             tool: tool.into(),
             subject: String::new(),
@@ -876,6 +894,7 @@ impl WorkspaceModel {
             "conversation-approval" => {
                 status = WireThreadStatus::NeedsApproval;
                 approvals.push(WireApproval {
+                    asked_by: None,
                     request_id: "r1".into(),
                     tool: "Bash".into(),
                     subject: "pnpm add ioredis".into(),
@@ -904,6 +923,7 @@ impl WorkspaceModel {
                             "The limiter now talks to Redis. It needs the `ioredis` client, which isn't installed yet.",
                         ),
                         WireEntry::Approval {
+                            asked_by: None,
                             request_id: "r1".into(),
                             tool: "Bash".into(),
                             subject: "pnpm add ioredis".into(),
@@ -918,6 +938,7 @@ impl WorkspaceModel {
             "conversation-always-edit" => {
                 status = WireThreadStatus::NeedsApproval;
                 approvals.push(WireApproval {
+                    asked_by: None,
                     request_id: "r1".into(),
                     tool: "Edit".into(),
                     subject: "src/server/middleware/rateLimit.ts".into(),
@@ -937,6 +958,7 @@ impl WorkspaceModel {
                         tool(Kind::Read, "src/server/middleware/rateLimit.ts", ok, None),
                         text("I'll swap the in-memory counter for a Redis one."),
                         WireEntry::Approval {
+                            asked_by: None,
                             request_id: "r1".into(),
                             tool: "Edit".into(),
                             subject: "src/server/middleware/rateLimit.ts".into(),
@@ -954,6 +976,7 @@ impl WorkspaceModel {
                 permission_mode = Some(WirePermissionMode::AcceptEdits);
                 let allowed =
                     |id: &str, tool: &str, subject: &str, call: &str| WireEntry::Approval {
+                        asked_by: None,
                         request_id: id.into(),
                         tool: tool.into(),
                         subject: subject.into(),
@@ -1046,11 +1069,13 @@ impl WorkspaceModel {
                 status = WireThreadStatus::Running;
                 queue = vec![
                     WireQueuedMessage {
+                        origin: oneiric_protocol::WireMessageOrigin::User,
                         message_id: 1,
                         text: "Also add a test for a burst of 20 requests".into(),
                         sending: false,
                     },
                     WireQueuedMessage {
+                        origin: oneiric_protocol::WireMessageOrigin::User,
                         message_id: 2,
                         text: "Use the same key format for /api/reports".into(),
                         sending: false,
@@ -1401,6 +1426,7 @@ impl WorkspaceModel {
             worktree: None,
             git: None,
             seed: None,
+            ..WireThread::default()
         });
         model.set_now(now);
         model.select_thread(thread_id);

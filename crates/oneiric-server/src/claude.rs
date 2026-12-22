@@ -270,6 +270,12 @@ impl Executor for ClaudeExecutor {
                 Box::pin(async { None })
             }
             Effect::StopTurn { thread_id, turn } => self.stop_turn(*thread_id, *turn),
+            // Nothing asks for it yet, and a process cannot be asked: the
+            // task runs on, and the turn is left alone.
+            Effect::StopTask { thread_id, task_id } => {
+                tracing::warn!(thread = %thread_id, %task_id, "stopping one task is not supported yet");
+                Box::pin(async { None })
+            }
             Effect::EndRun { thread_id } => self.end_run(*thread_id),
             // Not a turn: the daemon's executor runs it.
             Effect::CreateWorktree { .. }
@@ -872,6 +878,7 @@ impl Owner {
                     thread_id: self.thread_id,
                     turn,
                     request: ApprovalRequest {
+                        asked_by: None,
                         request_id: approval.request_id.clone(),
                         tool: approval.tool,
                         subject: approval.subject,
@@ -1279,7 +1286,10 @@ mod tests {
             .unwrap();
         assert!(!executor.inner.lock().is_empty());
         engine
-            .execute(Command::DeleteThread { thread_id })
+            .execute(Command::DeleteThread {
+                child_ids: Vec::new(),
+                thread_id,
+            })
             .await
             .unwrap();
         let stopped = async {

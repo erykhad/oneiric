@@ -1181,6 +1181,7 @@ mod tests {
 
     fn header(turn: u64, prompt: Option<&str>, ended: Option<WireTurnOutcome>) -> WireTurnHeader {
         WireTurnHeader {
+            origin: oneiric_protocol::WireMessageOrigin::User,
             turn,
             prompt: prompt.map(str::to_owned),
             started_at_ms: 10_000,
@@ -1457,6 +1458,7 @@ mod tests {
     #[test]
     fn a_call_allowed_always_says_so_on_its_row() {
         let approval = |id: &str, call: &str, outcome| WireEntry::Approval {
+            asked_by: None,
             request_id: id.into(),
             tool: "Bash".into(),
             subject: "pnpm add ioredis".into(),

@@ -8,8 +8,8 @@
 //! and is doing; this model keeps the list and changes it is sent, in
 //! order, and lays them out: running tasks first, in the order they
 //! started, then the finished ones, the latest first. A background
-//! command shows only its status: it does not open. What is open in a
-//! subagent's conversation is this window's own state.
+//! command or a workflow shows only its status: it does not open. What is
+//! open in a subagent's conversation is this window's own state.
 //!
 //! A task names the tool call that started it, so that call's row in the
 //! conversation says how the task stands too ([`CallTasks`]), and a
@@ -33,6 +33,8 @@ pub const SUBAGENTS_LABEL: &str = "Subagents";
 pub const EMPTY_LABEL: &str = "No subagents in this thread yet";
 /// The open subagent's back button.
 pub const BACK_LABEL: &str = "Back to subagents";
+/// What a workflow is called on its rows.
+const WORKFLOW: &str = "workflow";
 /// Over what the subagent was asked.
 pub const ASKED_LABEL: &str = "Claude asked";
 
@@ -58,7 +60,7 @@ pub struct TaskRow {
     pub state: TaskRowState,
     /// The line under the title, its parts in their tones.
     pub meta: Vec<(String, Option<Tone>)>,
-    /// A subagent opens to its conversation; a command does not.
+    /// A subagent opens to its conversation; no other task does.
     pub opens: bool,
 }
 
@@ -112,7 +114,7 @@ pub(super) struct CallTask {
     pub(super) state: ToolState,
     /// The row's last words, in their tone.
     pub(super) meta: Option<(String, Option<Tone>)>,
-    /// A subagent opens in the pane; a command does not.
+    /// A subagent opens in the pane; nothing else does.
     pub(super) subagent: Option<SubagentLink>,
 }
 
@@ -151,10 +153,11 @@ impl CallTasks<'_> {
         if state == ToolState::Failed {
             parts.push("failed".to_owned());
         }
-        if command {
-            parts.push("background".to_owned());
-        } else if !running {
-            parts.push(tool_uses(task.tool_uses));
+        match task.kind {
+            WireTaskKind::Command => parts.push("background".to_owned()),
+            WireTaskKind::Workflow => parts.push(WORKFLOW.to_owned()),
+            WireTaskKind::Subagent if running => {}
+            WireTaskKind::Subagent => parts.push(tool_uses(task.tool_uses)),
         }
         if running || task.status.is_some() {
             parts.extend(duration(task, now_ms));
@@ -162,7 +165,7 @@ impl CallTasks<'_> {
         Some(CallTask {
             state,
             meta: (!parts.is_empty()).then(|| (parts.join(" · "), state.tone())),
-            subagent: (!command).then(|| SubagentLink {
+            subagent: (task.kind == WireTaskKind::Subagent).then(|| SubagentLink {
                 task_id: task.task_id.clone(),
                 shown: self.shown == Some(task.task_id.as_str()),
             }),
@@ -303,7 +306,7 @@ impl SubagentsModel {
     }
 
     /// Open subagent `task_id`: its conversation is asked for
-    /// ([`Self::opened`]). A command, or a task the list does not have,
+    /// ([`Self::opened`]). Any other task, or one the list does not have,
     /// does not open; the one open already keeps its conversation.
     pub fn open(&mut self, task_id: &str) {
         if self
@@ -494,20 +497,16 @@ fn task_row(task: &WireTask, now_ms: u64, utc_offset_ms: i64) -> TaskRow {
     match task.status {
         // What it is and does, then how long it has run.
         None => {
-            if command {
-                meta.push(("background command".to_owned(), None));
-            } else {
-                meta.extend(task.agent_type.clone().map(|t| (t, None)));
-                meta.extend(task.activity.as_ref().map(|activity| {
-                    (
-                        format!(
-                            "{} {}",
-                            running_verb(activity.tool_kind, &activity.tool),
-                            activity.target
-                        ),
-                        None,
-                    )
-                }));
+            match task.kind {
+                WireTaskKind::Command => meta.push(("background command".to_owned(), None)),
+                WireTaskKind::Workflow => meta.push((WORKFLOW.to_owned(), None)),
+                WireTaskKind::Subagent => {
+                    meta.extend(task.agent_type.clone().map(|t| (t, None)));
+                    meta.extend(task.activity.as_ref().map(|activity| {
+                        let verb = running_verb(activity.tool_kind, &activity.tool);
+                        (format!("{verb} {}", activity.target), None)
+                    }));
+                }
             }
             meta.extend(duration(task, now_ms).map(|d| (d, Some(Tone::Accent))));
         }
@@ -516,10 +515,10 @@ fn task_row(task: &WireTask, now_ms: u64, utc_offset_ms: i64) -> TaskRow {
         Some(_) => {
             meta.push(status_word(task));
             meta.push((
-                if command {
-                    "background".to_owned()
-                } else {
-                    tool_uses(task.tool_uses)
+                match task.kind {
+                    WireTaskKind::Command => "background".to_owned(),
+                    WireTaskKind::Workflow => WORKFLOW.to_owned(),
+                    WireTaskKind::Subagent => tool_uses(task.tool_uses),
                 },
                 None,
             ));
@@ -536,7 +535,7 @@ fn task_row(task: &WireTask, now_ms: u64, utc_offset_ms: i64) -> TaskRow {
         code: command,
         state,
         meta,
-        opens: !command,
+        opens: task.kind == WireTaskKind::Subagent,
     }
 }
 
@@ -608,6 +607,8 @@ fn running_verb(kind: WireToolKind, tool: &str) -> String {
 pub fn fixture_tasks(now_ms: u64) -> Vec<WireTask> {
     use oneiric_protocol::transcript::WireTaskActivity;
     let task = |task_id: &str, description: &str, kind: WireTaskKind| WireTask {
+        model: None,
+        workflow_name: None,
         task_id: task_id.into(),
         kind,
         tool_call: Some(format!("toolu-{description}")),
@@ -928,6 +929,50 @@ mod tests {
         let stopped = call_row(tasks, call_of("e2e", Some(WireToolStatus::Succeeded)));
         assert_eq!(stopped.state, ToolState::Stopped);
         assert_eq!(stopped.meta, Some(("background · 1m 35s".into(), None)));
+    }
+
+    #[test]
+    fn a_workflow_opens_nothing_and_counts_no_tool_uses() {
+        let mut model = shown();
+        let workflow = |status| WireTask {
+            kind: WireTaskKind::Workflow,
+            agent_type: None,
+            background: true,
+            tool_uses: 0,
+            duration_ms: Some(18_000),
+            ended_at_ms: Some(NOW),
+            started_at_ms: Some(NOW - 18_000),
+            status,
+            ..fixture_tasks(NOW)
+                .into_iter()
+                .find(|t| t.task_id == "export")
+                .unwrap()
+        };
+        let call = call_of("export", Some(WireToolStatus::Succeeded));
+        for (seq, status, state, listed) in [
+            (11, None, ToolState::Running, vec!["workflow", "18s"]),
+            (
+                12,
+                Some(WireTaskStatus::Completed),
+                ToolState::Done,
+                vec!["Done", "workflow", "18s"],
+            ),
+        ] {
+            model.task_changed(THREAD, seq, workflow(status));
+            let row = call_row(model.call_tasks(false), call.clone());
+            assert_eq!((row.state, row.opens, row.subagent), (state, false, None));
+            assert_eq!(row.meta.unwrap().0, "workflow · 18s");
+            let task = model
+                .rows(NOW)
+                .into_iter()
+                .find_map(|row| match row {
+                    PaneRow::Task(task) if task.task_id == "export" => Some(task),
+                    _ => None,
+                })
+                .unwrap();
+            let meta: Vec<_> = task.meta.iter().map(|(text, _)| text.as_str()).collect();
+            assert_eq!((task.opens, meta), (false, listed));
+        }
     }
 
     #[test]

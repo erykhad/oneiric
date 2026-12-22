@@ -1769,7 +1769,10 @@ impl WorkspaceModel {
                 project_id,
                 thread_ids: prompt.thread_ids.clone(),
             },
-            Target::Thread(thread_id) => WireCommand::DeleteThread { thread_id },
+            Target::Thread(thread_id) => WireCommand::DeleteThread {
+                thread_id,
+                child_ids: Vec::new(),
+            },
         };
         self.submit(Pending::Delete, command)
     }
@@ -2305,6 +2308,7 @@ mod tests {
             worktree: None,
             git: None,
             seed: None,
+            ..WireThread::default()
         }
     }
 
@@ -3446,6 +3450,7 @@ mod tests {
         model.select_thread(ThreadId::new(1));
         let failed = WireTurn {
             header: WireTurnHeader {
+                origin: oneiric_protocol::WireMessageOrigin::User,
                 turn: 1,
                 prompt: Some("fix it".into()),
                 started_at_ms: 0,
@@ -3630,6 +3635,7 @@ mod tests {
     fn with_queue(sending: bool) -> WorkspaceModel {
         let mut model = WorkspaceModel::fixture(0);
         let queued = |id: u64, text: &str, sending| WireQueuedMessage {
+            origin: oneiric_protocol::WireMessageOrigin::User,
             message_id: id,
             text: text.into(),
             sending,
@@ -3921,6 +3927,7 @@ mod tests {
 
     fn bash(id: &str, command: &str) -> WireApproval {
         WireApproval {
+            asked_by: None,
             request_id: id.into(),
             tool: "Bash".into(),
             subject: command.into(),
@@ -5236,6 +5243,7 @@ mod tests {
         assert_eq!(
             command,
             WireCommand::DeleteThread {
+                child_ids: Vec::new(),
                 thread_id: ThreadId::new(2)
             }
         );

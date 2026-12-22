@@ -11,8 +11,8 @@
 use std::collections::HashMap;
 
 use oneiric_core::{
-    Changed, Entry, Event, TaskNames, ThreadId, Timestamp, TurnEnding, TurnTranscript, fold_turns,
-    turn_of,
+    Changed, Entry, Event, MessageOrigin, TaskNames, ThreadId, Timestamp, TurnEnding,
+    TurnTranscript, fold_turns, turn_of,
 };
 use oneiric_store::{Store, StoreError, StoredEvent};
 use tokio::sync::broadcast;
@@ -46,6 +46,7 @@ pub struct TranscriptPage {
 pub struct TurnHeader {
     pub turn: u64,
     pub prompt: Option<String>,
+    pub origin: MessageOrigin,
     pub started_at: Timestamp,
     pub stop_requested: bool,
     pub ending: Option<TurnEnding>,
@@ -56,6 +57,7 @@ impl From<&TurnTranscript> for TurnHeader {
         Self {
             turn: turn.turn,
             prompt: turn.prompt.clone(),
+            origin: turn.origin.clone(),
             started_at: turn.started_at,
             stop_requested: turn.stop_requested,
             ending: turn.ending.clone(),
@@ -160,7 +162,10 @@ impl Transcripts {
         let Some(turn) = turn_of(event) else { return };
         let changed = match event {
             Event::TurnStarted {
-                text, started_at, ..
+                text,
+                origin,
+                started_at,
+                ..
             } => {
                 let tasks = self
                     .live
@@ -168,7 +173,7 @@ impl Transcripts {
                     .map(|live| live.tasks)
                     .unwrap_or_default();
                 let mut live = Live {
-                    turn: TurnTranscript::started(turn, text.clone(), *started_at),
+                    turn: TurnTranscript::started(turn, text.clone(), origin.clone(), *started_at),
                     tasks,
                 };
                 live.tasks.learn(event);
@@ -277,6 +282,7 @@ mod tests {
 
     fn started(turn: u64) -> Event {
         Event::TurnStarted {
+            origin: MessageOrigin::User,
             thread_id: THREAD,
             turn,
             text: Some(format!("message {turn}")),
@@ -306,6 +312,7 @@ mod tests {
     fn store_with(turns: u64) -> Store {
         let mut store = Store::open_in_memory().unwrap();
         let mut events = vec![Event::ThreadCreated {
+            parent: None,
             thread_id: THREAD,
             project_id: None,
             title: "t".into(),

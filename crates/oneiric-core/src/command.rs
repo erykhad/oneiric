@@ -155,8 +155,12 @@ pub enum Command {
         thread_ids: Vec<ThreadId>,
     },
     /// Delete a thread; its provider process, if one runs, is stopped.
+    /// `child_ids` are the threads started for it that the user was shown
+    /// when they confirmed it. Nothing starts one yet, so nothing is
+    /// checked.
     DeleteThread {
         thread_id: ThreadId,
+        child_ids: Vec<ThreadId>,
     },
     /// Send `text` to the thread's provider, starting a turn, or, while a
     /// turn runs, queue it to be sent when the turn completes. Either way

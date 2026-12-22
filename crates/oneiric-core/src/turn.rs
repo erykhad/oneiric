@@ -4,7 +4,26 @@
 //! provider's final reply and what it used ([`TurnUsage`]). What the
 //! provider streams in between is not kept.
 
-use crate::{PendingApproval, ProjectRoot, Timestamp};
+use crate::{PendingApproval, ProjectRoot, ThreadId, Timestamp};
+
+/// Who a message is from.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum MessageOrigin {
+    #[default]
+    User,
+    /// The daemon wrote it: what a review is asked.
+    Brief,
+    /// A review's findings. `title` is the review's when it reported, so
+    /// the transcript still names it after a rename or a delete.
+    Review { thread_id: ThreadId, title: String },
+}
+
+/// A message a turn was started with, to send again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sent {
+    pub text: String,
+    pub origin: MessageOrigin,
+}
 
 /// How a turn ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,9 +83,11 @@ pub enum ThreadStatus {
 pub struct CurrentTurn {
     /// Its number in the thread, from 1.
     pub turn: u64,
-    /// The user's message, or `None` for a turn the provider began
+    /// The message it was sent, or `None` for a turn the provider began
     /// itself.
     pub text: Option<String>,
+    /// Who the message is from ([`MessageOrigin::User`] with none).
+    pub origin: MessageOrigin,
     pub started_at: Timestamp,
     /// While it waits for a usage limit: when the limit resets, if known.
     pub waiting: Option<Option<Timestamp>>,
@@ -87,6 +108,7 @@ pub struct QueuedMessage {
     pub id: u64,
     /// The message, as typed.
     pub text: String,
+    pub origin: MessageOrigin,
     /// The user asked to send it now: the running turn is being
     /// interrupted, and it goes as soon as that turn ends.
     pub sending: bool,

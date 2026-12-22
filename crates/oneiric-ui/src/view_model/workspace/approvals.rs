@@ -119,6 +119,7 @@ mod tests {
 
     fn approval(id: &str, subject: &str, description: Option<&str>) -> WireApproval {
         WireApproval {
+            asked_by: None,
             request_id: id.into(),
             tool: "Bash".into(),
             subject: subject.into(),

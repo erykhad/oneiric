@@ -22,12 +22,30 @@ pub struct ApprovalRequest {
     /// The tool call it asks about (the provider's id for it), if the
     /// provider says: a question's or a plan's card stands for its call.
     pub tool_call: Option<String>,
+    /// The subagent that asks; `None` when the thread's own agent does.
+    pub asked_by: Option<Asker>,
     /// What kind of answer it wants.
     pub kind: RequestKind,
     /// What allowing it always would grant, if the provider suggests a
     /// grant it can keep (a tool call only); then the request also takes
     /// [`ApprovalDecision::AllowAlways`].
     pub always: Option<AlwaysAllow>,
+}
+
+/// The subagent a request comes from. The adapter resolves its name as it
+/// asks, so the request says who asked wherever it is shown. One it does
+/// not know has only its id: a subagent asks, and nothing says which.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Asker {
+    /// The provider's id for it: its task's ([`crate::Task::task_id`]),
+    /// unless it is a workflow's agent, which is no task.
+    pub agent_id: String,
+    /// Its type (`general-purpose`).
+    pub agent_type: Option<String>,
+    /// What it was started to do; for a workflow's agent, its label.
+    pub description: Option<String>,
+    /// The name of the workflow that started it, if one did.
+    pub workflow: Option<String>,
 }
 
 /// What "always allow" grants, as the provider suggests it. The provider

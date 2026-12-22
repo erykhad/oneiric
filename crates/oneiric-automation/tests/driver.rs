@@ -197,6 +197,7 @@ async fn a_fresh_frame_shows_changes_made_since_the_last_paint(cx: &mut TestAppC
                 worktree: None,
                 git: None,
                 seed: None,
+                ..oneiric_protocol::WireThread::default()
             };
             view.upsert_thread(&thread, window, cx);
         });

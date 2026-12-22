@@ -476,6 +476,7 @@ async fn a_tool_call_waits_for_approval_and_once_allowed_the_turn_finishes() {
     assert_eq!(
         row.approvals,
         [WireApproval {
+            asked_by: None,
             request_id: WRITE_REQUEST.into(),
             tool: "Write".into(),
             subject: "<project>\\hello.txt".into(),
@@ -975,7 +976,10 @@ async fn deleting_a_running_thread_stops_its_claude() {
     let id = create_thread(&mut client).await;
     send(&mut client, message(id, SLEEP)).await;
     until_status(&mut client, id, WireThreadStatus::Running).await;
-    let delete = WireCommand::DeleteThread { thread_id: id };
+    let delete = WireCommand::DeleteThread {
+        child_ids: Vec::new(),
+        thread_id: id,
+    };
     assert_eq!(send(&mut client, delete).await, Reply::Accepted);
     let removed = async {
         loop {

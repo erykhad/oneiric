@@ -5,9 +5,9 @@
 
 use crate::{
     AlwaysAllow, ApprovalDecision, ApprovalOutcome, ApprovalRequest, Command, CurrentTurn, Effect,
-    Event, GitAction, GitRun, PermissionMode, ProjectId, ProjectRoot, QueuedMessage, RequestKind,
-    SetupFailure, State, Thread, ThreadId, Timestamp, TurnOutcome, TurnPoint, WorkingFolder,
-    Worktree, WorktreeStart, WorktreeState,
+    Event, GitAction, GitRun, MessageOrigin, PermissionMode, ProjectId, ProjectRoot, QueuedMessage,
+    RequestKind, SetupFailure, State, Thread, ThreadId, Timestamp, TurnOutcome, TurnPoint,
+    WorkingFolder, Worktree, WorktreeStart, WorktreeState,
 };
 
 /// How long after a usage limit's reset a turn that was waiting for it
@@ -95,6 +95,14 @@ pub enum DecideError {
 pub struct Decision {
     pub events: Vec<Event>,
     pub effects: Vec<Effect>,
+}
+
+impl Decision {
+    /// Commit what `next` commits too, after this.
+    fn extend(&mut self, next: Decision) {
+        self.events.extend(next.events);
+        self.effects.extend(next.effects);
+    }
 }
 
 impl From<Vec<Event>> for Decision {
@@ -233,6 +241,7 @@ fn decide_command(
                 project_id: *project_id,
                 title,
                 created_at: ctx.now,
+                parent: None,
             }]);
             decision.events.extend(model_chosen(thread_id, model));
             if let Some(issue) = issue {
@@ -271,6 +280,7 @@ fn decide_command(
                     project_id: Some(*project_id),
                     title,
                     created_at: ctx.now,
+                    parent: None,
                 },
                 Event::WorktreeRequested {
                     thread_id,
@@ -447,7 +457,7 @@ fn decide_command(
             project_id,
             thread_ids,
         } => delete_project(state, *project_id, thread_ids),
-        Command::DeleteThread { thread_id } => {
+        Command::DeleteThread { thread_id, .. } => {
             // A retry of a delete that went through changes nothing.
             if state.thread_deleted(*thread_id) {
                 return Ok(Decision::default());
@@ -460,7 +470,9 @@ fn decide_command(
                 effects: deleted_effects(state, thread).collect(),
             })
         }
-        Command::SendMessage { thread_id, text } => send_message(state, *thread_id, text, ctx),
+        Command::SendMessage { thread_id, text } => {
+            send_message(state, *thread_id, text, &MessageOrigin::User, ctx)
+        }
         Command::EditQueuedMessage {
             thread_id,
             message_id,
@@ -572,14 +584,14 @@ fn decide_command(
             end_git_action(state, *thread_id, failure.as_deref(), ctx)
         }
         Command::RetryTurn { thread_id, turn } => {
-            let text = existing_thread(state, *thread_id)?
+            let sent = existing_thread(state, *thread_id)?
                 .retryable
                 .get(turn)
                 .ok_or(DecideError::NotRetryable {
                     thread_id: *thread_id,
                     turn: *turn,
                 })?;
-            let mut decision = send_message(state, *thread_id, text, ctx)?;
+            let mut decision = send_message(state, *thread_id, &sent.text, &sent.origin, ctx)?;
             decision.events.insert(
                 0,
                 Event::TurnRetried {
@@ -668,6 +680,7 @@ fn decide_command(
                 thread_id: *thread_id,
                 turn: thread.turns + 1,
                 text: None,
+                origin: MessageOrigin::User,
                 started_at: ctx.now,
             })
             .into())
@@ -854,12 +867,13 @@ fn decide_command(
     }
 }
 
-/// Send `text` to the thread: start its next turn with it, or, while a
-/// turn runs, queue it.
+/// Send `text`, from `origin`, to the thread: start its next turn with it,
+/// or, while a turn runs, queue it.
 fn send_message(
     state: &State,
     thread_id: ThreadId,
     text: &str,
+    origin: &MessageOrigin,
     ctx: DecideContext,
 ) -> Result<Decision, DecideError> {
     let thread = existing_thread(state, thread_id)?;
@@ -887,10 +901,11 @@ fn send_message(
             thread_id,
             message_id: thread.queued + 1,
             text: text.to_owned(),
+            origin: origin.clone(),
         }]
         .into());
     }
-    Ok(start_turn(state, thread, text, ctx))
+    Ok(start_turn(state, thread, text, origin, ctx))
 }
 
 /// Send queued message `message_id` now: at once if no turn runs; else
@@ -924,15 +939,12 @@ fn send_queued_now(
         if git_running(thread) {
             return Err(DecideError::GitActionRunning(thread_id));
         }
-        let mut decision = start_turn(state, thread, &message.text, ctx);
-        decision.events.insert(
-            0,
-            Event::QueuedMessageSent {
-                thread_id,
-                message_id,
-            },
-        );
-        return Ok(decision);
+        return Ok(send_queued(
+            thread,
+            message,
+            working_folder(state, thread),
+            ctx,
+        ));
     };
     let mut events = vec![Event::QueuedMessageSteered {
         thread_id,
@@ -980,14 +992,13 @@ fn end_turn(
         return decision;
     }
     if let Some(message) = next {
-        decision.events.push(Event::QueuedMessageSent {
-            thread_id: thread.id,
-            message_id: message.id,
-        });
         // Ending a turn changes nothing the next one is started from.
-        let started = start_turn(state, thread, &message.text, ctx);
-        decision.events.extend(started.events);
-        decision.effects.extend(started.effects);
+        decision.extend(send_queued(
+            thread,
+            message,
+            working_folder(state, thread),
+            ctx,
+        ));
     }
     decision
 }
@@ -1137,13 +1148,12 @@ fn end_git_action(
     if let Some(message) =
         next.filter(|_| thread.turn.is_none() && !thread.reading_issue && !hidden(state, thread))
     {
-        decision.events.push(Event::QueuedMessageSent {
-            thread_id,
-            message_id: message.id,
-        });
-        let started = start_turn(state, thread, &message.text, ctx);
-        decision.events.extend(started.events);
-        decision.effects.extend(started.effects);
+        decision.extend(send_queued(
+            thread,
+            message,
+            working_folder(state, thread),
+            ctx,
+        ));
     }
     Ok(decision)
 }
@@ -1193,18 +1203,8 @@ fn end_worktree_setup(
         .first()
         .filter(|_| !thread.queue_paused && failure.is_none());
     if let Some(message) = next.filter(|_| thread.turn.is_none() && !hidden(state, thread)) {
-        decision.events.push(Event::QueuedMessageSent {
-            thread_id,
-            message_id: message.id,
-        });
-        let started = start_turn_in(
-            thread,
-            &message.text,
-            WorkingFolder::Worktree(path.clone()),
-            ctx,
-        );
-        decision.events.extend(started.events);
-        decision.effects.extend(started.effects);
+        let folder = WorkingFolder::Worktree(path.clone());
+        decision.extend(send_queued(thread, message, folder, ctx));
     }
     Ok(decision)
 }
@@ -1312,17 +1312,16 @@ fn seed_first_message(
     }]);
     let next = thread.queue.first().filter(|_| !thread.queue_paused);
     if let Some(message) = next.filter(|_| !git_running(thread) && !hidden(state, thread)) {
-        decision.events.push(Event::QueuedMessageSent {
-            thread_id,
-            message_id: message.id,
-        });
         let seeded = Thread {
             seed: Some(text.to_owned()),
             ..thread.clone()
         };
-        let started = start_turn(state, &seeded, &message.text, ctx);
-        decision.events.extend(started.events);
-        decision.effects.extend(started.effects);
+        decision.extend(send_queued(
+            &seeded,
+            message,
+            working_folder(state, thread),
+            ctx,
+        ));
     }
     Ok(decision)
 }
@@ -1353,18 +1352,8 @@ fn skip_setup(state: &State, thread: &Thread, ctx: DecideContext) -> Decision {
     if let Some(message) =
         next.filter(|_| thread.turn.is_none() && !git_running(thread) && !hidden(state, thread))
     {
-        decision.events.push(Event::QueuedMessageSent {
-            thread_id,
-            message_id: message.id,
-        });
-        let started = start_turn_in(
-            thread,
-            &message.text,
-            WorkingFolder::Worktree(path.clone()),
-            ctx,
-        );
-        decision.events.extend(started.events);
-        decision.effects.extend(started.effects);
+        let folder = WorkingFolder::Worktree(path.clone());
+        decision.extend(send_queued(thread, message, folder, ctx));
     }
     decision
 }
@@ -1404,27 +1393,23 @@ fn record_worktree(
     }]);
     let next = thread.queue.first().filter(|_| !thread.queue_paused);
     if let Some(message) = next.filter(|_| thread.turn.is_none() && !hidden(state, thread)) {
-        decision.events.push(Event::QueuedMessageSent {
-            thread_id,
-            message_id: message.id,
-        });
-        let started = start_turn_in(
-            thread,
-            &message.text,
-            WorkingFolder::Worktree(path.to_owned()),
-            ctx,
-        );
-        decision.events.extend(started.events);
-        decision.effects.extend(started.effects);
+        let folder = WorkingFolder::Worktree(path.to_owned());
+        decision.extend(send_queued(thread, message, folder, ctx));
     }
     Ok(decision)
 }
 
-/// Start `thread`'s next turn with `text`, and ask for the effect that
-/// runs it on the provider: in the thread's working folder, resuming its
-/// provider session if it has one.
-fn start_turn(state: &State, thread: &Thread, text: &str, ctx: DecideContext) -> Decision {
-    start_turn_in(thread, text, working_folder(state, thread), ctx)
+/// Start `thread`'s next turn with `text` from `origin`, and ask for the
+/// effect that runs it on the provider: in the thread's working folder,
+/// resuming its provider session if it has one.
+fn start_turn(
+    state: &State,
+    thread: &Thread,
+    text: &str,
+    origin: &MessageOrigin,
+    ctx: DecideContext,
+) -> Decision {
+    start_turn_in(thread, text, origin, working_folder(state, thread), ctx)
 }
 
 /// [`start_turn`] in `folder`. The thread's first turn carries its seed
@@ -1432,6 +1417,7 @@ fn start_turn(state: &State, thread: &Thread, text: &str, ctx: DecideContext) ->
 fn start_turn_in(
     thread: &Thread,
     text: &str,
+    origin: &MessageOrigin,
     folder: WorkingFolder,
     ctx: DecideContext,
 ) -> Decision {
@@ -1450,6 +1436,7 @@ fn start_turn_in(
             thread_id,
             turn,
             text: Some(text.to_owned()),
+            origin: origin.clone(),
             started_at: ctx.now,
         }],
         effects: vec![Effect::RunTurn {
@@ -1463,6 +1450,28 @@ fn start_turn_in(
             model: thread.model.clone(),
         }],
     }
+}
+
+/// Take `message` out of `thread`'s queue and start the thread's next turn
+/// with it, in `folder`: what every way a queued message goes comes to.
+fn send_queued(
+    thread: &Thread,
+    message: &QueuedMessage,
+    folder: WorkingFolder,
+    ctx: DecideContext,
+) -> Decision {
+    let mut decision = Decision::from(vec![Event::QueuedMessageSent {
+        thread_id: thread.id,
+        message_id: message.id,
+    }]);
+    decision.extend(start_turn_in(
+        thread,
+        &message.text,
+        &message.origin,
+        folder,
+        ctx,
+    ));
+    decision
 }
 
 /// Thread `thread`'s queued message `message_id`, if it is queued.
@@ -1873,6 +1882,7 @@ mod tests {
         assert_eq!(
             events,
             vec![Event::ThreadCreated {
+                parent: None,
                 thread_id: ThreadId::new(7),
                 project_id: None,
                 title: "Fix login".into(),
@@ -2271,6 +2281,7 @@ mod tests {
 
     fn delete_thread(id: u64) -> Command {
         Command::DeleteThread {
+            child_ids: Vec::new(),
             thread_id: ThreadId::new(id),
         }
     }
@@ -2489,6 +2500,7 @@ mod tests {
             decision,
             Decision {
                 events: vec![Event::TurnStarted {
+                    origin: MessageOrigin::User,
                     thread_id: ThreadId::new(1),
                     turn: 1,
                     text: Some("  hello\n".into()),
@@ -2617,6 +2629,7 @@ mod tests {
         assert_eq!(
             decide(&state, &send(1, " next\n"), ctx(4)),
             Ok(Decision::from(vec![Event::MessageQueued {
+                origin: MessageOrigin::User,
                 thread_id: ThreadId::new(1),
                 message_id: 1,
                 text: " next\n".into(),
@@ -2650,6 +2663,7 @@ mod tests {
                         message_id: 1,
                     },
                     Event::TurnStarted {
+                        origin: MessageOrigin::User,
                         thread_id: ThreadId::new(1),
                         turn: 2,
                         text: Some("a".into()),
@@ -2772,6 +2786,7 @@ mod tests {
                     message_id: 2,
                 },
                 Event::TurnStarted {
+                    origin: MessageOrigin::User,
                     thread_id: ThreadId::new(1),
                     turn: 2,
                     text: Some("b".into()),
@@ -3023,7 +3038,7 @@ mod tests {
             task_id: "k1".into(),
             tool_id: None,
             description: "Count".into(),
-            agent: true,
+            kind: crate::TaskKind::Subagent,
             background: false,
             agent_type: None,
             prompt: None,
@@ -3118,6 +3133,7 @@ mod tests {
         assert_eq!(
             events_of(&state, &start, ctx_at(4)).unwrap(),
             vec![Event::TurnStarted {
+                origin: MessageOrigin::User,
                 thread_id: ThreadId::new(1),
                 turn: 1,
                 text: None,
@@ -3159,6 +3175,7 @@ mod tests {
 
     fn request(id: &str) -> crate::ApprovalRequest {
         crate::ApprovalRequest {
+            asked_by: None,
             request_id: id.into(),
             tool: "Edit".into(),
             subject: "src/lib.rs".into(),
@@ -3403,6 +3420,7 @@ mod tests {
                     message_id: 1,
                 },
                 Event::TurnStarted {
+                    origin: MessageOrigin::User,
                     thread_id: ThreadId::new(1),
                     turn: 2,
                     text: Some("instead".into()),
@@ -4065,6 +4083,7 @@ mod tests {
                 events: vec![
                     Event::TurnRetried { thread_id, turn: 1 },
                     Event::TurnStarted {
+                        origin: MessageOrigin::User,
                         thread_id,
                         turn: 2,
                         text: Some("fix it\n".into()),
@@ -4089,6 +4108,40 @@ mod tests {
             decide(&state, &retry(1), ctx_at(6)),
             Err(DecideError::NotRetryable { thread_id, turn: 1 })
         );
+    }
+
+    /// A message that is not the user's stays so: from the queue to the
+    /// turn it starts, in the transcript, and when that turn is retried.
+    #[test]
+    fn a_message_keeps_its_origin_from_the_queue_to_a_retry() {
+        let thread_id = ThreadId::new(1);
+        let origin = MessageOrigin::Review {
+            thread_id: ThreadId::new(2),
+            title: "Review: Add export".into(),
+        };
+        let mut state = then(thread_in_no_project(), &send(1, "add export"), 3);
+        state.apply(&Event::MessageQueued {
+            thread_id,
+            message_id: 1,
+            text: "It drops the header.".into(),
+            origin: origin.clone(),
+        });
+        let started = |decision: &Decision| {
+            let transcript = fold_turns(&decision.events);
+            let turn = transcript.last().unwrap();
+            (turn.turn, turn.prompt.clone(), turn.origin.clone())
+        };
+        let findings = Some("It drops the header.".to_owned());
+
+        let completed = decide(&state, &end(1, TurnOutcome::Completed), ctx_at(4)).unwrap();
+        assert_eq!(started(&completed), (2, findings.clone(), origin.clone()));
+        let failed = TurnOutcome::Failed {
+            message: "boom".into(),
+        };
+        let state = then(state, &end(1, TurnOutcome::Completed), 4);
+        let state = then(state, &end(2, failed), 5);
+        let retried = decide(&state, &retry(2), ctx_at(6)).unwrap();
+        assert_eq!(started(&retried), (3, findings, origin));
     }
 
     /// A turn the daemon's stop cut off offers Retry; one the user
@@ -4153,6 +4206,7 @@ mod tests {
             Ok(vec![
                 Event::TurnRetried { thread_id, turn: 1 },
                 Event::MessageQueued {
+                    origin: MessageOrigin::User,
                     thread_id,
                     message_id: 1,
                     text: "a".into(),
@@ -4594,6 +4648,7 @@ mod tests {
             Decision {
                 events: vec![
                     Event::ThreadCreated {
+                        parent: None,
                         thread_id: ThreadId::new(2),
                         project_id: Some(ProjectId::new(1)),
                         title: "t".into(),
@@ -4676,6 +4731,7 @@ mod tests {
         assert_eq!(
             events_of(&state, &send(2, "hi"), ctx(3)),
             Ok(vec![Event::MessageQueued {
+                origin: MessageOrigin::User,
                 thread_id: ThreadId::new(2),
                 message_id: 1,
                 text: "hi".into(),
@@ -4697,6 +4753,7 @@ mod tests {
                         message_id: 1,
                     },
                     Event::TurnStarted {
+                        origin: MessageOrigin::User,
                         thread_id: ThreadId::new(2),
                         turn: 1,
                         text: Some("hi".into()),
@@ -5731,6 +5788,7 @@ mod tests {
         let deleted = decide(
             &state,
             &Command::DeleteThread {
+                child_ids: Vec::new(),
                 thread_id: ThreadId::new(2),
             },
             ctx(5),
@@ -5845,6 +5903,7 @@ mod tests {
         assert_eq!(
             decide(&state, &send(2, "next"), ctx(4)).unwrap().events,
             [Event::MessageQueued {
+                origin: MessageOrigin::User,
                 thread_id: ThreadId::new(2),
                 message_id: 1,
                 text: "next".into(),
@@ -6156,6 +6215,7 @@ mod tests {
         let decision = decide(&state, &record_worktree(2, &path), ctx_at(9)).unwrap();
         assert!(
             decision.events.contains(&Event::TurnStarted {
+                origin: MessageOrigin::User,
                 thread_id: ThreadId::new(2),
                 turn: 1,
                 text: Some("Issue #418\n\nfix it".into()),

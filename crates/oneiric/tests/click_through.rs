@@ -52,6 +52,7 @@ fn clicking_new_thread_creates_the_thread_in_the_daemon(cx: &mut TestAppContext)
             worktree: None,
             git: None,
             seed: None,
+            ..WireThread::default()
         }]
     );
 }

@@ -5,8 +5,8 @@
 use std::collections::BTreeMap;
 
 use crate::{
-    CurrentTurn, Event, GitRun, PendingApproval, PermissionMode, ProjectId, ProjectRoot,
-    QueuedMessage, StartFrom, ThreadId, ThreadStatus, Timestamp, TurnOutcome,
+    CurrentTurn, Event, GitRun, Parent, PendingApproval, PermissionMode, ProjectId, ProjectRoot,
+    QueuedMessage, Sent, StartFrom, ThreadId, ThreadStatus, Timestamp, TurnOutcome,
 };
 
 /// Projection of all projects and threads, rebuilt by folding events.
@@ -125,7 +125,7 @@ pub struct Thread {
     /// sends again: each one that failed, or that the daemon's stop cut
     /// off (an interruption the user did not ask for), until it is
     /// retried. A turn the provider began itself has no message to send.
-    pub retryable: BTreeMap<u64, String>,
+    pub retryable: BTreeMap<u64, Sent>,
     /// Its own git worktree, if it asked for one.
     pub worktree: Option<Worktree>,
     /// The git action it runs, or the last one it ran (ADR 0017).
@@ -136,6 +136,11 @@ pub struct Thread {
     /// Whether the issue it starts from is still being read into its
     /// `seed`; its messages wait meanwhile.
     pub reading_issue: bool,
+    /// The thread it was started for, if it is a child thread.
+    pub parent: Option<Parent>,
+    /// Whether, as a review, it has sent its findings to its parent: it
+    /// does once.
+    pub reported: bool,
 }
 
 impl Thread {
@@ -234,6 +239,7 @@ impl State {
                 project_id,
                 title,
                 created_at,
+                parent,
             } => {
                 self.newest_thread = self.newest_thread.max(Some(*thread_id));
                 self.threads.insert(
@@ -259,6 +265,8 @@ impl State {
                         git: None,
                         seed: None,
                         reading_issue: false,
+                        parent: parent.clone(),
+                        reported: false,
                     },
                 );
                 if let Some(project) = project_id.and_then(|id| self.projects.get_mut(&id)) {
@@ -466,6 +474,7 @@ impl State {
                 thread_id,
                 turn,
                 text,
+                origin,
                 started_at,
             } => {
                 if let Some(thread) = self.threads.get_mut(thread_id) {
@@ -484,6 +493,7 @@ impl State {
                     thread.turn = Some(CurrentTurn {
                         turn: *turn,
                         text: text.clone(),
+                        origin: origin.clone(),
                         started_at: *started_at,
                         waiting: None,
                         stopping: false,
@@ -558,6 +568,7 @@ impl State {
                 thread_id,
                 message_id,
                 text,
+                origin,
             } => {
                 if let Some(thread) = self.threads.get_mut(thread_id) {
                     thread.queued = thread.queued.max(*message_id);
@@ -565,6 +576,7 @@ impl State {
                     thread.queue.push(QueuedMessage {
                         id: *message_id,
                         text: text.clone(),
+                        origin: origin.clone(),
                         sending: false,
                     });
                 }
@@ -620,7 +632,8 @@ impl State {
                         TurnOutcome::Completed | TurnOutcome::UsageLimited { .. } => false,
                     };
                     if let Some(text) = current.text.filter(|_| retry) {
-                        thread.retryable.insert(*turn, text);
+                        let origin = current.origin;
+                        thread.retryable.insert(*turn, Sent { text, origin });
                     }
                     // Only a completed turn lets the queue go on by itself.
                     if *outcome != TurnOutcome::Completed {

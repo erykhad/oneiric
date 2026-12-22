@@ -10,7 +10,10 @@
 //! or changed in place, so an entry's index in its turn never changes and
 //! a client can take a change to one entry on its own.
 
-use crate::{ApprovalOutcome, ApprovalRequest, Event, GitRun, Timestamp, TurnOutcome, TurnUsage};
+use crate::{
+    ApprovalOutcome, ApprovalRequest, Event, GitRun, MessageOrigin, Timestamp, TurnOutcome,
+    TurnUsage,
+};
 
 /// One finished piece of a turn, as the provider's adapter worked it out.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -18,13 +21,21 @@ pub struct TranscriptItem {
     /// The tool call (a subagent) this belongs to, or `None` for the
     /// thread's own conversation.
     pub parent: Option<String>,
+    /// The model that wrote it, as the provider names it, if it is a
+    /// subagent's and the provider says: a task's start does not name one,
+    /// so the first piece that does tells the task's ([`crate::Task`]).
+    pub model: Option<String>,
     pub kind: ItemKind,
 }
 
 impl TranscriptItem {
     /// A piece of the thread's own conversation.
     pub fn main(kind: ItemKind) -> Self {
-        Self { parent: None, kind }
+        Self {
+            parent: None,
+            model: None,
+            kind,
+        }
     }
 
     /// The item as committed at `now`: a task's start or end gets the time
@@ -65,7 +76,7 @@ pub enum ItemKind {
         /// What it printed or returned, shortened by the adapter.
         output: Option<String>,
     },
-    /// A task (a subagent, or a command) started; it may run on after
+    /// A task (a subagent, a command or a workflow) started; it may run on after
     /// the turn, in the background.
     TaskStarted(TaskStarted),
     /// A task ended.
@@ -134,8 +145,7 @@ pub struct TaskStarted {
     pub tool_id: Option<String>,
     /// What it does, in the provider's words.
     pub description: String,
-    /// A subagent (`true`) or a command.
-    pub agent: bool,
+    pub kind: TaskKind,
     /// It runs in the background: the turn may end before it does.
     pub background: bool,
     /// A subagent's type (`general-purpose`), if the provider says.
@@ -145,6 +155,18 @@ pub struct TaskStarted {
     /// When it was committed: stamped by `decide`, so the executor leaves
     /// it out. `None` in logs from before tasks were timed.
     pub started_at: Option<Timestamp>,
+}
+
+/// What a task is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TaskKind {
+    /// A subagent: it has a conversation of its own.
+    Subagent,
+    /// A command.
+    Command,
+    /// A script that starts agents of its own (Claude's workflows), by
+    /// its name, if it has one. Its agents are no tasks of the thread's.
+    Workflow { name: Option<String> },
 }
 
 /// A task that ended.
@@ -231,8 +253,11 @@ pub struct TurnEnding {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TurnTranscript {
     pub turn: u64,
-    /// The user's message; `None` for a turn the provider began itself.
+    /// The message it was sent; `None` for a turn the provider began
+    /// itself.
     pub prompt: Option<String>,
+    /// Who the message is from ([`MessageOrigin::User`] with none).
+    pub origin: MessageOrigin,
     pub started_at: Timestamp,
     /// The user asked to stop it.
     pub stop_requested: bool,
@@ -256,10 +281,16 @@ pub enum Changed {
 
 impl TurnTranscript {
     /// The transcript a turn starts with, from its `TurnStarted` event.
-    pub fn started(turn: u64, prompt: Option<String>, started_at: Timestamp) -> Self {
+    pub fn started(
+        turn: u64,
+        prompt: Option<String>,
+        origin: MessageOrigin,
+        started_at: Timestamp,
+    ) -> Self {
         Self {
             turn,
             prompt,
+            origin,
             started_at,
             stop_requested: false,
             ending: None,
@@ -619,11 +650,17 @@ pub fn fold_turns<'a>(events: impl IntoIterator<Item = &'a Event>) -> Vec<TurnTr
         if let Event::TurnStarted {
             turn,
             text,
+            origin,
             started_at,
             ..
         } = event
         {
-            turns.push(TurnTranscript::started(*turn, text.clone(), *started_at));
+            turns.push(TurnTranscript::started(
+                *turn,
+                text.clone(),
+                origin.clone(),
+                *started_at,
+            ));
         } else if let Some(last) = turns.last_mut() {
             last.apply(event, &tasks);
         }
@@ -644,6 +681,7 @@ mod tests {
 
     fn started(turn: u64, text: Option<&str>) -> Event {
         Event::TurnStarted {
+            origin: MessageOrigin::User,
             thread_id: THREAD,
             turn,
             text: text.map(str::to_owned),
@@ -717,7 +755,7 @@ mod tests {
 
     #[test]
     fn a_result_changes_its_calls_entry_in_place() {
-        let mut turn = TurnTranscript::started(1, None, at(0));
+        let mut turn = TurnTranscript::started(1, None, MessageOrigin::User, at(0));
         let tasks = TaskNames::default();
         assert_eq!(
             turn.apply(&item(1, call("t1", ToolKind::Read, "a.rs")), &tasks),
@@ -741,6 +779,7 @@ mod tests {
     #[test]
     fn an_approval_and_its_answer_are_one_entry() {
         let request = ApprovalRequest {
+            asked_by: None,
             request_id: "r1".into(),
             tool: "Bash".into(),
             subject: "pnpm add ioredis".into(),
@@ -806,7 +845,7 @@ mod tests {
             task_id: "k1".into(),
             tool_id: Some("t1".into()),
             description: "Count project files".into(),
-            agent: true,
+            kind: TaskKind::Subagent,
             background: true,
             agent_type: None,
             prompt: None,
@@ -897,7 +936,7 @@ mod tests {
                     task_id: "k2".into(),
                     tool_id: None,
                     description: "Count".into(),
-                    agent: true,
+                    kind: TaskKind::Subagent,
                     background: false,
                     agent_type: None,
                     prompt: None,
@@ -927,6 +966,7 @@ mod tests {
                 thread_id: THREAD,
                 turn: 1,
                 item: TranscriptItem {
+                    model: None,
                     parent: Some("t1".into()),
                     kind: ItemKind::Text {
                         text: "inner".into(),
@@ -942,6 +982,7 @@ mod tests {
             thread_id: THREAD,
             turn,
             item: TranscriptItem {
+                model: None,
                 parent: Some("t1".into()),
                 kind,
             },

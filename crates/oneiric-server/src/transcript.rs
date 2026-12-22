@@ -5,8 +5,8 @@
 //! finished piece, which is.
 
 use oneiric_core::{
-    FileChange, ItemKind, TaskEnded, TaskStarted, TaskStatus, ThreadId, ToolCall, ToolKind,
-    ToolStatus, TranscriptItem,
+    FileChange, ItemKind, TaskEnded, TaskKind, TaskStarted, TaskStatus, ThreadId, ToolCall,
+    ToolKind, ToolStatus, TranscriptItem,
 };
 use oneiric_provider_claude::{
     PieceKind, Streaming, TaskOutcome, ToolKind as ClaudeTool, ToolOutcome, TranscriptPiece,
@@ -98,7 +98,11 @@ pub(crate) fn item(piece: TranscriptPiece, thinking_ms: Option<u64>) -> Transcri
             task_id,
             tool_id,
             description,
-            agent,
+            kind: if agent {
+                TaskKind::Subagent
+            } else {
+                TaskKind::Command
+            },
             background,
             agent_type,
             prompt,
@@ -126,6 +130,7 @@ pub(crate) fn item(piece: TranscriptPiece, thinking_ms: Option<u64>) -> Transcri
     };
     TranscriptItem {
         parent: piece.parent,
+        model: None,
         kind,
     }
 }

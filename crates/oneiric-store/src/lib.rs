@@ -75,8 +75,17 @@ pub use file::{footprint, remove, restore, snapshot};
 /// model: `thread_model_set` and `run_turn`'s and `resume_turn`'s optional
 /// `model`; and an issue for a thread in its project's own checkout:
 /// `issue_requested` and the `read_issue` effect; which a build at 17 cannot read (or would misread, branching from the current
-/// commit); what was stored before reads as it did.
-pub const SCHEMA_VERSION: u32 = 18;
+/// commit); what was stored before reads as it did. 19 added clearer
+/// subagents, as optional fields a build at 18 would ignore (showing a
+/// workflow as a command): a workflow's name in a task's start, and the
+/// model that wrote a subagent's piece, in `transcript_recorded`, and the
+/// subagent that asks (`asked_by`) in `approval_requested`; and, for a
+/// review in a thread of its own, the thread it was started for (`parent`)
+/// in `thread_created` and who a message is from (`origin`) in
+/// `turn_started` and `message_queued`; and stopping one task, the
+/// `stop_task` effect, which a build at 18 cannot read; what was stored
+/// before reads as it did.
+pub const SCHEMA_VERSION: u32 = 19;
 
 #[cfg(feature = "test-support")]
 pub use event_log::testing;

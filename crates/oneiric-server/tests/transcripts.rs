@@ -12,7 +12,7 @@
 use std::time::Duration;
 
 use oneiric_client::{Client, Incoming, Reply, Resume};
-use oneiric_core::{Event, ItemKind, TaskStatus, ToolKind, ToolStatus, TranscriptItem};
+use oneiric_core::{Event, ItemKind, TaskKind, TaskStatus, ToolKind, ToolStatus, TranscriptItem};
 use oneiric_protocol::transcript::{
     WireApprovalOutcome, WireEntry, WireStreaming, WireTask, WireTaskKind, WireTaskStatus,
     WireToolKind, WireToolStatus, WireTurn, WireTurnOutcome,
@@ -115,7 +115,7 @@ async fn a_turns_reply_tool_calls_and_subagent_are_kept_in_the_log() {
     );
     assert!(main.iter().any(|i| matches!(
         &i.kind,
-        ItemKind::TaskStarted(task) if task.agent && !task.background
+        ItemKind::TaskStarted(task) if task.kind == TaskKind::Subagent && !task.background
     )));
     assert!(main.iter().any(|i| matches!(
         &i.kind,
@@ -312,6 +312,7 @@ async fn a_denied_approval_shows_as_answered_and_its_tool_as_denied() {
             && call.status == Some(WireToolStatus::Denied)
     )));
     assert!(entries.contains(&WireEntry::Approval {
+        asked_by: None,
         request_id,
         tool: "Edit".into(),
         subject: row.approvals[0].subject.clone(),

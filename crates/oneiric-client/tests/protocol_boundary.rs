@@ -512,6 +512,7 @@ async fn daemon_deletes_rows() {
         }
     );
     let delete = WireCommand::DeleteThread {
+        child_ids: Vec::new(),
         thread_id: ThreadId::new(2),
     };
     assert_eq!(send(&daemon, delete.clone()).await, Reply::Accepted);
