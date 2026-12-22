@@ -62,8 +62,15 @@ draws anything.
   user's), cmd (its `PROMPT`, which cannot say how a command went, or
   that one started: that is taken from what is typed). A command the shell
   does not name is read off the screen. Any other shell works without its
-  commands told apart, so its terminal closes without asking whatever
-  runs in it; zsh and fish wait for a machine to test them on. A mark becomes a hyperlink
+  commands told apart; zsh and fish wait for a machine to test them on.
+  Whether one runs something, which closing its terminal asks about, the
+  system says: on Unix, whether another program is in the terminal's
+  foreground (as Orca asks), so what runs in the background does not
+  count; on Windows, which has no foreground, whether a program runs under
+  the shell (as VS Code asks), which misses what a Git for Windows shell
+  runs from its own tools. It is looked at half a second after something
+  is typed or drawn. Marks alone (Ghostty) would ask about every idle shell
+  that has none. A mark becomes a hyperlink
   (`oneiric-prompt:<n>`) on the prompt's cells, so where a command
   starts scrolls, wraps and is cleared with its text, in the daemon and in
   every client, with no line numbers to keep in step.
@@ -165,5 +172,5 @@ draws anything.
   (`terminal_counts`), whether or not it follows one, for the count on the
   button.
 - A terminal has one size, the last client's to say.
-- Next: zsh and fish, searching a terminal, notifications when one rings
+- Next: marks for zsh and fish, searching a terminal, notifications when one rings
   the bell, and a thread's setup script.

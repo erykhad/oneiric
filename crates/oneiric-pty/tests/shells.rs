@@ -295,6 +295,48 @@ fn cmds_commands_are_known_by_what_was_typed() {
     assert_eq!(ran.state, BlockState::Finished { exit_code: None });
 }
 
+/// A shell oneiric does not know marks nothing; the system still says
+/// whether it runs something.
+#[test]
+fn what_an_unknown_shell_runs_is_seen() {
+    let (program, long) = if cfg!(windows) {
+        let ping = "/c/Windows/System32/ping.exe -n 100 127.0.0.1";
+        ("C:/Program Files/Git/usr/bin/dash.exe", ping)
+    } else {
+        ("/bin/sh", "sleep 100")
+    };
+    let program = Path::new(program);
+    if !program.exists() {
+        return;
+    }
+    let kind = ShellKind::of(program);
+    assert_eq!(kind, ShellKind::Other);
+    let folder = tempfile::tempdir().unwrap();
+    let args = ["-i".to_owned()];
+    let start = kind.interactive(&args, folder.path());
+    let mut terminal = Terminal::start(program, start, folder.path());
+    terminal.pty.write("echo rea''dy\r");
+    terminal.until("a prompt", |terminal| terminal.drawn.contains("ready"));
+    let until = |terminal: &Terminal, runs| {
+        let deadline = Instant::now() + PATIENCE;
+        while terminal.pty.runs_a_program() != runs {
+            assert!(Instant::now() < deadline, "it never was {runs}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    until(&terminal, false);
+    terminal.pty.write(format!("{long}\r"));
+    until(&terminal, true);
+    // Ctrl+C
+    terminal.pty.write("\x03");
+    until(&terminal, false);
+    terminal.pty.close();
+    assert!(
+        !terminal.pty.runs_a_program(),
+        "nothing runs once it closed"
+    );
+}
+
 /// Closing a terminal ends what its shell started, not only the shell: the
 /// folder it ran in can be removed, which Windows refuses while a process
 /// is in it.

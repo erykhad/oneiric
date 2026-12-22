@@ -51,6 +51,11 @@ pub struct Pty {
     master: Master,
     /// None once the program ended: its process id may be another's then.
     killer: Killer,
+    /// The program's process id.
+    process: Option<u32>,
+    /// What the program is called ([`stem`]).
+    #[cfg(windows)]
+    name: String,
 }
 
 /// What is typed, on its way to the program.
@@ -101,6 +106,7 @@ impl Pty {
         // Held on, it would keep the terminal open after the program ends.
         drop(pair.slave);
         let killer: Killer = Arc::new(Mutex::new(Some(child.clone_killer())));
+        let process = child.process_id();
         let master: Master = Arc::new(Mutex::new(Some(pair.master)));
 
         let (sender, typed) = mpsc::channel::<Vec<u8>>();
@@ -160,7 +166,42 @@ impl Pty {
             input,
             master,
             killer,
+            process,
+            #[cfg(windows)]
+            name: stem(&launch.program.to_string_lossy()),
         })
+    }
+
+    /// Whether the program, a shell, runs another now, for one that does
+    /// not say so itself. Asks the system.
+    ///
+    /// On Unix that is whether the terminal's foreground is another's, so
+    /// what runs in the background does not count. Windows has no
+    /// foreground: there it is whether anything but the shell itself runs
+    /// under it, which misses what a Git for Windows shell runs from its own
+    /// tools ([`oneiric_process::programs_under`]).
+    pub fn runs_a_program(&self) -> bool {
+        let Some(process) = self.process else {
+            return false;
+        };
+        // Held, so the id is the program's for as long as it is asked about.
+        let master = self.master.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(master) = &*master else {
+            return false;
+        };
+        #[cfg(unix)]
+        let runs = master
+            .process_group_leader()
+            .and_then(|group| u32::try_from(group).ok())
+            .is_some_and(|group| group != 0 && group != process);
+        #[cfg(windows)]
+        let runs = {
+            let _ = master;
+            // A shell may start itself again to run a program.
+            oneiric_process::programs_under(process)
+                .is_ok_and(|names| names.iter().any(|name| stem(name) != self.name))
+        };
+        runs
     }
 
     /// Type `bytes` into it. Nothing happens once it has ended.
@@ -210,6 +251,16 @@ fn as_the_system_writes(program: &Path) -> PathBuf {
     } else {
         program.to_owned()
     }
+}
+
+/// The name of a program's file, as Windows compares it.
+#[cfg(windows)]
+fn stem(program: &str) -> String {
+    Path::new(program)
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_lowercase()
 }
 
 fn take<T>(held: &Mutex<Option<T>>) -> Option<T> {

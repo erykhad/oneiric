@@ -702,6 +702,63 @@ async fn a_terminal_outlives_a_shell_that_does_not_start() {
     viewer.run(shell, "echo after").await;
 }
 
+/// A shell that does not mark its commands (zsh, fish, any other) still
+/// shows when it runs one, so closing it can ask.
+#[tokio::test]
+async fn a_shell_that_marks_nothing_still_shows_that_it_runs_something() {
+    let (shell, long) = if cfg!(windows) {
+        let ping = "/c/Windows/System32/ping.exe -n 100 127.0.0.1";
+        ("C:/Program Files/Git/usr/bin/dash.exe", ping)
+    } else {
+        ("/bin/sh", "sleep 100")
+    };
+    if !Path::new(shell).exists() {
+        return;
+    }
+    let daemon = TestDaemon::start().await;
+    settings(
+        &daemon,
+        serde_json::json!({ "shell": shell, "arguments": ["-i"] }),
+    )
+    .await;
+    let root = tempfile::tempdir().unwrap();
+    let mut viewer = Viewer::connect(&daemon).await;
+    viewer.project(root.path()).await;
+    let thread = viewer.thread().await;
+    viewer.watch(thread).await;
+    let id = viewer.opened(thread, SHELL).await;
+    let is = |viewer: &Viewer, state| viewer.terminal(id).is_some_and(|t| t.state == state);
+    viewer
+        .client
+        .terminal_input(id, "echo rea''dy\r".into())
+        .await
+        .unwrap();
+    viewer
+        .until("a prompt", |viewer| {
+            viewer.drawn.get(&id).is_some_and(|d| d.contains("ready"))
+        })
+        .await;
+    assert!(is(&viewer, WireTerminalState::Idle));
+    viewer
+        .client
+        .terminal_input(id, format!("{long}\r"))
+        .await
+        .unwrap();
+    viewer
+        .until("the command", |viewer| {
+            is(viewer, WireTerminalState::Running)
+        })
+        .await;
+    viewer
+        .client
+        .terminal_input(id, "\x03".into())
+        .await
+        .unwrap();
+    viewer
+        .until("its end", |viewer| is(viewer, WireTerminalState::Idle))
+        .await;
+}
+
 #[tokio::test]
 async fn a_shell_that_is_not_there_says_so() {
     let daemon = TestDaemon::start().await;

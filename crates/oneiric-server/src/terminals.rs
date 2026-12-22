@@ -38,7 +38,7 @@ use oneiric_pty::{
     find_venv,
 };
 use oneiric_settings::Loaded;
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{Notify, broadcast, watch};
 
 mod connection;
 mod files;
@@ -52,6 +52,9 @@ pub(crate) use connection::{Following, changed};
 const LIVE_CAPACITY: usize = 1024;
 /// How often what terminals show is written down while it changes.
 const SAVE_EVERY: Duration = Duration::from_secs(15);
+/// How long after something happened in a shell that does not mark its
+/// commands it is looked at for whether one runs: it takes a moment to start.
+const LOOK_AFTER: Duration = Duration::from_millis(500);
 /// A shell that ends sooner than this did not start as it should: its
 /// terminal stays, to show why. One the user ended closes its terminal.
 const SHORT_LIFE: Duration = Duration::from_secs(2);
@@ -98,6 +101,9 @@ struct Inner {
     channels: Mutex<HashMap<ThreadId, broadcast::Sender<What>>>,
     /// How many terminals are open in each thread that has any.
     counts: watch::Sender<Counts>,
+    /// Something happened in a shell that does not mark its commands
+    /// ([`Terminals::look`]).
+    stirred: Notify,
     next: AtomicU64,
 }
 
@@ -183,6 +189,13 @@ struct Live {
     shell: ShellKind,
     /// The shell marks its prompts, so it is known when it waits.
     marks: bool,
+    /// It did so: what it runs is known from its marks alone.
+    marked: bool,
+    /// Something happened in it since it was looked at, and it marked
+    /// nothing ([`Terminals::look`]).
+    stirred: bool,
+    /// It runs a program, as far as the system says, and marked nothing.
+    busy: bool,
     /// To type once the shell waits for a command.
     typed: Option<Typed>,
     /// Something was typed at the prompt that waits.
@@ -238,6 +251,7 @@ impl Terminals {
                 ports: Mutex::default(),
                 channels: Mutex::default(),
                 counts: watch::channel(Counts::new()).0,
+                stirred: Notify::new(),
                 next: AtomicU64::new(u64::try_from(now).unwrap_or(1)),
             }),
         }
@@ -256,8 +270,17 @@ impl Terminals {
             };
             let mut save = tokio::time::interval(SAVE_EVERY);
             save.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let looks = async {
+                loop {
+                    terminals.inner.stirred.notified().await;
+                    tokio::time::sleep(LOOK_AFTER).await;
+                    terminals.away(Self::look).await;
+                }
+            };
+            tokio::pin!(looks);
             loop {
                 tokio::select! {
+                    () = &mut looks => return,
                     change = threads.next() => match change {
                         Ok(Some(change)) => terminals.thread_changed(&engine, change).await,
                         // The engine stopped.
@@ -745,6 +768,45 @@ impl Terminals {
             self.tell_block(thread_id, &about, &block);
         }
         pty.write(text);
+        self.stir(&mut lock(&about.live));
+    }
+
+    /// Something happened in a terminal: if its shell does not say what it
+    /// runs, it is looked at soon.
+    fn stir(&self, live: &mut Live) {
+        if !live.marked {
+            live.stirred = true;
+            self.inner.stirred.notify_one();
+        }
+    }
+
+    /// Ask the system whether shells that do not mark their commands run
+    /// one, where something happened since the last look.
+    fn look(&self) {
+        let open: Vec<(ThreadId, About, Arc<Pty>)> = lock(&self.inner.threads)
+            .iter()
+            .flat_map(|(thread_id, terminals)| {
+                terminals.iter().filter_map(|terminal| {
+                    let pty = terminal.pty.clone()?;
+                    Some((*thread_id, terminal.about.clone(), pty))
+                })
+            })
+            .collect();
+        for (thread_id, about, pty) in open {
+            // A command's own terminal runs for as long as it is open.
+            if matches!(about.kind, WireTerminalKind::Command { .. })
+                || !std::mem::take(&mut lock(&about.live).stirred)
+            {
+                continue;
+            }
+            let runs = pty.runs_a_program();
+            let mut live = lock(&about.live);
+            let busy = runs && !live.marked && live.exited.is_none();
+            if std::mem::replace(&mut live.busy, busy) != busy {
+                drop(live);
+                self.tell(thread_id, What::List);
+            }
+        }
     }
 
     /// Command `block` of a terminal changed with no output.
@@ -968,6 +1030,8 @@ impl Terminals {
             let mut live = lock(&about.live);
             live.run += 1;
             live.started = Instant::now();
+            live.marked = false;
+            live.busy = false;
             (live.run, live.screen.size())
         };
         // Weak: a terminal's own thread must not keep every other alive.
@@ -1037,6 +1101,11 @@ impl Terminals {
                 fed.replies.push(keys);
             }
         }
+        if fed.blocks.iter().any(|b| b.state == BlockState::Prompt) {
+            live.marked = true;
+            live.busy = false;
+        }
+        self.stir(&mut live);
         let listed = fed.about || !fed.blocks.is_empty();
         // Told under the lock, so outputs are told in order.
         self.tell(
@@ -1212,6 +1281,9 @@ impl Terminal {
                     exited: None,
                     shell: start.shell,
                     marks: start.marks,
+                    marked: false,
+                    stirred: false,
+                    busy: false,
                     typed: purpose.typed,
                     line: false,
                     clearing: None,
@@ -1257,7 +1329,8 @@ impl About {
             state: match live.exited {
                 Some(exit_code) => WireTerminalState::Exited { exit_code },
                 None if matches!(self.kind, WireTerminalKind::Command { .. })
-                    || live.screen.running().is_some() =>
+                    || live.screen.running().is_some()
+                    || live.busy =>
                 {
                     WireTerminalState::Running
                 }
@@ -1300,7 +1373,7 @@ impl Live {
             let last = self.screen.blocks().last();
             last.is_none_or(|block| block.state == BlockState::Prompt)
         };
-        self.exited.is_none() && (!self.marks || at_a_prompt())
+        self.exited.is_none() && !self.busy && (!self.marks || at_a_prompt())
     }
 
     /// `text` is typed: the command it runs, in a shell that marks its
