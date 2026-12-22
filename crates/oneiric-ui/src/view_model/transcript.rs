@@ -222,6 +222,11 @@ impl TranscriptModel {
         self.thread_id
     }
 
+    /// The turns shown, oldest first.
+    pub fn turns(&self) -> &[WireTurn] {
+        &self.turns
+    }
+
     /// Show `thread_id` (or none): what was shown goes, until its page
     /// comes. Showing the same thread again keeps it.
     pub fn show(&mut self, thread_id: Option<ThreadId>) {

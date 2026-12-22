@@ -11,7 +11,9 @@ pub(super) enum Report {
     /// Moved, holding this button if any.
     Move(Option<MouseButton>),
     /// The wheel turned a line, up or down.
-    Wheel { up: bool },
+    Wheel {
+        up: bool,
+    },
 }
 
 /// What to send for `report` over the cell at `column` and `line` (from 0)

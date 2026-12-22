@@ -147,6 +147,12 @@ async fn a_thread_in_a_worktree_runs_its_turns_there() {
     );
     assert_eq!(std::fs::read_to_string(path.join(".env")).unwrap(), "KEY=1");
 
+    // The row is idle with nothing queued between the message leaving the
+    // queue and its turn starting, too: the turn starts first.
+    until_row(&mut client, id, |row| {
+        row.status == WireThreadStatus::Running
+    })
+    .await;
     until_row(&mut client, id, |row| {
         row.status == WireThreadStatus::Idle && row.queue.is_empty()
     })

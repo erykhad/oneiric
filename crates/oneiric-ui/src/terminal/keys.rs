@@ -150,7 +150,7 @@ fn character(key: &str, modifiers: &Modifiers) -> Option<char> {
 mod tests {
     use super::*;
 
-    fn sent(keys: &str, mode: TermMode) -> Option<String> {
+    fn sent(keys: &'static str, mode: TermMode) -> Option<String> {
         sequence(&Keystroke::parse(keys).unwrap(), mode, true)
     }
 

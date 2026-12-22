@@ -1,6 +1,7 @@
 //! This app's client preferences: what it keeps on this device apart from
 //! the daemon's settings, which only the daemon reads and writes (ADR 0006:
-//! appearance belongs to the client). Today that is the theme.
+//! appearance belongs to the client): the theme, and how terminals look and
+//! behave (ADR 0020).
 //!
 //! They live in [`FILE_NAME`] in the app's local config directory
 //! (`oneiric_install::default_local_config_dir`: `%LOCALAPPDATA%\oneiric`
@@ -13,7 +14,9 @@
 use std::path::{Path, PathBuf};
 
 use oneiric_ui::view_model::ThemeId;
+use oneiric_ui::view_model::terminal_preferences::TerminalPreferences;
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 
 /// The preferences file's name in the local config directory.
 pub const FILE_NAME: &str = "desktop.json";
@@ -35,6 +38,9 @@ struct PreferencesFile {
     /// A [`ThemeId::id`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     theme: Option<String>,
+    /// What of [`TerminalPreferences`] is not at its default, by name.
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    terminal: Map<String, Value>,
 }
 
 /// What became of reading the file at start.
@@ -102,7 +108,24 @@ impl Preferences {
                 "unknown theme in {FILE_NAME}; using the default"
             );
         }
+        let (_, unusable) = TerminalPreferences::from_changed(&file.terminal);
+        if !unusable.is_empty() {
+            tracing::warn!(
+                ?unusable,
+                "unusable preferences about terminals in {FILE_NAME}; using their defaults"
+            );
+        }
         Self { path, file, loaded }
+    }
+
+    /// How terminals look and behave.
+    pub fn terminal(&self) -> TerminalPreferences {
+        TerminalPreferences::from_changed(&self.file.terminal).0
+    }
+
+    /// Choose `terminal`, returning the write that keeps it.
+    pub fn set_terminal(&mut self, terminal: &TerminalPreferences) -> Result<Save, SaveError> {
+        self.change(|file| file.terminal = terminal.changed())
     }
 
     /// The theme chosen, or the default when none is (or an unknown one).
@@ -117,12 +140,19 @@ impl Preferences {
     /// Choose `theme`, returning the write that keeps it. The default is
     /// kept by removing the key, so a later default applies.
     pub fn set_theme(&mut self, theme: ThemeId) -> Result<Save, SaveError> {
+        self.change(|file| {
+            file.theme = (theme != ThemeId::default()).then(|| theme.id().to_owned());
+        })
+    }
+
+    /// Change the file with `change`, returning the write that keeps it.
+    fn change(&mut self, change: impl FnOnce(&mut PreferencesFile)) -> Result<Save, SaveError> {
         match self.loaded {
             Loaded::Usable => {}
             Loaded::Unreadable => return Err(SaveError::Unreadable),
             Loaded::Invalid => return Err(SaveError::Invalid),
         }
-        self.file.theme = (theme != ThemeId::default()).then(|| theme.id().to_owned());
+        change(&mut self.file);
         let mut bytes = serde_json::to_vec_pretty(&self.file)
             .map_err(|err| SaveError::Write(std::io::Error::other(err)))?;
         bytes.push(b'\n');
@@ -160,6 +190,28 @@ mod tests {
         assert_eq!(preferences.theme(), ThemeId::RosePine);
         assert_eq!(written(dir.path())["theme"], "rose-pine");
         assert_eq!(Preferences::load(dir.path()).theme(), ThemeId::RosePine);
+    }
+
+    #[test]
+    fn terminals_preferences_are_kept_beside_the_theme() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut preferences = Preferences::load(dir.path());
+        keep(&mut preferences, ThemeId::RosePine);
+        let larger = TerminalPreferences {
+            font_size: 16,
+            ..TerminalPreferences::default()
+        };
+        preferences.set_terminal(&larger).unwrap().run().unwrap();
+        assert_eq!(
+            written(dir.path()),
+            serde_json::json!({ "theme": "rose-pine", "terminal": { "fontSize": 16 } })
+        );
+        assert_eq!(Preferences::load(dir.path()).terminal(), larger);
+        // One bad value costs only itself.
+        let file = r#"{ "theme": "graphite", "terminal": { "fontSize": 16, "bell": 1 } }"#;
+        std::fs::write(dir.path().join(FILE_NAME), file).unwrap();
+        let read = Preferences::load(dir.path());
+        assert_eq!((read.theme(), read.terminal()), (ThemeId::Graphite, larger));
     }
 
     #[test]

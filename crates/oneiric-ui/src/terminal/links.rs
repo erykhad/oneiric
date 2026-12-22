@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 /// What a link opens.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {
+    /// An address for the browser or the mail program: `https`, `http` or
+    /// `mailto`, never one that could start anything else.
     Url(String),
     /// What may be a file: its path as written, without the line and
     /// column that may follow it. Whether there is one is for the caller to
@@ -14,6 +16,26 @@ pub enum Target {
 }
 
 const SCHEMES: [&str; 4] = ["https://", "http://", "file://", "mailto:"];
+
+/// What `uri` opens, as a program links to it. Any program's output can
+/// name any address, and some make the system run something, so only those
+/// known to be harmless open.
+pub(super) fn of_uri(uri: &str) -> Option<Target> {
+    let lower = uri.to_ascii_lowercase();
+    if ["https://", "http://", "mailto:"]
+        .iter()
+        .any(|scheme| lower.starts_with(scheme))
+    {
+        return Some(Target::Url(uri.to_owned()));
+    }
+    // `file:///C:/a` and `file://host/a`: this machine's, whatever it is
+    // called.
+    let path = lower.strip_prefix("file://").map(|_| &uri[7..])?;
+    let path = &path[path.find('/')?..];
+    let drive = path.as_bytes().get(2) == Some(&b':');
+    let path = if drive { &path[1..] } else { path };
+    Some(Target::File(path.replace("%20", " ")))
+}
 
 /// The link in the line `text` that the character at `at` is part of, with
 /// the characters it takes (its line and column too).
@@ -42,7 +64,10 @@ pub(super) fn find(text: &[char], at: usize) -> Option<(Range<usize>, Target)> {
     if let Some((from, url)) = address {
         let range = from..from + characters(url);
         let whole = !SCHEMES.contains(&url);
-        return (whole && range.contains(&at)).then(|| (range, Target::Url(url.to_owned())));
+        if !whole || !range.contains(&at) {
+            return None;
+        }
+        return of_uri(url).map(|target| (range, target));
     }
 
     // A path, with brackets around it or a colon after it left out.
@@ -128,6 +153,60 @@ pub fn resolve(written: &str, folder: &Path) -> Option<PathBuf> {
     Some(folder.join(in_a_change)).filter(|path| path.is_file())
 }
 
+/// Whether opening `path` would run it rather than show it: a click on
+/// what some program printed must not.
+pub fn runs(path: &Path) -> bool {
+    if path.is_dir() {
+        // A Mac's programs are folders.
+        return path.extension().is_some_and(|extension| extension == "app");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let executable = |meta: std::fs::Metadata| meta.permissions().mode() & 0o111 != 0;
+        if path.metadata().is_ok_and(executable) {
+            return true;
+        }
+    }
+    // Windows goes by the name: what it runs, and what runs something for
+    // it.
+    const RUN: [&str; 29] = [
+        "appref-ms",
+        "application",
+        "bat",
+        "chm",
+        "cmd",
+        "com",
+        "command",
+        "cpl",
+        "desktop",
+        "exe",
+        "hta",
+        "inf",
+        "jar",
+        "js",
+        "jse",
+        "lnk",
+        "msc",
+        "msi",
+        "msp",
+        "pif",
+        "ps1",
+        "py",
+        "reg",
+        "scr",
+        "url",
+        "vbe",
+        "vbs",
+        "wsf",
+        "wsh",
+    ];
+    path.extension().is_some_and(|extension| {
+        let extension = extension.to_string_lossy().to_lowercase();
+        RUN.contains(&extension.as_str())
+    })
+}
+
 fn home() -> Option<PathBuf> {
     let name = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
     std::env::var_os(name).map(PathBuf::from)
@@ -165,6 +244,48 @@ mod tests {
             url("https://a.example")
         );
         assert_eq!(at("https://", "https"), None);
+    }
+
+    #[test]
+    fn only_harmless_addresses_open() {
+        assert_eq!(
+            of_uri("HTTPS://a.example"),
+            Some(Target::Url("HTTPS://a.example".into()))
+        );
+        assert_eq!(
+            of_uri("file:///C:/a%20b/c.rs"),
+            Some(Target::File("C:/a b/c.rs".into()))
+        );
+        assert_eq!(
+            of_uri("file://host/home/x"),
+            Some(Target::File("/home/x".into()))
+        );
+        for uri in [
+            "ms-msdt:/id",
+            "javascript:1",
+            "ssh://host",
+            "vscode://x",
+            "",
+        ] {
+            assert_eq!(of_uri(uri), None, "{uri}");
+        }
+    }
+
+    #[test]
+    fn what_would_run_is_told_from_what_would_show() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, expected) in [
+            ("setup.EXE", true),
+            ("run.bat", true),
+            ("link.lnk", true),
+            ("main.rs", false),
+            ("page.html", false),
+        ] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, "").unwrap();
+            assert_eq!(runs(&path), expected, "{name}");
+        }
+        assert!(!runs(dir.path()));
     }
 
     #[test]

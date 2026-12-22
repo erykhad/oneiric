@@ -18,7 +18,8 @@ pub use workspace::{
 };
 pub use workspace::{
     CHANGES_FIXTURES, CONVERSATION_FIXTURES, HISTORY_FIXTURES, MESSAGE_PLACEHOLDER,
-    QUEUE_PLACEHOLDER, QueueEntry, QueueList, SUBAGENTS_FIXTURES,
+    QUEUE_PLACEHOLDER, QueueEntry, QueueList, SUBAGENTS_FIXTURES, TERMINAL_FIXTURES,
+    TerminalFixture,
 };
 pub use workspace::{CommitBoxState, CommitDraft, GitClick, GitGuard, GuardAnswer};
 
@@ -29,6 +30,8 @@ pub mod commits;
 pub mod git_bar;
 pub mod settings;
 pub mod subagents;
+pub mod terminal_preferences;
+pub mod terminals;
 pub mod transcript;
 pub mod usage;
 

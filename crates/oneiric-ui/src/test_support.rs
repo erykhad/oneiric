@@ -20,6 +20,7 @@ use oneiric_protocol::git::WireChangesSource;
 use oneiric_protocol::{ThreadId, WireCommand};
 
 use crate::elements::frame_root;
+use crate::view_model::terminals::TerminalRequest;
 use crate::view_model::{SubmissionId, WorkspaceModel};
 use crate::views::{WorkspaceEvent, WorkspaceView};
 
@@ -29,6 +30,7 @@ use crate::views::{WorkspaceEvent, WorkspaceView};
 pub struct Recorder {
     sent: Rc<RefCell<Vec<(SubmissionId, WireCommand)>>>,
     reads: Rc<RefCell<Vec<(ThreadId, WireChangesSource)>>>,
+    terminal: Rc<RefCell<Vec<TerminalRequest>>>,
 }
 
 impl Recorder {
@@ -42,8 +44,16 @@ impl Recorder {
             WorkspaceEvent::ReadChanges {
                 thread_id, source, ..
             } => self.reads.borrow_mut().push((*thread_id, source.clone())),
+            WorkspaceEvent::Terminal(request) => {
+                self.terminal.borrow_mut().push(request.clone());
+            }
             _ => {}
         }
+    }
+
+    /// What was asked of terminals since this was last called.
+    pub fn take_terminal(&self) -> Vec<TerminalRequest> {
+        std::mem::take(&mut self.terminal.borrow_mut())
     }
 
     /// The sources whose changes were asked for, and for which thread.
@@ -83,7 +93,10 @@ pub fn open(
     model: WorkspaceModel,
 ) -> (Entity<WorkspaceView>, Recorder, &mut VisualTestContext) {
     cx.update(crate::init).unwrap();
-    cx.update(|cx| cx.bind_keys(crate::views::key_bindings()));
+    cx.update(|cx| {
+        cx.bind_keys(crate::views::key_bindings());
+        cx.bind_keys(crate::terminal::key_bindings());
+    });
     let recorder = Recorder::default();
     let sink = recorder.clone();
     let mut view = None;

@@ -157,6 +157,7 @@ async fn a_fresh_frame_lists_what_was_painted(cx: &mut TestAppContext) {
             (selector::ARCHIVED_BUTTON, Role::Button),
             (selector::ADD_PROJECT_FOOTER_BUTTON, Role::Button),
             (selector::COMPOSER_INPUT, Role::TextInput),
+            (selector::DRAFT_RUNS, Role::Button),
             (selector::NEW_THREAD_BUTTON, Role::Button),
             (selector::right_tab("Changes").as_str(), Role::Tab),
             (selector::right_tab("History").as_str(), Role::Tab),

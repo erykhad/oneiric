@@ -13,8 +13,10 @@ use gpui::{
 };
 use gpui_component::Root;
 use oneiric_ui::elements::frame_root;
+use oneiric_ui::terminal::{self, GridSize};
 use oneiric_ui::theme;
 use oneiric_ui::view_model::settings::{SettingsChange, SettingsModel};
+use oneiric_ui::view_model::terminal_preferences::TerminalPreferences;
 use oneiric_ui::view_model::{CommandOutcome, ConnectionStatus, ThemeId, WorkspaceModel};
 use oneiric_ui::views::settings::{
     self, OpenSettings, SETTINGS_WINDOW, SETTINGS_WINDOW_MIN, SettingsEvent, SettingsView, TITLE,
@@ -23,7 +25,7 @@ use oneiric_ui::views::settings::{
 use oneiric_ui::views::{self, WorkspaceEvent, WorkspaceView};
 
 use crate::connection::{CommandSender, Connection, Update};
-use crate::preferences::{Preferences, SaveError};
+use crate::preferences::{Preferences, Save, SaveError};
 
 /// The keystroke that opens the settings, as platforms have it.
 pub const OPEN_SETTINGS_KEY: &str = if cfg!(target_os = "macos") {
@@ -39,6 +41,7 @@ pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([KeyBinding::new(OPEN_SETTINGS_KEY, OpenSettings, None)]);
     cx.bind_keys(views::key_bindings());
     cx.bind_keys(settings::key_bindings());
+    cx.bind_keys(terminal::key_bindings());
 }
 
 /// Set the app's menus ([`views::app_menus`]: the title bar draws them on
@@ -96,6 +99,7 @@ impl AppView {
             mut updates,
         } = connection;
         theme::set_theme(preferences.theme(), cx);
+        terminal::set_preferences(preferences.terminal(), cx);
         let workspace = cx.new(|cx| WorkspaceView::new(WorkspaceModel::default(), window, cx));
         let settings = cx.new(|_| SettingsModel::default());
         let subscriptions = vec![
@@ -108,6 +112,11 @@ impl AppView {
                 // And whatever opened a subagent (or closed it).
                 if let Some(subagent) = workspace.update(cx, |view, _| view.follow_subagent()) {
                     this.commands.watch_subagent(subagent);
+                }
+                // And whoever's terminals can be seen now.
+                if let Some(thread_id) = workspace.update(cx, |view, cx| view.follow_terminals(cx))
+                {
+                    this.commands.watch_terminals(thread_id);
                 }
             }),
             // Quitting waits for the last save (within GPUI's shutdown
@@ -245,9 +254,28 @@ impl AppView {
     /// is the one shown.
     fn choose_theme(&mut self, theme: ThemeId, cx: &mut Context<Self>) {
         theme::set_theme(theme, cx);
-        let save = match self.preferences.set_theme(theme) {
+        let save = self.preferences.set_theme(theme);
+        self.keep(save, SettingsModel::theme_saved, cx);
+    }
+
+    /// Apply `preferences` to every terminal and keep them, as the theme.
+    fn choose_terminal(&mut self, preferences: TerminalPreferences, cx: &mut Context<Self>) {
+        let save = self.preferences.set_terminal(&preferences);
+        terminal::set_preferences(preferences, cx);
+        self.keep(save, SettingsModel::terminal_saved, cx);
+    }
+
+    /// Write this app's preferences, after any write still running, and
+    /// have `told` say how that went.
+    fn keep(
+        &mut self,
+        save: Result<Save, SaveError>,
+        told: fn(&mut SettingsModel, Result<(), String>),
+        cx: &mut Context<Self>,
+    ) {
+        let save = match save {
             Ok(save) => save,
-            Err(err) => return self.theme_saved(Err(err), cx),
+            Err(err) => return self.preferences_saved(Err(err), told, cx),
         };
         let previous = self.saving.take();
         self.saving = Some(cx.spawn(async move |this, cx| {
@@ -255,16 +283,21 @@ impl AppView {
                 previous.await;
             }
             let result = cx.background_spawn(async move { save.run() }).await;
-            let _ = this.update(cx, |this, cx| this.theme_saved(result, cx));
+            let _ = this.update(cx, |this, cx| this.preferences_saved(result, told, cx));
         }));
     }
 
-    fn theme_saved(&mut self, result: Result<(), SaveError>, cx: &mut Context<Self>) {
+    fn preferences_saved(
+        &mut self,
+        result: Result<(), SaveError>,
+        told: fn(&mut SettingsModel, Result<(), String>),
+        cx: &mut Context<Self>,
+    ) {
         if let Err(err) = &result {
-            tracing::warn!("theme not saved: {err}");
+            tracing::warn!("a preference was not saved: {err}");
         }
         self.settings.update(cx, |model, cx| {
-            model.theme_saved(result.map_err(|err| err.to_string()));
+            told(model, result.map_err(|err| err.to_string()));
             cx.notify();
         });
     }
@@ -403,6 +436,42 @@ impl AppView {
             } => self.workspace.update(cx, |view, cx| {
                 view.subagent_changed(thread_id, &task_id, seq, entry, cx);
             }),
+            Update::Terminals {
+                thread_id,
+                terminals,
+            } => self.workspace.update(cx, |view, cx| {
+                view.terminals(thread_id, terminals, window, cx);
+            }),
+            Update::TerminalScreen {
+                terminal_id,
+                columns,
+                lines,
+                text,
+                blocks,
+            } => self.workspace.update(cx, |view, cx| {
+                let size = GridSize { columns, lines };
+                view.terminal_screen(terminal_id, size, &text, blocks, cx);
+            }),
+            Update::TerminalOutput {
+                terminal_id,
+                text,
+                blocks,
+                bell,
+            } => self.workspace.update(cx, |view, cx| {
+                view.terminal_output(terminal_id, &text, blocks, bell, window, cx);
+            }),
+            Update::TerminalReply { thread_id, reply } => {
+                self.workspace.update(cx, |view, cx| {
+                    view.terminal_reply(thread_id, reply, window, cx);
+                });
+            }
+            Update::Scripts {
+                thread_id,
+                scripts,
+                problem,
+            } => self
+                .workspace
+                .update(cx, |view, cx| view.scripts(thread_id, scripts, problem, cx)),
         }
     }
 
@@ -434,6 +503,7 @@ impl AppView {
                     });
                 }
             }
+            WorkspaceEvent::Terminal(request) => self.commands.terminal(request.clone()),
             WorkspaceEvent::DraftCommitMessage { thread_id } => {
                 self.commands.draft_commit_message(*thread_id);
             }
@@ -474,6 +544,9 @@ impl AppView {
                 }
             }
             SettingsEvent::Change(SettingsChange::Theme(theme)) => self.choose_theme(*theme, cx),
+            SettingsEvent::Change(SettingsChange::Terminal(preferences)) => {
+                self.choose_terminal(preferences.clone(), cx);
+            }
             SettingsEvent::Change(SettingsChange::CheckProviders) => {
                 // A stopped connection thread is already reported as
                 // disconnected, which the card says.

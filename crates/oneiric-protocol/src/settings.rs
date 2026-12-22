@@ -63,7 +63,7 @@ pub struct TerminalSettings {
     /// can use $ONEIRIC_WORKTREE, $ONEIRIC_ROOT and $ONEIRIC_PORT, which
     /// oneiricd sets. Applies to what starts after it.
     #[schemars(
-        title = "Environment variables",
+        title = "Variables",
         extend("x-oneiric-scope" = "machine", "x-oneiric-control" = "variables")
     )]
     pub env: BTreeMap<String, String>,

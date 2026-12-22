@@ -18,7 +18,7 @@ use alacritty_terminal::index::{Column, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::cell::{Cell, Flags};
 use alacritty_terminal::term::{ClipboardType, Config, TermMode};
-use alacritty_terminal::vte::ansi::{Color, CursorStyle, Processor, Rgb};
+use alacritty_terminal::vte::ansi::{Color, CursorStyle, NamedColor, Processor, Rgb};
 use oneiric_protocol::terminal::{PROMPT_LINK, WireBlock, WireBlockState};
 
 use super::links::{self, Target};
@@ -447,7 +447,7 @@ impl Emulator {
                 end += 1;
             }
             let cells = Point::new(point.line, Column(start))..=Point::new(point.line, Column(end));
-            return Some((cells, Target::Url(link.uri().to_owned())));
+            return links::of_uri(link.uri()).map(|target| (cells, target));
         }
         // The whole line, however it wrapped.
         let mut line = point.line;
@@ -549,6 +549,16 @@ impl Emulator {
 }
 
 impl Look {
+    /// Text as the terminal draws it when a program says nothing.
+    pub(super) const PLAIN: Self = Self {
+        foreground: Color::Named(NamedColor::Foreground),
+        background: Color::Named(NamedColor::Background),
+        flags: Flags::empty(),
+        underline_color: None,
+        wide: false,
+        link: false,
+    };
+
     fn of(cell: &Cell) -> Self {
         Self {
             foreground: cell.fg,
@@ -584,7 +594,7 @@ mod tests {
     const FAILED: WireBlockState = WireBlockState::Finished { exit_code: Some(1) };
 
     fn prompt(id: u64) -> String {
-        format!("\x1b]8;id={PROMPT_LINK}{id};{PROMPT_LINK}{id}\x1b\\$ \x1b]8;;\x1b\\")
+        format!("\x1b]8;id=prompt-{id};{PROMPT_LINK}{id}\x1b\\$ \x1b]8;;\x1b\\")
     }
 
     fn emulator(text: &str, blocks: Vec<WireBlock>) -> Emulator {

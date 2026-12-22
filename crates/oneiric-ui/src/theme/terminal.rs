@@ -5,14 +5,14 @@
 use alacritty_terminal::vte::ansi::{Color, NamedColor, Rgb};
 use gpui::{Hsla, Rgba};
 
-use crate::theme::OneiricColors;
+use super::OneiricColors;
 
 /// How much of a dim colour is left.
 const DIM: f32 = 0.7;
 
 /// The colours of one terminal, as it is drawn now.
 #[derive(Debug, Clone)]
-pub(super) struct Palette {
+pub(crate) struct Palette {
     named: [Hsla; 16],
     pub foreground: Hsla,
     pub background: Hsla,
@@ -21,7 +21,7 @@ pub(super) struct Palette {
 
 impl Palette {
     /// The theme's: what it calls failed is red, and so on.
-    pub fn of(colors: &OneiricColors) -> Self {
+    pub(crate) fn of(colors: &OneiricColors) -> Self {
         let hues = [
             colors.error,
             colors.success,
@@ -46,7 +46,7 @@ impl Palette {
 
     /// `color`, with what the program changed (`changed`, by number) in
     /// place of the palette's.
-    pub fn color(&self, color: Color, changed: impl Fn(usize) -> Option<Rgb>) -> Hsla {
+    pub(crate) fn color(&self, color: Color, changed: impl Fn(usize) -> Option<Rgb>) -> Hsla {
         match color {
             Color::Spec(rgb) => hsla(rgb),
             Color::Indexed(index) => self.numbered(usize::from(index), changed),
@@ -56,7 +56,7 @@ impl Palette {
 
     /// The colour a program knows by `number`: 0 to 255, then
     /// [`NamedColor`]'s own.
-    pub fn numbered(&self, number: usize, changed: impl Fn(usize) -> Option<Rgb>) -> Hsla {
+    pub(crate) fn numbered(&self, number: usize, changed: impl Fn(usize) -> Option<Rgb>) -> Hsla {
         if let Some(rgb) = changed(number) {
             return hsla(rgb);
         }
@@ -99,7 +99,7 @@ impl Palette {
 }
 
 /// `color` as dim text is drawn.
-pub(super) fn dim(color: Hsla) -> Hsla {
+pub(crate) fn dim(color: Hsla) -> Hsla {
     color.opacity(DIM)
 }
 
@@ -115,7 +115,7 @@ fn hsla(rgb: Rgb) -> Hsla {
 }
 
 /// `color` as programs are told it.
-pub(super) fn rgb(color: Hsla) -> Rgb {
+pub(crate) fn told(color: Hsla) -> Rgb {
     let color = Rgba::from(color);
     // Between 0 and 255, by the clamp.
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -129,7 +129,7 @@ pub(super) fn rgb(color: Hsla) -> Rgb {
 
 /// `text`, made lighter or darker until its contrast with `behind` is at
 /// least `minimum` (APCA, 0 to 106), as far as that can be. Its hue stays.
-pub(super) fn legible(text: Hsla, behind: Hsla, minimum: f32) -> Hsla {
+pub(crate) fn legible(text: Hsla, behind: Hsla, minimum: f32) -> Hsla {
     if minimum <= 0. || contrast(text, behind) >= minimum {
         return text;
     }
@@ -232,7 +232,7 @@ mod tests {
             cursor: grey(4),
         };
         let seen = |number: usize| {
-            let Rgb { r, g, b } = rgb(palette.numbered(number, |_| None));
+            let Rgb { r, g, b } = told(palette.numbered(number, |_| None));
             (r, g, b)
         };
         assert_eq!(seen(16), (0, 0, 0));
@@ -241,7 +241,7 @@ mod tests {
         assert_eq!(seen(NamedColor::Background as usize), (3, 3, 3));
         assert_eq!(seen(NamedColor::Foreground as usize), (2, 2, 2));
         let changed = |number| (number == 1).then_some(Rgb { r: 9, g: 9, b: 9 });
-        let changed = rgb(palette.color(Color::Indexed(1), changed));
+        let changed = told(palette.color(Color::Indexed(1), changed));
         assert_eq!((changed.r, changed.g, changed.b), (9, 9, 9));
     }
 }

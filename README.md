@@ -11,7 +11,8 @@ connect to it as clients.
 
 Status: early scaffold. The daemon, the protocol (with resume) and the event
 store work, and the desktop app shows the threads the daemon streams and
-creates new ones. Providers, git and terminals do not exist yet.
+creates new ones, runs them on the user's own Claude Code, shows their git
+changes, and has a terminal panel per thread.
 
 ## Building from source (Windows 11)
 

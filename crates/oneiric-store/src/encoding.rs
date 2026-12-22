@@ -2036,7 +2036,7 @@ mod tests {
                 | Event::TurnEnded { .. } => {}
             }
         }
-        assert_eq!(pinned().len(), 70);
+        assert_eq!(pinned().len(), 71);
     }
 
     /// Every effect variant and exactly the JSON it is stored as, as

@@ -72,7 +72,9 @@ use oneiric_ui::view_model::settings::{
     ClientPreferences, SETTINGS_CHANGED, SectionId, SettingsChange, SettingsModel,
 };
 use oneiric_ui::view_model::usage;
-use oneiric_ui::view_model::{CommandOutcome, ConnectionStatus, Group, Target, WorkspaceModel};
+use oneiric_ui::view_model::{
+    CommandOutcome, ConnectionStatus, Group, Target, TerminalFixture, WorkspaceModel,
+};
 use oneiric_ui::views::WorkspaceView;
 use oneiric_ui::views::settings::{SETTINGS_WINDOW, SettingsView};
 use std::path::PathBuf;
@@ -107,7 +109,10 @@ const COMPONENTS: &str = "workspace, workspace-empty, first-run, project-without
                           subagents-list, subagent-open, subagent-running, subagents-empty, \
                           changes-list, changes-tree, changes-base, changes-clean, changes-not-a-repository, changes-many, \
                           changes-git-running, changes-git-failed, \
-                          history-commits, history-empty, history-many";
+                          history-commits, history-empty, history-many, \
+                          settings-terminal, settings-terminal-display, \
+                          terminal-panel, terminal-agent-commands, terminal-split, \
+                          terminal-thread, terminal-empty";
 
 /// A stateless preview function (`preview` in a component's module).
 type PreviewFn = fn(&mut Window, &mut App) -> AnyElement;
@@ -124,6 +129,10 @@ enum Component {
     Palette(Box<WorkspaceModel>),
     /// The workspace over a model, its conversation scrolled to the top.
     ScrolledUp(Box<WorkspaceModel>),
+    /// The workspace over a model, with what its terminals show.
+    Terminals(Box<WorkspaceModel>, Box<TerminalFixture>),
+    /// The settings window's Terminal section, scrolled to a heading.
+    TerminalSettings(Box<SettingsModel>, &'static str),
     /// The settings window over a model, with text in its search box, on
     /// a section (`None`: the one it opens on).
     Settings(Box<SettingsModel>, &'static str, Option<SectionId>),
@@ -155,6 +164,16 @@ fn component(name: &str) -> Option<Component> {
                 None,
             ))
         }
+        "settings-terminal" | "settings-terminal-display" => Some(Component::TerminalSettings(
+            Box::new(SettingsModel::fixture(LogLevel::Info)),
+            if name == "settings-terminal" {
+                "Shell"
+            } else {
+                "Display"
+            },
+        )),
+        _ if name.starts_with("terminal-") => WorkspaceModel::fixture_terminals(name)
+            .map(|(model, shown)| Component::Terminals(Box::new(model), Box::new(shown))),
         "settings-appearance" => Some(Component::Settings(
             Box::new(SettingsModel::fixture(LogLevel::Info)),
             "",
@@ -588,8 +607,10 @@ fn main() {
                 | Component::Renaming(..)
                 | Component::Deleting(..)
                 | Component::Palette(..)
+                | Component::Terminals(..)
                 | Component::ScrolledUp(..) => size(px(1200.0), px(720.0)),
                 Component::Settings(..) => SETTINGS_WINDOW,
+                Component::TerminalSettings(..) => size(px(960.0), px(980.0)),
                 Component::Preview(_) => size(px(1280.0), px(980.0)),
             };
             let bounds = Bounds::centered(None, window_size, cx);
@@ -606,8 +627,12 @@ fn main() {
                 },
                 move |window, cx| {
                     // A dialog slides in: capture it once it is still.
-                    let settle =
-                        matches!(component, Component::Deleting(..) | Component::Palette(..));
+                    let settle = matches!(
+                        component,
+                        Component::Deleting(..)
+                            | Component::Palette(..)
+                            | Component::TerminalSettings(..)
+                    );
                     if let Some(path) = out {
                         if settle {
                             window
@@ -636,6 +661,28 @@ fn main() {
                                     view.set_composer_text(composer_text, window, cx);
                                 }
                                 view
+                            });
+                            cx.new(|cx| Root::new(view, window, cx))
+                        }
+                        Component::Terminals(model, shown) => {
+                            let view = cx.new(|cx| {
+                                let mut view = WorkspaceView::new(*model, window, cx);
+                                view.show_terminal_fixture(*shown, window, cx);
+                                view
+                            });
+                            cx.new(|cx| Root::new(view, window, cx))
+                        }
+                        Component::TerminalSettings(model, heading) => {
+                            let model = cx.new(|_| *model);
+                            let view = cx.new(|cx| {
+                                let mut view = SettingsView::new(model, window, cx);
+                                view.select(SectionId::Terminal, window, cx);
+                                view
+                            });
+                            // Its headings are there once it was drawn.
+                            let scrolled = view.clone();
+                            window.on_next_frame(move |window, cx| {
+                                scrolled.update(cx, |view, cx| view.go_to(heading, window, cx));
                             });
                             cx.new(|cx| Root::new(view, window, cx))
                         }

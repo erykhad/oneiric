@@ -33,6 +33,7 @@ use oneiric_protocol::git::{
 };
 use oneiric_protocol::providers::WireProviderStatus;
 use oneiric_protocol::settings::{SettingStatus, Settings};
+use oneiric_protocol::terminal::{TerminalId, WireBlock, WireScript, WireTerminal};
 use oneiric_protocol::transcript::{
     TranscriptChange, WireEntry, WireEntryAt, WireStreaming, WireTask, WireTurn,
 };
@@ -41,6 +42,7 @@ use oneiric_protocol::{
     ProjectId, ServerMessage, ThreadId, WireCommand, WireMachine, WireProject, WireThread,
 };
 use oneiric_ui::view_model::settings::{SETTINGS_CHANGED, SettingWrite};
+use oneiric_ui::view_model::terminals::{TerminalReply, TerminalRequest};
 use oneiric_ui::view_model::{CommandOutcome, NOT_CONNECTED, SubmissionId};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
@@ -168,6 +170,38 @@ pub enum Update {
         seq: u64,
         entry: WireEntryAt,
     },
+    /// The followed thread's terminals.
+    Terminals {
+        thread_id: ThreadId,
+        terminals: Vec<WireTerminal>,
+    },
+    /// What a terminal shows, in place of what was drawn for it.
+    TerminalScreen {
+        terminal_id: TerminalId,
+        columns: u16,
+        lines: u16,
+        text: String,
+        blocks: Vec<WireBlock>,
+    },
+    /// What a terminal wrote since.
+    TerminalOutput {
+        terminal_id: TerminalId,
+        text: String,
+        blocks: Vec<WireBlock>,
+        bell: bool,
+    },
+    /// What became of a terminal request that is answered, or why it was
+    /// not done.
+    TerminalReply {
+        thread_id: ThreadId,
+        reply: Result<TerminalReply, String>,
+    },
+    /// The scripts the thread can run.
+    Scripts {
+        thread_id: ThreadId,
+        scripts: Vec<WireScript>,
+        problem: Option<String>,
+    },
 }
 
 /// What the UI hands to the connection thread.
@@ -206,6 +240,9 @@ enum Submission {
     },
     /// Ask for a commit message drafted for this thread's changes.
     DraftCommitMessage(ThreadId),
+    /// Follow this thread's terminals (or none); kept across reconnects.
+    FollowTerminals(Option<ThreadId>),
+    Terminal(TerminalRequest),
 }
 
 /// Whose request a reply answers: the workspace and the settings window
@@ -216,6 +253,8 @@ enum Origin {
     Setting(SubmissionId),
     /// A commit message drafted for this thread.
     Draft(ThreadId),
+    /// A request about this thread's terminals.
+    Terminal(ThreadId),
 }
 
 impl Submission {
@@ -225,7 +264,12 @@ impl Submission {
             Submission::Command(id, _) => Some(Origin::Command(*id)),
             Submission::Setting(id, _) => Some(Origin::Setting(*id)),
             Submission::DraftCommitMessage(thread_id) => Some(Origin::Draft(*thread_id)),
-            Submission::CheckProviders
+            Submission::Terminal(
+                TerminalRequest::Open { thread_id, .. } | TerminalRequest::EditScripts(thread_id),
+            ) => Some(Origin::Terminal(*thread_id)),
+            Submission::Terminal(_)
+            | Submission::FollowTerminals(_)
+            | Submission::CheckProviders
             | Submission::StageFiles { .. }
             | Submission::ReadChanges { .. }
             | Submission::ReadChangeSources(_)
@@ -246,6 +290,10 @@ impl Origin {
                 thread_id,
                 draft: Err(problem(&outcome)),
             },
+            Origin::Terminal(thread_id) => Update::TerminalReply {
+                thread_id,
+                reply: Err(problem(&outcome)),
+            },
         }
     }
 
@@ -258,6 +306,14 @@ impl Origin {
                     draft: Ok((subject, body)),
                 }
             }
+            (Origin::Terminal(thread_id), Reply::TerminalOpened(id)) => Update::TerminalReply {
+                thread_id,
+                reply: Ok(TerminalReply::Opened(id)),
+            },
+            (Origin::Terminal(thread_id), Reply::ScriptsFile(path)) => Update::TerminalReply {
+                thread_id,
+                reply: Ok(TerminalReply::ScriptsFile(path)),
+            },
             (origin, reply) => origin.outcome(outcome(reply)),
         }
     }
@@ -338,6 +394,20 @@ impl CommandSender {
         let _ = self.submit(Submission::DraftCommitMessage(thread_id));
     }
 
+    /// Follow `thread_id`'s terminals (`None`: stop): they arrive as
+    /// [`Update::Terminals`] and [`Update::TerminalScreen`], then
+    /// [`Update::TerminalOutput`], now and after every reconnect.
+    pub fn watch_terminals(&self, thread_id: Option<ThreadId>) {
+        let _ = self.submit(Submission::FollowTerminals(thread_id));
+    }
+
+    /// Hand over what the terminal panel asks for. What is answered comes
+    /// as [`Update::TerminalReply`]; what is not (typing, a size) is
+    /// dropped while not connected.
+    pub fn terminal(&self, request: TerminalRequest) {
+        let _ = self.submit(Submission::Terminal(request));
+    }
+
     fn submit(&self, submission: Submission) -> Result<(), String> {
         self.0
             .send(submission)
@@ -373,11 +443,12 @@ pub fn start(url: String) -> std::io::Result<Connection> {
 }
 
 /// What the UI follows, followed again on every connection: a thread's
-/// transcript (with its tasks), and a subagent.
+/// transcript (with its tasks), a subagent, and a thread's terminals.
 #[derive(Debug, Default)]
 struct Following {
     thread: Option<ThreadId>,
     subagent: Option<(ThreadId, String)>,
+    terminals: Option<ThreadId>,
 }
 
 /// Why the loop stopped serving a connection.
@@ -478,6 +549,11 @@ async fn serve(
     {
         return Stop::Lost(err.to_string());
     }
+    if following.terminals.is_some()
+        && let Err(err) = client.watch_terminals(following.terminals).await
+    {
+        return Stop::Lost(err.to_string());
+    }
     let stop = loop {
         // Both branches are cancel-safe: `next_message` loses nothing when
         // dropped before a frame arrives, and `recv` never loses a command.
@@ -565,6 +641,33 @@ async fn serve(
                         seq,
                         entry,
                     })) => Update::SubagentChanged { thread_id, task_id, seq, entry },
+                    Ok(Incoming::Message(ServerMessage::Terminals { thread_id, terminals })) => {
+                        Update::Terminals { thread_id, terminals }
+                    }
+                    Ok(Incoming::Message(ServerMessage::TerminalScreen {
+                        terminal_id,
+                        cols,
+                        rows,
+                        text,
+                        blocks,
+                    })) => Update::TerminalScreen {
+                        terminal_id,
+                        columns: cols,
+                        lines: rows,
+                        text,
+                        blocks,
+                    },
+                    Ok(Incoming::Message(ServerMessage::TerminalOutput {
+                        terminal_id,
+                        text,
+                        blocks,
+                        bell,
+                    })) => Update::TerminalOutput { terminal_id, text, blocks, bell },
+                    Ok(Incoming::Message(ServerMessage::Scripts {
+                        thread_id,
+                        scripts,
+                        problem,
+                    })) => Update::Scripts { thread_id, scripts, problem },
                     // The daemon is about to close the connection.
                     Ok(Incoming::Message(ServerMessage::Error { message })) => break Stop::Lost(message),
                     // Nothing else is sent once connected.
@@ -602,6 +705,11 @@ async fn serve(
                             },
                         }
                     }
+                    Submission::FollowTerminals(thread_id) => {
+                        following.terminals = thread_id;
+                        client.watch_terminals(thread_id).await
+                    }
+                    Submission::Terminal(request) => terminal(&mut client, request).await,
                     Submission::ReadTranscript { thread_id, before } => {
                         client.read_transcript(thread_id, before).await
                     }
@@ -670,7 +778,45 @@ async fn serve(
     stop
 }
 
-/// Why `outcome` brought no draft, in words for the user.
+/// The size a terminal opens in: the view that shows it gives it its own at
+/// once.
+const FIRST_SIZE: (u16, u16) = (80, 24);
+
+async fn terminal(
+    client: &mut Client<Origin>,
+    request: TerminalRequest,
+) -> Result<(), oneiric_client::ClientError> {
+    match request {
+        TerminalRequest::Open {
+            thread_id,
+            what,
+            beside,
+        } => {
+            let origin = Origin::Terminal(thread_id);
+            client
+                .open_terminal(thread_id, what, beside, FIRST_SIZE, origin)
+                .await
+        }
+        TerminalRequest::Input { terminal_id, text } => {
+            client.terminal_input(terminal_id, text).await
+        }
+        TerminalRequest::Resize {
+            terminal_id,
+            columns,
+            lines,
+        } => client.resize_terminal(terminal_id, (columns, lines)).await,
+        TerminalRequest::Restart(terminal_id) => client.restart_terminal(terminal_id).await,
+        TerminalRequest::Close(terminal_id) => client.close_terminal(terminal_id).await,
+        TerminalRequest::ReadScripts(thread_id) => client.read_scripts(thread_id).await,
+        TerminalRequest::EditScripts(thread_id) => {
+            client
+                .edit_scripts(thread_id, Origin::Terminal(thread_id))
+                .await
+        }
+    }
+}
+
+/// Why `outcome` brought no reply, in words for the user.
 fn problem(outcome: &CommandOutcome) -> String {
     match outcome {
         CommandOutcome::Rejected(reason)
@@ -693,6 +839,8 @@ fn outcome(reply: Reply) -> CommandOutcome {
         // Only a draft request gets this, and it is read as a draft
         // ([`Origin::reply`]) before it gets here.
         Reply::CommitMessageDraft { .. } => CommandOutcome::Accepted,
+        // Nor these but a terminal request, which reads them the same way.
+        Reply::TerminalOpened(_) | Reply::ScriptsFile(_) => CommandOutcome::Accepted,
     }
 }
 
@@ -713,6 +861,7 @@ async fn refusing_commands<T>(
             command = commands.recv() => match command? {
                 Submission::Follow(thread_id) => following.thread = thread_id,
                 Submission::FollowSubagent(subagent) => following.subagent = subagent,
+                Submission::FollowTerminals(thread_id) => following.terminals = thread_id,
                 // An earlier page, a check of the providers and a git
                 // status refresh are dropped: the next connection sends the
                 // newest page and the git status as it follows the thread,

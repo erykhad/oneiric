@@ -193,6 +193,41 @@ impl Viewer {
     }
 }
 
+/// A shell the user ends closes its terminal. One that ends as the daemon
+/// does, when the whole machine stops, comes back.
+#[tokio::test]
+async fn a_shell_that_ends_closes_its_terminal_but_not_for_a_restart() {
+    let mut daemon = daemon().await;
+    let root = tempfile::tempdir().unwrap();
+    let mut viewer = Viewer::connect(&daemon).await;
+    viewer.project(root.path()).await;
+    let thread = viewer.thread().await;
+    viewer.watch(thread).await;
+    let id = viewer.opened(thread, SHELL).await;
+    viewer.run(id, "echo before").await;
+    // Older than a shell that failed to start.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    viewer
+        .client
+        .terminal_input(id, "exit\r".into())
+        .await
+        .unwrap();
+    viewer
+        .until("the close", |viewer| viewer.terminals.is_empty())
+        .await;
+    daemon.restart().await;
+    let mut viewer = Viewer::connect(&daemon).await;
+    viewer.watch(thread).await;
+    viewer
+        .until("the terminal", |viewer| {
+            viewer
+                .drawn
+                .get(&id)
+                .is_some_and(|drawn| drawn.contains("before"))
+        })
+        .await;
+}
+
 /// A daemon whose shells start without the user's own profile, on disk so
 /// it can restart.
 async fn daemon() -> TestDaemon {
@@ -271,9 +306,15 @@ async fn a_shell_runs_in_the_threads_folder_for_every_client_that_looks() {
         variable("FROM_DOTENV")
     );
     viewer.run(id, &command).await;
-    // Thread 1 has the block of ports after the first.
+    // Whichever ten are free: another test may hold some for a moment.
+    let port = |drawn: &str| {
+        let (_, port) = drawn.rsplit_once("port ")?;
+        let (port, _) = port.split_once(" dotted")?;
+        port.parse::<u16>().ok()
+    };
     let drawn = &viewer.drawn[&id];
-    assert!(drawn.contains("port 20010 dotted"), "{drawn:?}");
+    let first = port(drawn).unwrap_or_else(|| panic!("no port in {drawn:?}"));
+    assert!((20_000..40_000).contains(&first) && first.is_multiple_of(10));
     viewer
         .until("the prompt in the list", |viewer| {
             viewer.terminal(id).unwrap().state == WireTerminalState::Idle
@@ -292,7 +333,7 @@ async fn a_shell_runs_in_the_threads_folder_for_every_client_that_looks() {
     late.until("the screen", |late| {
         late.drawn
             .get(&id)
-            .is_some_and(|drawn| drawn.contains("port 20010 dotted"))
+            .is_some_and(|drawn| port(drawn) == Some(first))
     })
     .await;
     assert_eq!(late.blocks[&id], viewer.blocks[&id]);

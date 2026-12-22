@@ -12,9 +12,25 @@ use alacritty_terminal::term::TermMode;
 use alacritty_terminal::term::cell::{Cell, Flags, Hyperlink};
 use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor};
 
+/// The most text a screen is drawn with, so that it always fits a message:
+/// the oldest of a longer scrollback is left out.
+const MOST_TEXT: usize = 4 * 1024 * 1024;
+
 /// What the grid `term` shows (the alternate screen's, while a program
 /// uses it) holds, from an empty terminal with the cursor at the top left.
 pub(crate) fn grid<T: EventListener>(term: &Term<T>) -> String {
+    let mut first = term.topmost_line();
+    loop {
+        let drawn = grid_from(term, first);
+        if drawn.len() <= MOST_TEXT || first >= Line(0) {
+            return drawn;
+        }
+        // Half of what is left of the scrollback.
+        first = Line(first.0 / 2);
+    }
+}
+
+fn grid_from<T: EventListener>(term: &Term<T>, first: Line) -> String {
     let grid = term.grid();
     let cursor = grid.cursor.point;
     let history = term.history_size();
@@ -31,7 +47,7 @@ pub(crate) fn grid<T: EventListener>(term: &Term<T>) -> String {
     };
     let mut out = String::new();
     let mut style = Style::default();
-    let mut line = term.topmost_line();
+    let mut line = first;
     while line <= last {
         let row = &grid[line];
         let wraps = row[term.last_column()].flags.contains(Flags::WRAPLINE);

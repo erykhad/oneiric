@@ -43,6 +43,9 @@
 //!   command did not go through. A thread's sidebar row says what it is
 //!   doing after its age (running, waiting for a usage limit, needing
 //!   approval), as the design's two-line rows do.
+//!   A thread whose agent runs in a terminal shows that terminal in the
+//!   conversation's place. Under the conversation, or beside it, the
+//!   terminal panel ([`terminals`]) while it is open.
 //! - Right: one panel at a time ([`crate::view_model::RightPanel`]), as
 //!   Zed's dock shows them. The review: Changes and History tabs
 //!   ([`crate::view_model::RightTab`]): Changes lists the selected
@@ -54,7 +57,7 @@
 //!   opening to its conversation.
 //! - Status bar: while the sidebar is collapsed, the button that brings it
 //!   back; the problem the notice names, in its tone; and at its end a
-//!   button per panel, the subagents' (with how many run) then the
+//!   button per panel, the terminal's, the subagents' (with how many run) then the
 //!   review's, each showing its panel or hiding the pane while it shows
 //!   it.
 
@@ -68,6 +71,7 @@ use crate::view_model::auto_resume::{
     self, AUTO_RESUME_HEADING, AUTO_RESUME_LABEL, AutoResumeChoice, AutoResumeOption,
 };
 mod subagents;
+pub(crate) mod terminals;
 use gpui::{
     Action, Anchor, AnyElement, App, AppContext as _, Context, DismissEvent, Entity, EventEmitter,
     FocusHandle, Focusable, FollowMode, InteractiveElement as _, IntoElement, KeyBinding,
@@ -157,6 +161,9 @@ pub enum WorkspaceEvent {
     /// for the commit message editor. It arrives through
     /// [`WorkspaceView::commit_draft`].
     DraftCommitMessage { thread_id: ThreadId },
+    /// Do this with a terminal; what is answered arrives through
+    /// [`WorkspaceView::terminal_reply`].
+    Terminal(crate::view_model::terminals::TerminalRequest),
 }
 
 actions!(
@@ -206,7 +213,10 @@ pub const KEY_CONTEXT: &str = "Workspace";
 /// never while a text field (gpui-component's `Input`, anywhere in the
 /// focus path) has focus, so Backspace with a modifier only ever edits
 /// text there, on every platform.
-const ROW_KEY_CONTEXT: &str = "Workspace && !Input";
+const ROW_KEY_CONTEXT: &str = "Workspace && !Input && !Terminal";
+/// Where the workspace's other keys act: anywhere but in a terminal, whose
+/// program may know them.
+const SHORTCUT_CONTEXT: &str = "Workspace && !Terminal";
 
 /// A keystroke with the platform's main modifier: Cmd on macOS, Ctrl
 /// elsewhere.
@@ -246,19 +256,22 @@ fn key_label(keys: &'static str) -> SharedString {
 /// The workspace's keys: F2 renames what is selected, Del or
 /// Ctrl+Backspace deletes it (after asking), Shift+Backspace archives it,
 /// Ctrl+G shows or hides the archive, Ctrl+K opens the command palette,
-/// Ctrl+O adds a project, Ctrl+. stops the selected thread's turn. A field
-/// that has focus takes Del and Backspace first.
+/// Ctrl+O adds a project, Ctrl+. stops the selected thread's turn, and
+/// Ctrl+` shows or hides its terminals. A field that has focus takes Del
+/// and Backspace first, and a terminal every key but its panel's.
 pub fn key_bindings() -> Vec<KeyBinding> {
-    vec![
-        KeyBinding::new("f2", Rename, Some(KEY_CONTEXT)),
-        KeyBinding::new("delete", Delete, Some(KEY_CONTEXT)),
+    let mut bindings = vec![
+        KeyBinding::new("f2", Rename, Some(SHORTCUT_CONTEXT)),
+        KeyBinding::new("delete", Delete, Some(SHORTCUT_CONTEXT)),
         KeyBinding::new(DELETE_THREAD_KEY, Delete, Some(ROW_KEY_CONTEXT)),
         KeyBinding::new(ARCHIVE_THREAD_KEY, ArchiveThread, Some(ROW_KEY_CONTEXT)),
-        KeyBinding::new(TOGGLE_ARCHIVE_KEY, ToggleArchive, Some(KEY_CONTEXT)),
-        KeyBinding::new(COMMAND_PALETTE_KEY, CommandPalette, Some(KEY_CONTEXT)),
-        KeyBinding::new(ADD_PROJECT_KEY, AddProject, Some(KEY_CONTEXT)),
-        KeyBinding::new(STOP_TURN_KEY, StopTurn, Some(KEY_CONTEXT)),
-    ]
+        KeyBinding::new(TOGGLE_ARCHIVE_KEY, ToggleArchive, Some(SHORTCUT_CONTEXT)),
+        KeyBinding::new(COMMAND_PALETTE_KEY, CommandPalette, Some(SHORTCUT_CONTEXT)),
+        KeyBinding::new(ADD_PROJECT_KEY, AddProject, Some(SHORTCUT_CONTEXT)),
+        KeyBinding::new(STOP_TURN_KEY, StopTurn, Some(SHORTCUT_CONTEXT)),
+    ];
+    bindings.extend(terminals::key_bindings());
+    bindings
 }
 
 /// The app's menus, for `cx.set_menus`: the title bar draws them on
@@ -318,6 +331,9 @@ pub fn app_menus() -> Vec<Menu> {
                 MenuItem::action(TOGGLE_SIDEBAR_LABEL, ToggleSidebar),
                 MenuItem::action(TOGGLE_ARCHIVE_LABEL, ToggleArchive),
                 MenuItem::action(TOGGLE_RIGHT_PANEL_LABEL, ToggleRightPanel),
+                MenuItem::separator(),
+                MenuItem::action(terminals::TOGGLE_LABEL, terminals::ToggleTerminal),
+                MenuItem::action(terminals::NEW_LABEL, terminals::NewTerminal),
             ],
             disabled: false,
         },
@@ -384,6 +400,12 @@ const REMOVE_QUEUED_LABEL: &str = "Remove from queue";
 /// a paused queue's title adds.
 const SENDING_LABEL: &str = "Sending…";
 const PAUSED_LABEL: &str = " · Paused";
+/// A draft's choice of what its thread runs.
+const RUNS_CLAUDE_LABEL: &str = "Claude";
+const RUNS_TERMINAL_LABEL: &str = "Terminal";
+const RUNS_MENU_WIDTH: Pixels = px(260.);
+const TERMINAL_PLACEHOLDER: &str = "A command to run, like codex, or nothing for a shell…";
+const REMOVE_EXCERPT_LABEL: &str = "Leave out";
 const X_ICON: &str = "icons/x.svg";
 /// A row of the queue over the composer, as the design's queued message.
 const QUEUE_ROW_HEIGHT: Pixels = px(32.);
@@ -421,6 +443,7 @@ const CHEVRON_DOWN_ICON: &str = "icons/chevron-down.svg";
 pub(super) const CHEVRON_RIGHT_ICON: &str = "icons/chevron-right.svg";
 const ARCHIVE_ICON: &str = "icons/archive.svg";
 const TRASH_ICON: &str = "icons/trash-2.svg";
+const TERMINAL_ICON: &str = "icons/terminal.svg";
 const PENCIL_ICON: &str = "icons/pencil.svg";
 const SHIELD_ICON: &str = "icons/shield.svg";
 const CLOCK_ICON: &str = "icons/clock.svg";
@@ -523,6 +546,8 @@ pub struct WorkspaceView {
     subagent_rows: Vec<TranscriptRow>,
     /// The subagent those rows are of.
     subagent_shown: Option<(ThreadId, String)>,
+    /// The followed thread's terminals, drawn.
+    terminal_views: terminals::TerminalViews,
 }
 
 /// The title bar's open menu ([`MenuBar::open`]): the popup that shows its
@@ -624,6 +649,7 @@ impl WorkspaceView {
             },
             subagent_rows: Vec::new(),
             subagent_shown: None,
+            terminal_views: terminals::TerminalViews::default(),
             _ticks: cx.spawn(async move |this, cx| {
                 loop {
                     cx.background_executor().timer(AGE_TICK).await;
@@ -698,6 +724,7 @@ impl WorkspaceView {
     pub fn set_status(&mut self, status: ConnectionStatus, cx: &mut Context<Self>) {
         if matches!(status, ConnectionStatus::Disconnected(_)) {
             self.model.transcript_mut().disconnected();
+            self.model.terminals_mut().disconnected();
         }
         self.model.set_status(status);
         cx.notify();
@@ -845,6 +872,7 @@ impl WorkspaceView {
         self.model
             .transcript_mut()
             .page(thread_id, before, seq, turns, earlier);
+        self.sync_agent_terminal(cx);
         cx.notify();
     }
 
@@ -857,6 +885,7 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         self.model.transcript_mut().changed(thread_id, seq, change);
+        self.sync_agent_terminal(cx);
         cx.notify();
     }
 
@@ -1253,6 +1282,7 @@ impl WorkspaceView {
     /// Start a new thread in `group`, with the composer focused.
     fn start_draft(&mut self, group: Group, window: &mut Window, cx: &mut Context<Self>) {
         self.model.start_draft(group);
+        self.sync_draft_placeholder(window, cx);
         self.composer
             .update(cx, |input, cx| input.focus(window, cx));
         cx.notify();
@@ -1647,6 +1677,12 @@ impl WorkspaceView {
         });
         // No header: the title bar names what is shown.
         match self.model.center() {
+            Center::Terminal { waiting, .. } => {
+                let terminal = self.render_agent_terminal(waiting, cx);
+                Pane::new()
+                    .body(div().children(notice))
+                    .body(div().flex_1().min_h_0().child(terminal))
+            }
             Center::Thread { .. } => Pane::new()
                 .body(div().children(notice))
                 .body(self.render_conversation(cx))
@@ -1928,6 +1964,10 @@ impl WorkspaceView {
             Some(meter) => bar.end(UsageIndicator::new(meter)),
             None => bar,
         };
+        let bar = match self.terminal_toggle(cx) {
+            Some(toggle) => bar.end(toggle),
+            None => bar,
+        };
         bar.end(self.subagents_toggle(cx))
             .end(self.right_panel_toggle(cx))
     }
@@ -2070,7 +2110,16 @@ impl WorkspaceView {
             ),
         };
         let composer = input.read(cx);
-        let ready = composer_ready(&composer.value());
+        // Output from a terminal is something to send, and a shell needs no
+        // command.
+        let has_more = match kind {
+            ComposerKind::Draft => self.model.draft_in_terminal(),
+            ComposerKind::Message => self
+                .model
+                .selected_thread()
+                .is_some_and(|id| !self.model.terminals().attached(id).is_empty()),
+        };
+        let ready = has_more || composer_ready(&composer.value());
         let focused = composer.focus_handle(cx).is_focused(window);
         // While the thread runs a turn, Stop takes Send's place (Enter
         // still sends what is typed).
@@ -2148,6 +2197,7 @@ impl WorkspaceView {
             .flex()
             .items_center()
             .children(mode)
+            .children((kind == ComposerKind::Draft).then(|| self.render_runs(cx)))
             .child(div().flex_1())
             .child(send);
         let hint = div()
@@ -2209,10 +2259,150 @@ impl WorkspaceView {
                     .when_some(queue, |composer, queue| {
                         composer.child(self.render_queue(queue, cx))
                     })
+                    .when(kind == ComposerKind::Message, |composer| {
+                        composer.children(self.render_excerpts(cx))
+                    })
                     .child(field)
                     .child(toolbar),
             )
             .child(hint)
+    }
+
+    /// What a draft's thread runs: Claude, or a program in a terminal.
+    fn render_runs(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let in_terminal = self.model.draft_in_terminal();
+        let view = cx.entity().downgrade();
+        let label = if in_terminal {
+            RUNS_TERMINAL_LABEL
+        } else {
+            RUNS_CLAUDE_LABEL
+        };
+        MenuTrigger::new(
+            Tag::new(selector::DRAFT_RUNS, Role::Button, label),
+            TriggerFace::Picker,
+        )
+        .dropdown_menu(move |menu, _, _| {
+            [
+                (RUNS_CLAUDE_LABEL, "A conversation", false),
+                (
+                    RUNS_TERMINAL_LABEL,
+                    "Any agent’s own program, or a shell",
+                    true,
+                ),
+            ]
+            .into_iter()
+            .fold(
+                menu.min_w(RUNS_MENU_WIDTH),
+                |menu, (label, about, value)| {
+                    let view = view.clone();
+                    menu.item(
+                        PopupMenuItem::element(move |_, cx| {
+                            div().flex().flex_col().child(label).child(
+                                div()
+                                    .typography(TextSize::Meta, cx)
+                                    .text_color(cx.colors().text_muted)
+                                    .child(about),
+                            )
+                        })
+                        .accessibility_label(label)
+                        .checked(value == in_terminal)
+                        .on_click(move |_, window, cx| {
+                            let _ = view.update(cx, |this, cx| {
+                                this.run_in_terminal(value, window, cx);
+                            });
+                        }),
+                    )
+                },
+            )
+        })
+    }
+
+    /// Choose whether the draft's thread runs a program in a terminal: its
+    /// composer then takes the command.
+    pub fn run_in_terminal(
+        &mut self,
+        in_terminal: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.model.set_draft_in_terminal(in_terminal);
+        self.sync_draft_placeholder(window, cx);
+        let focus = self.composer.focus_handle(cx);
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+
+    fn sync_draft_placeholder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let placeholder = if self.model.draft_in_terminal() {
+            TERMINAL_PLACEHOLDER
+        } else {
+            COMPOSER_PLACEHOLDER
+        };
+        self.composer.update(cx, |composer, cx| {
+            composer.set_placeholder(placeholder, window, cx);
+        });
+    }
+
+    /// The terminal output that goes with the next message (board 2): a
+    /// chip each, which takes it off.
+    fn render_excerpts(&self, cx: &Context<Self>) -> Option<impl IntoElement + use<>> {
+        let thread_id = self.model.selected_thread()?;
+        let labels: Vec<String> = self
+            .model
+            .terminals()
+            .attached(thread_id)
+            .iter()
+            .map(|excerpt| excerpt.label())
+            .collect();
+        if labels.is_empty() {
+            return None;
+        }
+        let colors = cx.colors();
+        let chips = labels.into_iter().enumerate().map(|(index, label)| {
+            div()
+                .h(px(22.))
+                .max_w_full()
+                .pl_1p5()
+                .flex()
+                .items_center()
+                .gap(px(5.))
+                .rounded(Radius::Control.px())
+                .bg(colors.element_background)
+                .typography(TextSize::Meta, cx)
+                .text_color(colors.color(Color::Secondary))
+                .child(
+                    Icon::empty()
+                        .path(TERMINAL_ICON)
+                        .size(IconSize::XSmall.px()),
+                )
+                .child(div().min_w_0().truncate().child(label.clone()))
+                .child(
+                    IconButton::new(
+                        Tag::new(
+                            selector::excerpt_remove(index),
+                            Role::Button,
+                            REMOVE_EXCERPT_LABEL,
+                        ),
+                        Icon::empty().path(X_ICON),
+                    )
+                    .control_size(ControlSize::Chip)
+                    .icon_size(IconSize::XSmall)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.model.terminals_mut().detach(thread_id, index);
+                        cx.notify();
+                    })),
+                )
+                .tagged(Tag::new(selector::excerpt(index), Role::ListItem, label))
+        });
+        Some(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_1()
+                .px(COMPOSER_FIELD_X)
+                .pt(COMPOSER_FIELD_TOP)
+                .children(chips),
+        )
     }
 
     /// The selected thread's queue, at the top of its composer's box, as
@@ -2447,6 +2637,7 @@ fn sidebar_row(
             id,
             title,
             agent,
+            terminal,
             age,
             status,
             selected,
@@ -2528,7 +2719,15 @@ fn sidebar_row(
             ListRow::new(Tag::new(selector::thread_row(id), Role::ListItem, &title))
                 .height(height)
                 .nested()
-                .marker(AgentMark::new(agent))
+                .map(|row| match terminal {
+                    true => row.marker(
+                        Icon::empty()
+                            .path(TERMINAL_ICON)
+                            .size(IconSize::Small.px())
+                            .text_color(cx.colors().color(Color::Muted)),
+                    ),
+                    false => row.marker(AgentMark::new(agent)),
+                })
                 .detail(detail)
                 .selected(selected)
                 .map(|row| actions.into_iter().fold(row, ListRow::end_on_hover))
@@ -2802,8 +3001,10 @@ impl Render for WorkspaceView {
         let main = if full_screen {
             self.render_right(window, cx).into_any_element()
         } else {
+            let centre = self.render_center(window, cx).into_any_element();
+            let centre = self.with_terminals(centre, window, cx);
             h_resizable("workspace-main")
-                .child(resizable_panel().child(self.render_center(window, cx)))
+                .child(resizable_panel().child(centre))
                 .child(
                     resizable_panel()
                         .size(RIGHT_WIDTH)
@@ -2848,6 +3049,8 @@ impl Render for WorkspaceView {
                     .on_action(cx.listener(Self::archive_selected))
                     .on_action(cx.listener(Self::delete_selected))
                     .on_action(cx.listener(Self::stop_turn))
+                    .on_action(cx.listener(Self::toggle_terminal))
+                    .on_action(cx.listener(Self::new_terminal))
             })
             .on_action(cx.listener(Self::new_thread))
             .on_action(cx.listener(Self::command_palette))

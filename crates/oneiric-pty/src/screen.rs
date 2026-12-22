@@ -239,9 +239,7 @@ impl Screen {
                     self.blocks.remove(0);
                 }
                 self.changed(fed);
-                Some(format!(
-                    "\x1b]8;id={PROMPT_LINK}{id};{PROMPT_LINK}{id}\x1b\\"
-                ))
+                Some(format!("\x1b]8;id=prompt-{id};{PROMPT_LINK}{id}\x1b\\"))
             }
             "B" => Some("\x1b]8;;\x1b\\".to_owned()),
             "E" => {
@@ -641,7 +639,7 @@ mod tests {
         let prompt = screen.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07");
         assert_eq!(
             prompt.text,
-            "\x1b]8;id=oneiric-prompt:1;oneiric-prompt:1\x1b\\$ \x1b]8;;\x1b\\"
+            "\x1b]8;id=prompt-1;oneiric-prompt:1\x1b\\$ \x1b]8;;\x1b\\"
         );
         assert_eq!(prompt.blocks[0].state, BlockState::Prompt);
         assert!(screen.running().is_none());
@@ -724,6 +722,21 @@ mod tests {
         assert_eq!(fed.blocks[0].id, 2);
         assert_eq!(text(&again.term).trim_end(), "$ x\nout\n$");
         assert!(again.term.mode().contains(TermMode::SHOW_CURSOR));
+    }
+
+    /// A screen too long for one message loses its oldest lines, not its
+    /// latest.
+    #[test]
+    fn a_very_long_scrollback_is_cut_at_its_start() {
+        let size = Size { cols: 200, rows: 5 };
+        let mut screen = Screen::new(size, 50_000);
+        let line = "x".repeat(190);
+        for number in 0..40_000 {
+            screen.feed(format!("{number} {line}\r\n").as_bytes());
+        }
+        let snapshot = screen.snapshot();
+        assert!(snapshot.len() < 5 * 1024 * 1024, "{}", snapshot.len());
+        assert!(!snapshot.contains("\n1 x") && snapshot.contains("\n39999 x"));
     }
 
     #[test]

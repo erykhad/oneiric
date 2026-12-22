@@ -504,6 +504,14 @@ mod tests {
                 "providers.claude.model",
                 "providers.claude.path",
                 "providers.claude.permissionMode",
+                "terminal.activateVenv",
+                "terminal.arguments",
+                "terminal.env",
+                "terminal.loadDotEnv",
+                "terminal.restore",
+                "terminal.scrollback",
+                "terminal.shell",
+                "terminal.startIn",
             ]
         );
         assert_eq!(

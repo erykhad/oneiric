@@ -5,6 +5,11 @@ use oneiric_protocol::{
     WireThreadStatus, WireWorktree, WireWorktreeStatus,
 };
 
+use oneiric_protocol::terminal::{
+    PROMPT_LINK, TerminalId, WireBlock, WireBlockState, WireScript, WireTerminal, WireTerminalKind,
+    WireTerminalState,
+};
+
 use super::{RightPanel, WorkspaceModel};
 use crate::clock::unix_now_ms;
 
@@ -1627,3 +1632,178 @@ pub const SUBAGENTS_FIXTURES: [&str; 4] = [
     "subagent-running",
     "subagents-empty",
 ];
+
+/// The gallery's terminals, after the design canvas's boards 1 to 4.
+pub const TERMINAL_FIXTURES: [&str; 5] = [
+    "terminal-panel",
+    "terminal-agent-commands",
+    "terminal-split",
+    "terminal-thread",
+    "terminal-empty",
+];
+
+/// What the daemon would send for a [`TERMINAL_FIXTURES`] scenario.
+#[derive(Debug, Clone, Default)]
+pub struct TerminalFixture {
+    pub thread_id: Option<ThreadId>,
+    pub terminals: Vec<WireTerminal>,
+    /// What each shows, with its commands.
+    pub screens: Vec<(TerminalId, String, Vec<WireBlock>)>,
+    pub scripts: Vec<WireScript>,
+}
+
+impl WorkspaceModel {
+    /// A [`TERMINAL_FIXTURES`] scenario: the selected thread with its
+    /// panel open, and what its terminals show.
+    pub fn fixture_terminals(name: &str) -> Option<(Self, TerminalFixture)> {
+        let mut model = Self::fixture_conversation("conversation-tools")?;
+        let thread_id = model.selected_thread()?;
+        let shell = |id: u64, tab: u64| WireTerminal {
+            terminal_id: TerminalId::new(id),
+            tab,
+            kind: WireTerminalKind::Shell,
+            shell: "zsh".into(),
+            title: None,
+            folder: "/work/acme-web/.worktrees/eng-412".into(),
+            state: WireTerminalState::Idle,
+            port: None,
+        };
+        let dev = |tab: u64| WireTerminal {
+            kind: WireTerminalKind::Command {
+                name: "dev".into(),
+                command: "pnpm dev".into(),
+            },
+            state: WireTerminalState::Running,
+            port: Some(5174),
+            ..shell(2, tab)
+        };
+        let (typed, blocks) = session();
+        let zsh = (TerminalId::new(1), typed, blocks);
+        let vite = (
+            TerminalId::new(2),
+            "\x1b[32m  VITE v6.2.1  ready in 412 ms\x1b[0m\r\n\r\n  ➜  Local:   \
+             \x1b[34mhttp://localhost:5174/\x1b[0m\r\n\x1b[90m  ➜  Network: use --host to \
+             expose\x1b[0m\r\n\x1b[35m[api]\x1b[0m listening on :5174\r\n"
+                .to_owned(),
+            Vec::new(),
+        );
+        let scripts = [("dev", "pnpm dev"), ("test:watch", "pnpm vitest")]
+            .map(|(name, command)| WireScript {
+                name: name.into(),
+                command: command.into(),
+            })
+            .into();
+        let (terminals, screens) = match name {
+            "terminal-panel" => (vec![shell(1, 1), dev(2)], vec![zsh, vite]),
+            // With no terminal of the user's, the agent's tab is the open
+            // one.
+            "terminal-agent-commands" => (Vec::new(), Vec::new()),
+            "terminal-split" => (vec![dev(1), shell(1, 1)], vec![zsh, vite]),
+            "terminal-empty" => {
+                model = Self::fixture_conversation("conversation-empty")?;
+                (Vec::new(), Vec::new())
+            }
+            "terminal-thread" => {
+                let mut model = Self::fixture_with_projects();
+                let mut thread = WireThread {
+                    title: "Flaky export test".into(),
+                    terminal: Some("claude".into()),
+                    ..Self::fixture_thread(4)
+                };
+                thread.project_id = Some(ProjectId::new(1));
+                model.upsert_thread(&thread);
+                model.select_thread(thread.thread_id);
+                let agent = WireTerminal {
+                    kind: WireTerminalKind::Agent {
+                        command: "claude".into(),
+                    },
+                    ..shell(1, 1)
+                };
+                let fixture = TerminalFixture {
+                    thread_id: Some(thread.thread_id),
+                    terminals: vec![agent],
+                    screens: vec![zsh],
+                    scripts: Vec::new(),
+                };
+                return Some((model, fixture));
+            }
+            _ => return None,
+        };
+        let thread_id = model.selected_thread().unwrap_or(thread_id);
+        model.terminals.show(thread_id);
+        let fixture = TerminalFixture {
+            thread_id: Some(thread_id),
+            terminals,
+            screens,
+            scripts,
+        };
+        Some((model, fixture))
+    }
+
+    /// A thread as the daemon sends one, with nothing to say of it.
+    fn fixture_thread(id: u64) -> WireThread {
+        WireThread {
+            thread_id: ThreadId::new(id),
+            project_id: None,
+            title: String::new(),
+            created_at_ms: minutes_ago(1),
+            archived_at_ms: None,
+            status: Default::default(),
+            queue: Vec::new(),
+            queue_paused: false,
+            retry_turns: Vec::new(),
+            approvals: Vec::new(),
+            auto_resume: None,
+            permission_mode: None,
+            worktree: None,
+            git: None,
+            terminal: None,
+        }
+    }
+}
+
+/// What a shell shows after a few commands, as the daemon sends it.
+fn session() -> (String, Vec<WireBlock>) {
+    let ran = [
+        (
+            "pnpm vitest run rateLimit",
+            Some(0),
+            "\x1b[32m✓\x1b[0m src/server/middleware/rateLimit.test.ts (6 tests) 41ms\r\n\
+             \x1b[90m Test Files  1 passed (1)\r\n      Tests  6 passed (6)\x1b[0m\r\n",
+        ),
+        (
+            "pnpm lint",
+            Some(1),
+            "src/server/routes/export.ts\r\n  \x1b[31m3:10  error\x1b[0m  'formatRow' is \
+             defined but never used\r\n",
+        ),
+        (
+            "git log --oneline -2",
+            Some(0),
+            "\x1b[33me7f0c21\x1b[0m Remove unused formatRow import\r\n\x1b[33m8d2b771\x1b[0m \
+             Wire limiter into /api/export\r\n",
+        ),
+        ("", None, ""),
+    ];
+    let mut text = String::new();
+    let mut blocks = Vec::new();
+    for (id, (command, exit_code, output)) in (1..).zip(ran) {
+        text.push_str(&format!(
+            "\x1b]8;id=prompt-{id};{PROMPT_LINK}{id}\x1b\\\x1b[34meng-412\x1b[0m \x1b[90m❯\x1b[0m \
+             \x1b]8;;\x1b\\{command}"
+        ));
+        if exit_code.is_some() {
+            text.push_str("\r\n");
+            text.push_str(output);
+        }
+        blocks.push(WireBlock {
+            id,
+            command: exit_code.map(|_| command.to_owned()),
+            state: match exit_code {
+                Some(_) => WireBlockState::Finished { exit_code },
+                None => WireBlockState::Prompt,
+            },
+        });
+    }
+    (text, blocks)
+}

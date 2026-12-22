@@ -9,16 +9,22 @@
 //! window asks. What a click asks for comes from the model
 //! ([`SettingsChange`]); the view only passes it on.
 
+use std::collections::HashMap;
+
 use gpui::{
     AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, Hsla, IntoElement,
-    KeyBinding, ParentElement, PathPromptOptions, Pixels, Render, Role, SharedString, Size, Styled,
-    Subscription, Window, WindowControlArea, actions, div, prelude::*, px,
+    KeyBinding, ParentElement, PathPromptOptions, Pixels, Render, Role, ScrollAnchor, ScrollHandle,
+    SharedString, Size, Styled, Subscription, Window, WindowControlArea, actions, div, prelude::*,
+    px,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_component::switch::Switch;
 use gpui_component::{Disableable as _, Icon, Sizable as _};
 
-use crate::components::{AgentMark, TRAFFIC_LIGHTS, WindowCaptions};
+use crate::components::{
+    AgentMark, IconButton, MenuTrigger, TRAFFIC_LIGHTS, TriggerFace, WindowCaptions,
+};
 use crate::elements::{Accessible as _, Tag, selector};
 use crate::theme::{
     ActiveColors as _, BarHeight, ControlSize, HEADING_WEIGHT, IconSize, OneiricColors, Radius,
@@ -26,8 +32,8 @@ use crate::theme::{
 };
 use crate::view_model::settings::providers::{ProviderCard, ProviderList};
 use crate::view_model::settings::{
-    ChoiceOption, ClientPreferences, Page, PathValue, Row, RowControl, SectionId, SectionItem,
-    SettingsChange, SettingsModel, ThemeOption,
+    ChoiceOption, ClientPreferences, OWN_VARIABLES, Page, PathValue, Row, RowControl, SECTIONS,
+    SectionId, SectionItem, SettingsChange, SettingsModel, ThemeOption,
 };
 use crate::view_model::{AgentKind, CommandOutcome, SubmissionId};
 use oneiric_protocol::usage::WireProvider;
@@ -94,7 +100,33 @@ pub struct SettingsView {
     search: Entity<InputState>,
     section: SectionId,
     focus: FocusHandle,
+    /// The fields of the rows that take text, by what each is for
+    /// ([`Self::sync_fields`]).
+    fields: HashMap<FieldId, Field>,
+    /// Where the page is scrolled to, and its headings.
+    scroll: ScrollHandle,
+    headings: HashMap<&'static str, ScrollAnchor>,
     _subscriptions: Vec<Subscription>,
+}
+
+/// What a field on the page is for.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum FieldId {
+    /// The value of the row with this key.
+    Row(String),
+    /// The value of a variable of the row with this key.
+    Variable(String, String),
+    /// The name and the value of a variable to add to it.
+    NewName(String),
+    NewValue(String),
+}
+
+struct Field {
+    input: Entity<InputState>,
+    /// The value it was last given: another replaces what it holds, unless
+    /// the user is typing there.
+    given: String,
+    _events: Subscription,
 }
 
 impl EventEmitter<SettingsEvent> for SettingsView {}
@@ -121,6 +153,9 @@ impl SettingsView {
             search,
             section: SectionId::default(),
             focus: cx.focus_handle(),
+            fields: HashMap::new(),
+            scroll: ScrollHandle::new(),
+            headings: HashMap::new(),
             _subscriptions: subscriptions,
         }
     }
@@ -144,14 +179,18 @@ impl SettingsView {
     /// Show the section `id`, clearing the search, as clicking it in the
     /// sidebar does (for gallery fixtures, like [`Self::set_query`]).
     pub fn select(&mut self, id: SectionId, window: &mut Window, cx: &mut Context<Self>) {
+        if self.section != id {
+            self.scroll.set_offset(gpui::Point::default());
+        }
         self.section = id;
         self.set_query("", window, cx);
     }
 
     fn set_switch(&mut self, key: &str, on: bool, cx: &mut Context<Self>) {
+        let current = client_preferences(cx);
         let change = self.model.update(cx, |model, cx| {
             cx.notify();
-            model.set_switch(key, on)
+            model.set_switch(key, on, &current)
         });
         if let Some(change) = change {
             cx.emit(SettingsEvent::Change(change));
@@ -166,6 +205,163 @@ impl SettingsView {
         });
         if let Some(change) = change {
             cx.emit(SettingsEvent::Change(change));
+        }
+    }
+
+    /// Give every field on the page the value its row has, making those
+    /// that are not there yet and dropping the rest.
+    fn sync_fields(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let query = self.query(cx);
+        let page = self
+            .model
+            .read(cx)
+            .page(self.section, &query, client_preferences(cx));
+        let mut wanted: Vec<(FieldId, String, String)> = Vec::new();
+        for row in page.rows {
+            match row.control {
+                RowControl::Number(field) => {
+                    let value = field.value.map(|value| value.to_string());
+                    let value = value.unwrap_or_default();
+                    wanted.push((FieldId::Row(row.key), value, String::new()));
+                }
+                RowControl::Text(field) => wanted.push((
+                    FieldId::Row(row.key),
+                    field.value.unwrap_or_default(),
+                    field.placeholder,
+                )),
+                RowControl::Variables(variables) => {
+                    let key = row.key;
+                    for (name, value) in variables.unwrap_or_default() {
+                        let id = FieldId::Variable(key.clone(), name);
+                        wanted.push((id, value, String::new()));
+                    }
+                    let new = [
+                        (FieldId::NewName(key.clone()), "Name"),
+                        (FieldId::NewValue(key), "Value"),
+                    ];
+                    wanted.extend(new.map(|(id, hint)| (id, String::new(), hint.to_owned())));
+                }
+                _ => {}
+            }
+        }
+        self.fields
+            .retain(|id, _| wanted.iter().any(|(wanted, ..)| wanted == id));
+        for (id, value, placeholder) in wanted {
+            let Some(field) = self.fields.get_mut(&id) else {
+                let input = cx.new(|cx| {
+                    InputState::new(window, cx)
+                        .placeholder(placeholder)
+                        .default_value(value.clone())
+                });
+                let events = cx.subscribe_in(&input, window, {
+                    let id = id.clone();
+                    move |this, _, event: &InputEvent, window, cx| {
+                        let done = matches!(event, InputEvent::PressEnter { .. })
+                            // A variable is added when it is whole, not as
+                            // its first field is left.
+                            || (matches!(event, InputEvent::Blur)
+                                && matches!(id, FieldId::Row(_) | FieldId::Variable(..)));
+                        if done {
+                            this.commit(&id, window, cx);
+                        }
+                    }
+                });
+                self.fields.insert(
+                    id,
+                    Field {
+                        input,
+                        given: value,
+                        _events: events,
+                    },
+                );
+                continue;
+            };
+            let typing = field.input.read(cx).focus_handle(cx).is_focused(window);
+            if field.given != value && !typing {
+                field.given.clone_from(&value);
+                field
+                    .input
+                    .update(cx, |input, cx| input.set_value(value, window, cx));
+            }
+        }
+    }
+
+    fn typed(&self, id: &FieldId, cx: &App) -> String {
+        self.fields
+            .get(id)
+            .map(|field| field.input.read(cx).value().to_string())
+            .unwrap_or_default()
+    }
+
+    /// Send what field `id` holds. What cannot be taken goes back to what
+    /// the setting is.
+    fn commit(&mut self, id: &FieldId, window: &mut Window, cx: &mut Context<Self>) {
+        let typed = self.typed(id, cx);
+        let current = client_preferences(cx);
+        let change = match id {
+            FieldId::Row(key) => self.model.update(cx, |model, cx| {
+                cx.notify();
+                model.type_value(key, &typed, &current)
+            }),
+            FieldId::Variable(key, name) => self.model.update(cx, |model, cx| {
+                cx.notify();
+                model.set_variable(key, name, Some(&typed))
+            }),
+            FieldId::NewName(key) | FieldId::NewValue(key) => {
+                return self.add_variable(&key.clone(), window, cx);
+            }
+        };
+        match change {
+            Some(change) => cx.emit(SettingsEvent::Change(change)),
+            None => self.put_back(id, window, cx),
+        }
+    }
+
+    /// Show the value the setting has in field `id` again.
+    fn put_back(&mut self, id: &FieldId, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(field) = self.fields.get(id)
+            && field.input.read(cx).value() != field.given.as_str()
+        {
+            let given = field.given.clone();
+            field
+                .input
+                .update(cx, |input, cx| input.set_value(given, window, cx));
+        }
+    }
+
+    fn add_variable(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let fields = [
+            FieldId::NewName(key.to_owned()),
+            FieldId::NewValue(key.to_owned()),
+        ];
+        let [name, value] = fields.each_ref().map(|id| self.typed(id, cx));
+        let change = self.model.update(cx, |model, cx| {
+            cx.notify();
+            model.set_variable(key, &name, Some(&value))
+        });
+        if let Some(change) = change {
+            for id in &fields {
+                self.put_back(id, window, cx);
+            }
+            cx.emit(SettingsEvent::Change(change));
+        }
+    }
+
+    fn remove_variable(&mut self, key: &str, name: &str, cx: &mut Context<Self>) {
+        let change = self.model.update(cx, |model, cx| {
+            cx.notify();
+            model.set_variable(key, name, None)
+        });
+        if let Some(change) = change {
+            cx.emit(SettingsEvent::Change(change));
+        }
+    }
+
+    /// Scroll the page to the heading `group`.
+    pub fn go_to(&mut self, group: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(heading) = self.headings.get(group) {
+            heading.scroll_to(window, cx);
+            cx.notify();
         }
     }
 
@@ -284,7 +480,15 @@ impl SettingsView {
             ));
         let items: Vec<AnyElement> = sections
             .into_iter()
-            .map(|item| self.section_item(item, colors, cx))
+            .flat_map(|item| {
+                let groups = item.groups.clone();
+                std::iter::once(self.section_item(item, colors, cx)).chain(
+                    groups
+                        .into_iter()
+                        .map(|group| self.group_item(group, colors, cx))
+                        .collect::<Vec<_>>(),
+                )
+            })
             .collect();
         div()
             .w(SIDEBAR_WIDTH)
@@ -347,6 +551,33 @@ impl SettingsView {
             .into_any_element()
     }
 
+    /// A heading of the open section's page, listed under it (board 5).
+    fn group_item(
+        &self,
+        group: &'static str,
+        colors: &OneiricColors,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let selector = selector::settings_group(group);
+        let text = colors.text;
+        div()
+            .id(SharedString::from(selector.clone()))
+            .h(ControlSize::Small.height())
+            .flex()
+            .items_center()
+            .pl_5()
+            .pr_2()
+            .rounded(Radius::Control.px())
+            .typography(TextSize::Meta, cx)
+            .text_color(colors.text_muted)
+            .cursor_pointer()
+            .hover(move |style| style.text_color(text))
+            .on_click(cx.listener(move |this, _, window, cx| this.go_to(group, window, cx)))
+            .child(group)
+            .tagged(Tag::new(selector, Role::Link, group))
+            .into_any_element()
+    }
+
     fn content(&self, colors: &OneiricColors, query: &str, cx: &mut Context<Self>) -> AnyElement {
         let model = self.model.read(cx);
         let Page {
@@ -388,6 +619,7 @@ impl SettingsView {
         };
         div()
             .id("settings-content")
+            .track_scroll(&self.scroll)
             .flex_1()
             .min_w_0()
             .overflow_y_scroll()
@@ -497,6 +729,43 @@ impl SettingsView {
                 Some(self.switch(&row.key, &row.title, *on, row.enabled, cx)),
                 None,
             ),
+            RowControl::Menu(options) => {
+                (Some(self.menu(&row.key, options, row.enabled, cx)), None)
+            }
+            RowControl::Number(field) => (
+                Some(self.field(
+                    &FieldId::Row(row.key.clone()),
+                    &row.title,
+                    NUMBER_WIDTH,
+                    Some(&field.unit),
+                    row.enabled,
+                    colors,
+                    cx,
+                )),
+                None,
+            ),
+            RowControl::Text(_) => (
+                Some(self.field(
+                    &FieldId::Row(row.key.clone()),
+                    &row.title,
+                    TEXT_WIDTH,
+                    None,
+                    row.enabled,
+                    colors,
+                    cx,
+                )),
+                None,
+            ),
+            RowControl::Variables(variables) => (
+                None,
+                Some(self.variables(
+                    &row.key,
+                    variables.as_deref().unwrap_or_default(),
+                    row.enabled,
+                    colors,
+                    cx,
+                )),
+            ),
             RowControl::Note(text) => (
                 Some(
                     div()
@@ -519,7 +788,17 @@ impl SettingsView {
                 controls.child(self.reset_button(&row.key, row.enabled, colors, cx))
             })
             .children(beside);
-        div()
+        let heading = row.group.map(|group| {
+            div()
+                .id(group)
+                .anchor_scroll(self.headings.get(group).cloned())
+                .pt_4()
+                .pb_2()
+                .typography(TextSize::Ui, cx)
+                .font_weight(HEADING_WEIGHT)
+                .child(group)
+        });
+        let line = div()
             .flex()
             .flex_wrap()
             .items_center()
@@ -530,7 +809,201 @@ impl SettingsView {
             .border_color(colors.border)
             .child(about(&row, colors, cx))
             .child(controls)
-            .when_some(below, |line, below| line.child(div().w_full().child(below)))
+            .when_some(below, |line, below| line.child(div().w_full().child(below)));
+        div().children(heading).child(line).into_any_element()
+    }
+
+    /// One of a few, chosen from a menu.
+    fn menu(
+        &self,
+        key: &str,
+        options: &[ChoiceOption],
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let label = options
+            .iter()
+            .find(|option| option.selected)
+            .map_or_else(String::new, |option| option.label.clone());
+        let trigger = MenuTrigger::new(
+            Tag::new(selector::settings_menu(key), Role::ComboBox, label),
+            TriggerFace::Picker,
+        );
+        if !enabled {
+            return trigger.into_any_element();
+        }
+        let view = cx.entity().downgrade();
+        let (key, options) = (key.to_owned(), options.to_vec());
+        trigger
+            .dropdown_menu_with_anchor(gpui::Anchor::TopRight, move |menu, _, _| {
+                options.iter().fold(menu, |menu, option| {
+                    let (view, key) = (view.clone(), key.clone());
+                    let value = option.value.clone();
+                    menu.item(
+                        PopupMenuItem::new(option.label.clone())
+                            .checked(option.selected)
+                            .on_click(move |_, _, cx| {
+                                let _ = view.update(cx, |this, cx| this.choose(&key, &value, cx));
+                            }),
+                    )
+                })
+            })
+            .into_any_element()
+    }
+
+    /// The field `id` in a well, with what it counts after it.
+    #[expect(clippy::too_many_arguments, reason = "how one control is drawn")]
+    fn field(
+        &self,
+        id: &FieldId,
+        title: &str,
+        width: Pixels,
+        unit: Option<&str>,
+        enabled: bool,
+        colors: &OneiricColors,
+        cx: &App,
+    ) -> AnyElement {
+        let Some(field) = self.fields.get(id) else {
+            return div().into_any_element();
+        };
+        let selector = match id {
+            FieldId::Row(key) => selector::settings_field(key),
+            FieldId::Variable(key, name) => selector::settings_field(&format!("{key}.{name}")),
+            FieldId::NewName(key) => selector::settings_field(&format!("{key}+name")),
+            FieldId::NewValue(key) => selector::settings_field(&format!("{key}+value")),
+        };
+        div()
+            .w(width)
+            .h(ControlSize::Field.height())
+            .pl_1()
+            .pr_2()
+            .flex()
+            .items_center()
+            .rounded(Radius::Control.px())
+            .bg(colors.window_background)
+            .border_1()
+            .border_color(colors.border_variant)
+            .child(
+                Input::new(&field.input)
+                    .appearance(false)
+                    .with_size(gpui_component::Size::XSmall)
+                    .disabled(!enabled)
+                    .tagged(Tag::new(selector, Role::TextInput, title.to_owned()))
+                    .flex_1()
+                    .min_w_0(),
+            )
+            .children(unit.filter(|unit| !unit.is_empty()).map(|unit| {
+                div()
+                    .flex_none()
+                    .typography(TextSize::Meta, cx)
+                    .text_color(colors.text_muted)
+                    .child(unit.to_owned())
+            }))
+            .into_any_element()
+    }
+
+    /// Names with values (board 5): the user's, each to change or remove,
+    /// a line to add one, and those oneiricd sets.
+    fn variables(
+        &self,
+        key: &str,
+        variables: &[(String, String)],
+        enabled: bool,
+        colors: &OneiricColors,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let line = || {
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .px_2p5()
+                .py_1()
+                .border_t_1()
+                .border_color(colors.border)
+        };
+        let name = |name: String| {
+            div()
+                .w(NAME_WIDTH)
+                .flex_none()
+                .truncate()
+                .typography(TextSize::CodeSmall, cx)
+                .child(name)
+        };
+        let titles = div()
+            .flex()
+            .gap_2()
+            .px_2p5()
+            .py_1()
+            .typography(TextSize::Meta, cx)
+            .text_color(colors.text_muted)
+            .child(div().w(NAME_WIDTH).flex_none().child("Name"))
+            .child("Value");
+        let own: Vec<AnyElement> = variables
+            .iter()
+            .map(|(variable, _)| {
+                let id = FieldId::Variable(key.to_owned(), variable.clone());
+                let (key, removed) = (key.to_owned(), variable.clone());
+                let remove = IconButton::new(
+                    Tag::new(
+                        selector::settings_remove(&format!("{key}.{variable}")),
+                        Role::Button,
+                        format!("Remove {variable}"),
+                    ),
+                    Icon::empty().path("icons/x.svg"),
+                )
+                .icon_size(IconSize::XSmall)
+                .disabled(!enabled)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.remove_variable(&key, &removed, cx);
+                }));
+                line()
+                    .child(name(variable.clone()))
+                    .child(self.field(&id, variable, VALUE_WIDTH, None, enabled, colors, cx))
+                    .child(div().flex_1())
+                    .child(remove)
+                    .into_any_element()
+            })
+            .collect();
+        let (new_name, new_value) = (
+            FieldId::NewName(key.to_owned()),
+            FieldId::NewValue(key.to_owned()),
+        );
+        let add_to = key.to_owned();
+        let add = line()
+            .child(self.field(&new_name, "Name", NAME_WIDTH, None, enabled, colors, cx))
+            .child(self.field(&new_value, "Value", VALUE_WIDTH, None, enabled, colors, cx))
+            .child(div().flex_1())
+            .child(tinted_button(
+                selector::settings_add(key),
+                "Add variable",
+                enabled,
+                cx.listener(move |this, _, window, cx| this.add_variable(&add_to, window, cx)),
+                colors,
+                cx,
+            ));
+        let set_by_us = OWN_VARIABLES.iter().map(|(variable, about)| {
+            line()
+                .text_color(colors.text_muted)
+                .child(name((*variable).to_owned()))
+                .child(div().typography(TextSize::Meta, cx).child(*about))
+        });
+        div()
+            .rounded(Radius::Block.px())
+            .border_1()
+            .border_color(colors.border_variant)
+            .overflow_hidden()
+            .child(titles)
+            .children(own)
+            .child(add)
+            .child(
+                line()
+                    .bg(colors.window_background)
+                    .typography(TextSize::Meta, cx)
+                    .text_color(colors.text_muted)
+                    .child("Set by oneiricd in every terminal and script"),
+            )
+            .children(set_by_us)
             .into_any_element()
     }
 
@@ -803,12 +1276,14 @@ fn about(row: &Row, colors: &OneiricColors, cx: &App) -> impl IntoElement {
             )
         })
         .child(name)
-        .child(
-            div()
-                .typography(TextSize::Ui, cx)
-                .text_color(colors.text_muted)
-                .child(row.description.clone()),
-        )
+        .when(!row.description.is_empty(), |about| {
+            about.child(
+                div()
+                    .typography(TextSize::Ui, cx)
+                    .text_color(colors.text_muted)
+                    .child(row.description.clone()),
+            )
+        })
         .when_some(row.note.clone(), |about, note| {
             let label = note.text.clone();
             about.child(
@@ -971,6 +1446,7 @@ fn theme_preview(theme: &OneiricColors) -> impl IntoElement {
 fn client_preferences(cx: &App) -> ClientPreferences {
     ClientPreferences {
         theme: active_theme(cx),
+        terminal: crate::terminal::preferences(cx),
     }
 }
 
@@ -992,6 +1468,12 @@ fn providers_placeholder(why: &'static str, colors: &OneiricColors, cx: &App) ->
 
 /// The widest a path well grows before it truncates.
 const PATH_WELL_WIDTH: Pixels = px(240.);
+
+/// A field's width, for a number, words, and a variable's name and value.
+const NUMBER_WIDTH: Pixels = px(112.);
+const TEXT_WIDTH: Pixels = px(220.);
+const NAME_WIDTH: Pixels = px(200.);
+const VALUE_WIDTH: Pixels = px(300.);
 
 /// A button on a tinted ground, as the design canvas draws Change… and
 /// Check again; muted and inert while `enabled` is false.
@@ -1091,7 +1573,14 @@ fn problem_banner(problems: &[String], colors: &OneiricColors, cx: &App) -> AnyE
 }
 
 impl Render for SettingsView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_fields(window, cx);
+        for (group, _) in SECTIONS.iter().flat_map(|section| section.groups) {
+            let scroll = &self.scroll;
+            self.headings
+                .entry(group)
+                .or_insert_with(|| ScrollAnchor::for_handle(scroll.clone()));
+        }
         let colors = cx.colors().clone();
         let query = self.query(cx);
         let title_bar = self.title_bar(&colors, cx).into_any_element();

@@ -48,6 +48,10 @@ const SAVE_EVERY: Duration = Duration::from_secs(15);
 /// A shell that ends sooner than this did not start as it should: its
 /// terminal stays, to show why. One the user ended closes its terminal.
 const SHORT_LIFE: Duration = Duration::from_secs(2);
+/// How long a terminal whose shell ended is still kept for a restart,
+/// though it no longer shows: a system that shuts down ends every shell,
+/// often before it tells the daemon, and those were not ended by the user.
+const LEAVING: Duration = Duration::from_secs(10);
 /// Where threads' ports start, and how many each has.
 const FIRST_PORT: u16 = 20_000;
 const PORTS_EACH: u16 = 10;
@@ -125,6 +129,8 @@ struct Terminal {
     launch: Launch,
     live: Arc<Mutex<Live>>,
     pty: Option<Pty>,
+    /// When its shell ended, closing it: it does not show any more.
+    left: Option<Instant>,
 }
 
 /// The part of a terminal its output changes.
@@ -253,7 +259,8 @@ impl Terminals {
     /// looked at again: it was archived.
     fn put_away(&self, thread_id: ThreadId) {
         let mut threads = lock(&self.inner.threads);
-        if let Some(terminals) = threads.get(&thread_id) {
+        if let Some(terminals) = threads.get_mut(&thread_id) {
+            terminals.retain(|terminal| !terminal.is_gone());
             self.save_thread(thread_id, terminals, true);
         }
         let closed = threads.remove(&thread_id);
@@ -267,7 +274,8 @@ impl Terminals {
     /// daemon stops.
     pub fn shut_down(&self) {
         let mut threads = lock(&self.inner.threads);
-        for (thread_id, terminals) in threads.iter() {
+        for (thread_id, terminals) in threads.iter_mut() {
+            terminals.retain(|terminal| !terminal.is_gone());
             self.save_thread(*thread_id, terminals, true);
         }
         threads.clear();
@@ -555,6 +563,7 @@ impl Terminals {
             .get(&thread_id)
             .into_iter()
             .flatten()
+            .filter(|terminal| terminal.left.is_none())
             .map(Terminal::row)
             .collect()
     }
@@ -771,13 +780,11 @@ impl Terminals {
             live.started.elapsed()
         };
         let mut threads = lock(&self.inner.threads);
-        if let Some(terminals) = threads.get_mut(&thread_id)
-            && let Some(at) = terminals.iter().position(|terminal| terminal.id == id)
-            && terminals[at].kind == WireTerminalKind::Shell
+        if let Some((_, terminal)) = find(&mut threads, id)
+            && terminal.kind == WireTerminalKind::Shell
             && lived >= SHORT_LIFE
         {
-            terminals.remove(at);
-            self.save_thread(thread_id, terminals, true);
+            terminal.left = Some(Instant::now());
         }
         drop(threads);
         self.tell(thread_id, What::List);
@@ -854,8 +861,10 @@ impl Terminals {
         // One thread at a time, so terminals wait for no more than one.
         let open: Vec<ThreadId> = lock(&self.inner.threads).keys().copied().collect();
         for thread_id in open {
-            if let Some(terminals) = lock(&self.inner.threads).get(&thread_id) {
-                self.save_thread(thread_id, terminals, false);
+            if let Some(terminals) = lock(&self.inner.threads).get_mut(&thread_id) {
+                let count = terminals.len();
+                terminals.retain(|terminal| !terminal.is_gone());
+                self.save_thread(thread_id, terminals, terminals.len() != count);
             }
         }
     }
@@ -906,7 +915,13 @@ impl Terminal {
                 unsaved: true,
             })),
             pty: None,
+            left: None,
         }
+    }
+
+    /// Its shell ended long enough ago to be sure that the user did it.
+    fn is_gone(&self) -> bool {
+        self.left.is_some_and(|left| left.elapsed() >= LEAVING)
     }
 
     fn row(&self) -> WireTerminal {

@@ -118,6 +118,9 @@ pub enum SidebarEntry {
         id: ThreadId,
         title: String,
         agent: AgentKind,
+        /// It runs a program in a terminal that is no agent with a mark of
+        /// its own: its row shows a terminal instead.
+        terminal: bool,
         age: String,
         status: Option<RowStatus>,
         selected: bool,
@@ -277,6 +280,10 @@ fn thread_entry(
         id: thread.id,
         title: thread.title.clone(),
         agent: AgentKind::ClaudeCode,
+        terminal: thread
+            .terminal
+            .as_deref()
+            .is_some_and(|command| !runs_claude(command)),
         age: age(thread.created_at_ms, shown.now_ms),
         status: if archived {
             RowStatus::in_archive(thread.status, shown.now_ms)
@@ -325,4 +332,10 @@ pub(super) fn neighbour(
                 .chain(entries[start..position].iter().rev())
                 .find_map(thread)
         })
+}
+/// Whether `command` starts Claude Code.
+fn runs_claude(command: &str) -> bool {
+    let program = command.split_whitespace().next().unwrap_or_default();
+    let program = program.rsplit(['/', '\\']).next().unwrap_or(program);
+    matches!(program, "claude" | "claude.exe")
 }

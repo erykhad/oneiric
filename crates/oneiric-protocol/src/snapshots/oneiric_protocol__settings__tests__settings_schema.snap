@@ -174,7 +174,7 @@ expression: json_schema()
           },
           "default": {},
           "description": "Added to every terminal, run script and command Claude runs. Values\ncan use $ONEIRIC_WORKTREE, $ONEIRIC_ROOT and $ONEIRIC_PORT, which\noneiricd sets. Applies to what starts after it.",
-          "title": "Environment variables",
+          "title": "Variables",
           "type": "object",
           "x-oneiric-control": "variables",
           "x-oneiric-scope": "machine"

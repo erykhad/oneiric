@@ -147,6 +147,47 @@ impl TerminalPreferences {
         (changed != *self).then_some(changed)
     }
 
+    /// What differs from the defaults, by name: what a file keeps, so a
+    /// later default applies.
+    pub fn changed(&self) -> serde_json::Map<String, Value> {
+        let map = |preferences: &Self| match serde_json::to_value(preferences) {
+            Ok(Value::Object(map)) => map,
+            _ => serde_json::Map::new(),
+        };
+        let defaults = map(&Self::default());
+        let mut changed = map(self);
+        changed.retain(|name, value| defaults.get(name) != Some(value));
+        changed
+    }
+
+    /// The preferences a file keeps as `changed`: a name or a value they
+    /// do not take is left out, and named.
+    pub fn from_changed(changed: &serde_json::Map<String, Value>) -> (Self, Vec<String>) {
+        let mut unusable = Vec::new();
+        let mut preferences = Self::default();
+        for (name, value) in changed {
+            let key = format!("{PREFIX}{name}");
+            match preferences.with(&key, value.clone()) {
+                Some(with) => preferences = with,
+                None if preferences.value(&key).as_ref() == Some(value) => {}
+                None => unusable.push(name.clone()),
+            }
+        }
+        (preferences, unusable)
+    }
+
+    /// Whether the row at `key` says anything as things are: a custom line
+    /// height only while it is used, a size only for where the panel is.
+    pub fn applies(&self, key: &str) -> bool {
+        match key {
+            "terminal.customLineHeight" => self.line_height == LineHeight::Custom,
+            "terminal.defaultHeight" => self.dock == Dock::Bottom,
+            "terminal.defaultWidth" => self.dock != Dock::Bottom,
+            "terminal.optionAsMeta" => cfg!(target_os = "macos"),
+            _ => true,
+        }
+    }
+
     /// These with the preference at `key` at its default; `None` if it is
     /// already.
     pub fn reset(&self, key: &str) -> Option<Self> {
@@ -174,8 +215,10 @@ pub struct PreferenceRow {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PreferenceControl {
-    /// A value of a few, each with its label.
+    /// A value of a few, each with its label, side by side.
     Choice(&'static [(&'static str, &'static str)]),
+    /// The same in a menu, for labels too long to stand side by side.
+    Menu(&'static [(&'static str, &'static str)]),
     Switch,
     Number {
         min: u64,
@@ -183,7 +226,9 @@ pub enum PreferenceControl {
         unit: &'static str,
     },
     /// Words; what stands there while there are none.
-    Text { placeholder: &'static str },
+    Text {
+        placeholder: &'static str,
+    },
 }
 
 const fn row(
@@ -220,7 +265,7 @@ pub const PREFERENCES: &[PreferenceRow] = &[
         "terminal.fontWeight",
         "Weight",
         "The nearest the font has.",
-        PreferenceControl::Choice(&[
+        PreferenceControl::Menu(&[
             ("light", "Light · 300"),
             ("regular", "Regular · 400"),
             ("medium", "Medium · 500"),
@@ -272,7 +317,7 @@ pub const PREFERENCES: &[PreferenceRow] = &[
         "terminal.cursorBlinking",
         "Cursor blinking",
         "",
-        PreferenceControl::Choice(&[
+        PreferenceControl::Menu(&[
             ("off", "Off"),
             ("terminalControlled", "Let the program decide"),
             ("on", "On"),
@@ -300,7 +345,7 @@ pub const PREFERENCES: &[PreferenceRow] = &[
         "terminal.scrollbar",
         "Scrollbar",
         "",
-        PreferenceControl::Choice(&[
+        PreferenceControl::Menu(&[
             ("scrolling", "Show while scrolling"),
             ("always", "Always"),
             ("never", "Never"),
@@ -315,8 +360,7 @@ pub const PREFERENCES: &[PreferenceRow] = &[
     row(
         "terminal.minimumContrast",
         "Minimum contrast",
-        "Raises text contrast when a theme or program picks colours that are hard to read. 0 \
-         turns it off.",
+        "Raises the contrast of text that is hard to read on what is behind it. 0 turns it off.",
         number(0, 106, ""),
     ),
     row(
@@ -365,7 +409,7 @@ pub const PREFERENCES: &[PreferenceRow] = &[
         "terminal.bell",
         "Bell",
         "",
-        PreferenceControl::Choice(&[("off", "Off"), ("system", "System sound")]),
+        PreferenceControl::Menu(&[("off", "Off"), ("system", "System sound")]),
     ),
     row(
         "terminal.askBeforeClosing",
@@ -393,7 +437,7 @@ mod tests {
         for row in PREFERENCES {
             let value = defaults.value(row.key).unwrap();
             let offered = match row.control {
-                PreferenceControl::Choice(choices) => {
+                PreferenceControl::Choice(choices) | PreferenceControl::Menu(choices) => {
                     assert!(choices.iter().any(|(choice, _)| value == *choice));
                     choices.iter().map(|(choice, _)| (*choice).into()).collect()
                 }
@@ -419,6 +463,27 @@ mod tests {
         assert_eq!(fields.as_object().unwrap().len(), PREFERENCES.len());
         assert_eq!(defaults.with("terminal.none", 1.into()), None);
         assert_eq!(defaults.with("terminal.dock", "top".into()), None);
+    }
+
+    #[test]
+    fn a_file_keeps_only_what_was_changed() {
+        let changed = TerminalPreferences {
+            font_size: 15,
+            dock: Dock::Left,
+            ..TerminalPreferences::default()
+        };
+        let mut kept = changed.changed();
+        assert_eq!(
+            Value::Object(kept.clone()),
+            serde_json::json!({ "fontSize": 15, "dock": "left" })
+        );
+        kept.insert("bell".into(), 3.into());
+        kept.insert("colour".into(), "red".into());
+        kept.insert("ligatures".into(), false.into());
+        let (read, unusable) = TerminalPreferences::from_changed(&kept);
+        assert_eq!(read, changed);
+        assert_eq!(unusable, ["bell", "colour"]);
+        assert!(!read.applies("terminal.defaultHeight") && read.applies("terminal.defaultWidth"));
     }
 
     #[test]

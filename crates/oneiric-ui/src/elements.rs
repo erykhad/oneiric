@@ -117,6 +117,64 @@ pub mod selector {
     pub const DELETE_CONFIRM: &str = "delete-confirm";
     /// The field in a project's or thread's row while it is renamed.
     pub const RENAME_INPUT: &str = "rename-input";
+    /// The status bar's button that shows the terminal panel.
+    pub const TERMINAL_TOGGLE: &str = "terminal-toggle";
+    /// The terminal panel, its buttons, and the terminal keys go to.
+    pub const TERMINAL_PANEL: &str = "terminal-panel";
+    pub const TERMINAL_NEW: &str = "terminal-new";
+    pub const TERMINAL_SPLIT: &str = "terminal-split";
+    pub const TERMINAL_EXPAND: &str = "terminal-expand";
+    pub const TERMINAL_RUN: &str = "terminal-run";
+    pub const TERMINAL_PROBLEM: &str = "terminal-problem";
+    /// The selected command's buttons.
+    pub const TERMINAL_FIX: &str = "terminal-fix";
+    pub const TERMINAL_QUOTE: &str = "terminal-quote";
+    pub const TERMINAL_COPY_OUTPUT: &str = "terminal-copy-output";
+    /// The buttons over the agent's commands.
+    pub const TERMINAL_RUN_AGAIN: &str = "terminal-run-again";
+    pub const TERMINAL_TAKE_OVER: &str = "terminal-take-over";
+    pub const TERMINAL_CLOSE_CANCEL: &str = "terminal-close-cancel";
+    pub const TERMINAL_CLOSE_CONFIRM: &str = "terminal-close-confirm";
+    /// A draft's choice of what its thread runs.
+    pub const DRAFT_RUNS: &str = "draft-runs";
+
+    /// A terminal's tab, by its number, or the agent's commands'.
+    pub fn terminal_tab(tab: Option<u64>) -> String {
+        tab.map_or_else(
+            || "terminal-tab-agent".to_owned(),
+            |tab| format!("terminal-tab-{tab}"),
+        )
+    }
+
+    /// What closes a tab.
+    pub fn terminal_tab_close(tab: u64) -> String {
+        format!("terminal-tab-close-{tab}")
+    }
+
+    /// A terminal, by its id.
+    pub fn terminal(id: u64) -> String {
+        format!("terminal-{id}")
+    }
+
+    /// The button on the line over a terminal that runs it again, or
+    /// opens what it serves.
+    pub fn terminal_restart(id: u64) -> String {
+        format!("terminal-restart-{id}")
+    }
+
+    pub fn terminal_preview(id: u64) -> String {
+        format!("terminal-preview-{id}")
+    }
+
+    /// Output on the composer, and what takes it off.
+    pub fn excerpt(index: usize) -> String {
+        format!("excerpt-{index}")
+    }
+
+    pub fn excerpt_remove(index: usize) -> String {
+        format!("excerpt-remove-{index}")
+    }
+
     pub const SETTINGS_SEARCH: &str = "settings-search";
     pub const SETTINGS_STATUS: &str = "settings-status";
     pub const SETTINGS_PROBLEMS: &str = "settings-problems";
@@ -336,6 +394,28 @@ pub mod selector {
     }
 
     /// A section in the settings window's sidebar.
+    pub fn settings_group(name: &str) -> String {
+        format!("settings-group-{}", name.to_lowercase().replace(' ', "-"))
+    }
+
+    /// The control of the row at `key` where it is a menu, or a field.
+    pub fn settings_menu(key: &str) -> String {
+        format!("settings-menu-{key}")
+    }
+
+    pub fn settings_field(key: &str) -> String {
+        format!("settings-field-{key}")
+    }
+
+    /// What adds to the row at `key`, and what removes a part of it.
+    pub fn settings_add(key: &str) -> String {
+        format!("settings-add-{key}")
+    }
+
+    pub fn settings_remove(key: &str) -> String {
+        format!("settings-remove-{key}")
+    }
+
     pub fn settings_section(id: &str) -> String {
         format!("settings-section-{id}")
     }

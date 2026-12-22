@@ -28,6 +28,7 @@ mod color;
 mod elevation;
 pub mod preview;
 mod size;
+pub(crate) mod terminal;
 
 pub use color::Color;
 pub use elevation::Elevation;
