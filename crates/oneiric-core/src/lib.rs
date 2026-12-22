@@ -63,7 +63,7 @@ pub use ids::{ProjectId, ThreadId, Timestamp};
 pub use message::{Attachment, ThreadSetup, UserMessage};
 pub use root::ProjectRoot;
 pub use start::{IssueRef, StartFrom, issue_branch};
-pub use state::{Project, SetupFailure, State, Thread, Worktree, WorktreeState};
+pub use state::{Project, SetupFailure, State, TerminalPlace, Thread, Worktree, WorktreeState};
 pub use tasks::{Task, TaskState, ThreadTasks, ToolUse};
 pub use transcript::{
     Changed, DiffHunk, Entry, FileChange, ItemKind, KnownTask, SubagentTranscript, TaskEnded,

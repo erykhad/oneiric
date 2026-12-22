@@ -24,6 +24,7 @@ use oneiric_protocol::{ThreadId, WireCommand};
 use crate::elements::frame_root;
 use crate::view_model::pull_request_panel::PullRequestRequest;
 use crate::view_model::pull_request_panel::editing::OptionsRequest;
+use crate::view_model::terminals::TerminalRequest;
 use crate::view_model::{SubmissionId, WorkspaceModel};
 use crate::views::{WorkspaceEvent, WorkspaceView};
 
@@ -37,6 +38,7 @@ pub struct Recorder {
     options: Rc<RefCell<Vec<OptionsRequest>>>,
     searches: Rc<RefCell<Vec<(u64, WireStartKind, String)>>>,
     events: Rc<RefCell<Vec<WorkspaceEvent>>>,
+    terminal: Rc<RefCell<Vec<TerminalRequest>>>,
 }
 
 impl Recorder {
@@ -67,8 +69,16 @@ impl Recorder {
                 .searches
                 .borrow_mut()
                 .push((*search, *kind, query.clone())),
+            WorkspaceEvent::Terminal(request) => {
+                self.terminal.borrow_mut().push(request.clone());
+            }
             _ => {}
         }
+    }
+
+    /// What was asked of terminals since this was last called.
+    pub fn take_terminal(&self) -> Vec<TerminalRequest> {
+        std::mem::take(&mut self.terminal.borrow_mut())
     }
 
     /// Every event, in order.
@@ -129,7 +139,10 @@ pub fn open(
     model: WorkspaceModel,
 ) -> (Entity<WorkspaceView>, Recorder, &mut VisualTestContext) {
     cx.update(crate::init).unwrap();
-    cx.update(|cx| cx.bind_keys(crate::views::key_bindings()));
+    cx.update(|cx| {
+        cx.bind_keys(crate::views::key_bindings());
+        cx.bind_keys(crate::terminal::key_bindings());
+    });
     let recorder = Recorder::default();
     let sink = recorder.clone();
     let mut view = None;

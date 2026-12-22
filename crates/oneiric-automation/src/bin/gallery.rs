@@ -92,7 +92,9 @@ use oneiric_ui::view_model::settings::{
 };
 use oneiric_ui::view_model::start_from::{StartList, StartPick, StartPoints};
 use oneiric_ui::view_model::usage;
-use oneiric_ui::view_model::{CommandOutcome, ConnectionStatus, Group, Target, WorkspaceModel};
+use oneiric_ui::view_model::{
+    CommandOutcome, ConnectionStatus, Group, Target, TerminalFixture, WorkspaceModel,
+};
 use oneiric_ui::views::settings::{SETTINGS_WINDOW, SettingsView};
 use oneiric_ui::views::{WorkspaceEvent, WorkspaceView};
 use std::path::PathBuf;
@@ -135,6 +137,10 @@ const COMPONENTS: &str = "workspace, workspace-empty, first-run, project-without
                           changes-list, changes-tree, changes-base, changes-clean, changes-not-a-repository, changes-many, \
                           changes-git-running, changes-git-failed, \
                           history-commits, history-empty, history-many, \
+                          settings-terminal, settings-terminal-arguments, \
+                          settings-terminal-behavior, \
+                          terminal-panel, terminal-agent-commands, terminal-split, \
+                          terminal-thread, terminal-empty, \
                           pull-requests-list, pull-request-open, pull-request-ready, \
                           pull-request-commits, pull-request-changes, pull-request-reviewing, \
                           pull-request-editing, pull-request-replying, pull-request-merged, \
@@ -222,6 +228,10 @@ enum Component {
     /// The workspace over a model, the pointer over the element with a
     /// selector, so what its row shows on hover does.
     Pointing(Box<WorkspaceModel>, String),
+    /// The workspace over a model, with what its terminals show.
+    Terminals(Box<WorkspaceModel>, Box<TerminalFixture>),
+    /// The settings window's Terminal section, scrolled to a heading.
+    TerminalSettings(Box<SettingsModel>, &'static str),
     /// The settings window over a model, with text in its search box, on
     /// a section (`None`: the one it opens on).
     Settings(Box<SettingsModel>, &'static str, Option<SectionId>),
@@ -261,6 +271,26 @@ fn component(name: &str) -> Option<Component> {
             "",
             Some(SectionId::SourceControl),
         )),
+        "settings-terminal" | "settings-terminal-arguments" | "settings-terminal-behavior" => {
+            use oneiric_protocol::settings::{TerminalSettings, TerminalShell};
+            let terminal = match name {
+                "settings-terminal-arguments" => TerminalSettings {
+                    shell: TerminalShell::WithArguments,
+                    program: Some("/opt/homebrew/bin/fish".into()),
+                    arguments: vec!["--login".into()],
+                    ..TerminalSettings::default()
+                },
+                _ => TerminalSettings::default(),
+            };
+            let heading = match name {
+                "settings-terminal-behavior" => "Behavior settings",
+                _ => "Environment",
+            };
+            let model = SettingsModel::fixture_with_terminal(terminal);
+            Some(Component::TerminalSettings(Box::new(model), heading))
+        }
+        _ if name.starts_with("terminal-") => WorkspaceModel::fixture_terminals(name)
+            .map(|(model, shown)| Component::Terminals(Box::new(model), Box::new(shown))),
         "settings-appearance" => Some(Component::Settings(
             Box::new(SettingsModel::fixture(LogLevel::Info)),
             "",
@@ -918,6 +948,7 @@ fn fixture(component: &str) -> Option<(WorkspaceModel, &'static str)> {
                 worktree: None,
                 git: None,
                 seed: None,
+                terminal: None,
             });
             Some((model, ""))
         }
@@ -947,6 +978,7 @@ fn fixture(component: &str) -> Option<(WorkspaceModel, &'static str)> {
             model.set_providers(&[claude_with_models()]);
             model.upsert_thread(&WireThread {
                 created_by: None,
+                terminal: None,
                 context: None,
                 effort: None,
                 model: None,
@@ -1045,12 +1077,14 @@ fn main() {
                 | Component::Draft(..)
                 | Component::Pointing(..)
                 | Component::Suggesting(..)
+                | Component::Terminals(..)
                 | Component::ScrolledUp(..) => size(px(1200.0), px(720.0)),
                 // Tall enough for its settings and both lists.
                 Component::Settings(_, _, Some(SectionId::SourceControl)) => {
                     size(SETTINGS_WINDOW.width, px(1000.0))
                 }
                 Component::Settings(..) => SETTINGS_WINDOW,
+                Component::TerminalSettings(..) => size(px(960.0), px(980.0)),
                 Component::Preview(_) => size(px(1280.0), px(980.0)),
             };
             let bounds = Bounds::centered(None, window_size, cx);
@@ -1074,6 +1108,7 @@ fn main() {
                             | Component::Palette(..)
                             | Component::Draft(..)
                             | Component::Suggesting(..)
+                            | Component::TerminalSettings(..)
                     );
                     if let Some(path) = out {
                         if let Component::Pointing(_, selector) = &component {
@@ -1131,6 +1166,23 @@ fn main() {
                             oneiric_automation::registry::install();
                             let view = cx.new(|cx| WorkspaceView::new(*model, window, cx));
                             let view = cx.new(|_| Tracked(view));
+                            cx.new(|cx| Root::new(view, window, cx))
+                        }
+                        Component::Terminals(model, shown) => {
+                            let view = cx.new(|cx| {
+                                let mut view = WorkspaceView::new(*model, window, cx);
+                                view.show_terminal_fixture(*shown, window, cx);
+                                view
+                            });
+                            cx.new(|cx| Root::new(view, window, cx))
+                        }
+                        Component::TerminalSettings(model, heading) => {
+                            let model = cx.new(|_| *model);
+                            let view = cx.new(|cx| {
+                                let mut view = SettingsView::new(model, window, cx);
+                                view.open_group(SectionId::Terminal, heading, window, cx);
+                                view
+                            });
                             cx.new(|cx| Root::new(view, window, cx))
                         }
                         Component::ScrolledUp(model) => {

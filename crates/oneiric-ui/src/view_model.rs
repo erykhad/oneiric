@@ -20,7 +20,7 @@ pub use workspace::{
     CHANGES_FIXTURES, CONVERSATION_FIXTURES, GITHUB_FIXTURES, HISTORY_FIXTURES,
     MESSAGE_PLACEHOLDER, OFFLINE_PLACEHOLDER, PULL_REQUESTS_FIXTURES, QUEUE_PLACEHOLDER,
     QueueEntry, QueueList, RETRY_SETUP_LABEL, SKIP_SETUP_LABEL, SUBAGENTS_FIXTURES, SetupStepRow,
-    SetupSteps, StepError, StepState, TASK_PLACEHOLDER,
+    SetupSteps, StepError, StepState, TASK_PLACEHOLDER, TERMINAL_FIXTURES, TerminalFixture,
 };
 pub use workspace::{CommitBoxState, CommitDraft, GitClick, GitGuard, GuardAnswer};
 
@@ -39,6 +39,8 @@ pub mod pull_request_panel;
 pub mod settings;
 pub mod start_from;
 pub mod subagents;
+pub mod terminal_preferences;
+pub mod terminals;
 pub mod transcript;
 pub mod usage;
 

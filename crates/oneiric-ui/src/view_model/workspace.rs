@@ -62,6 +62,7 @@ use super::start_from::{
     NoStartPoints, StartList, StartPick, StartPicker, StartPoints, StartSearch,
 };
 use super::subagents::SubagentsModel;
+use super::terminals::{Excerpt, TerminalsModel, message_with};
 use super::transcript::{Actions, CreatedThread, Row as TranscriptRow, TranscriptModel};
 use super::usage::UsageMeter;
 use super::{CommandOutcome, ConnectionStatus, NOT_CONNECTED, SubmissionId, composer_ready};
@@ -69,6 +70,8 @@ use super::{CommandOutcome, ConnectionStatus, NOT_CONNECTED, SubmissionId, compo
 /// The draft's composer's placeholder: what is typed is the new thread's
 /// first message.
 pub const TASK_PLACEHOLDER: &str = "Describe a task, paste an error, or drop a file…";
+/// The same for a draft whose thread runs a program in a terminal.
+const TERMINAL_PLACEHOLDER: &str = "A command to run, like codex, or nothing for a shell…";
 /// A composer's placeholder while there is no daemon to send to.
 pub const OFFLINE_PLACEHOLDER: &str = "Can’t send while disconnected";
 /// What "Open pull request" sends the thread's agent.
@@ -81,7 +84,7 @@ mod fixtures;
 mod git;
 pub use self::fixtures::{
     CHANGES_FIXTURES, CONVERSATION_FIXTURES, GITHUB_FIXTURES, HISTORY_FIXTURES,
-    PULL_REQUESTS_FIXTURES, SUBAGENTS_FIXTURES,
+    PULL_REQUESTS_FIXTURES, SUBAGENTS_FIXTURES, TERMINAL_FIXTURES, TerminalFixture,
 };
 mod queue;
 mod setup;
@@ -97,6 +100,9 @@ pub use self::setup::{
 };
 pub use self::sidebar::{RowStatus, SidebarEntry};
 pub use self::status::Banner;
+
+/// What a terminal thread that runs the shell alone is called at first.
+const TERMINAL_THREAD_TITLE: &str = "Terminal";
 
 /// The label of the group of threads that belong to no project.
 pub const NO_PROJECT: &str = "No project";
@@ -156,6 +162,9 @@ pub struct ThreadRow {
     pub seed: Option<String>,
     /// The agent that created it, if one did.
     pub created_by: Option<WireCreatedBy>,
+    /// The command it runs in a terminal in place of a conversation, if it
+    /// does; empty for a shell alone.
+    pub terminal: Option<String>,
 }
 
 /// What a thread's composer says about its ready worktree, at the end of
@@ -253,6 +262,13 @@ pub enum Center {
     /// The selected thread: its title, and its project's name (or
     /// [`NO_PROJECT`]).
     Thread { title: String, project: String },
+    /// The selected thread, whose agent runs in a terminal: the terminal
+    /// takes the conversation's place. `waiting` says why it is not there
+    /// yet, or cannot be.
+    Terminal {
+        title: String,
+        waiting: Option<String>,
+    },
     /// A new thread in `project` (its name), to be run in `root` (`None`
     /// for no project). The composer is shown. `worktree` is whether it is
     /// to work in a git worktree of its own; `None` for no project, or one
@@ -534,6 +550,10 @@ pub struct WorkspaceModel {
     /// Counts what may have changed in the panel, so its rows are laid out
     /// only then.
     pull_request_revision: u64,
+    /// The selected thread's terminals, and each thread's panel.
+    terminals: TerminalsModel,
+    /// The draft's thread is to run a program in a terminal.
+    draft_in_terminal: bool,
 }
 
 impl Default for WorkspaceModel {
@@ -586,6 +606,8 @@ impl Default for WorkspaceModel {
             pull_request_panel: PullRequestPanel::default(),
             pull_requests_followed: Followed::default(),
             pull_request_revision: 0,
+            terminals: TerminalsModel::default(),
+            draft_in_terminal: false,
         }
     }
 }
@@ -640,6 +662,66 @@ impl WorkspaceModel {
         self.changes.show(selected);
         self.pull_request_panel_mut().show(selected);
         Some(selected)
+    }
+
+    pub fn terminals(&self) -> &TerminalsModel {
+        &self.terminals
+    }
+
+    pub fn terminals_mut(&mut self) -> &mut TerminalsModel {
+        &mut self.terminals
+    }
+
+    /// Follow the selected thread's terminals while they can be seen; see
+    /// [`TerminalsModel::follow`].
+    pub fn follow_terminals(&mut self) -> Option<Option<ThreadId>> {
+        let selected = self.selected_thread();
+        let is_terminal = selected
+            .and_then(|id| self.thread(id))
+            .is_some_and(|thread| thread.terminal.is_some());
+        self.terminals.follow(selected, is_terminal)
+    }
+
+    /// The conversation changed: list the commands in it for the terminal
+    /// panel. Whether that changed anything.
+    pub fn sync_agent_commands(&mut self) -> bool {
+        // Only the panel shows them.
+        let shown = self
+            .selected_thread()
+            .is_some_and(|id| self.terminals.is_open(id));
+        let turns = if shown { self.transcript.turns() } else { &[] };
+        self.terminals.agent_ran(turns)
+    }
+
+    /// Whether thread `id` takes messages: its agent is no program in a
+    /// terminal.
+    pub fn can_message(&self, id: ThreadId) -> bool {
+        self.thread(id)
+            .is_some_and(|thread| thread.terminal.is_none())
+    }
+
+    /// The name of thread `id`'s project, if it is in one.
+    pub fn project_of(&self, id: ThreadId) -> Option<String> {
+        let project = self.project(self.thread(id)?.project_id?)?;
+        Some(project.name.clone())
+    }
+
+    /// The folder the selected thread works in: its worktree once ready,
+    /// or its project's; none for one in no project.
+    pub fn working_folder(&self) -> Option<std::path::PathBuf> {
+        let thread = self.thread(self.selected_thread()?)?;
+        let worktree = thread.worktree.as_ref().map(|worktree| &worktree.status);
+        if let Some(WireWorktreeStatus::Ready { path }) = worktree {
+            return Some(path.into());
+        }
+        Some(self.project(thread.project_id?)?.root.clone().into())
+    }
+
+    /// `at_ms` as the user's clock shows it: "14:23".
+    pub fn clock(&self, at_ms: u64) -> String {
+        let local = i64::try_from(at_ms).unwrap_or(0) + self.utc_offset_ms;
+        let minutes = local.div_euclid(60_000).rem_euclid(24 * 60);
+        format!("{:02}:{:02}", minutes / 60, minutes % 60)
     }
 
     /// The selected thread's git status, for the Changes tab.
@@ -1034,6 +1116,13 @@ impl WorkspaceModel {
         self.right_tab
     }
 
+    /// Show the review pane open on `tab`.
+    pub fn show_right_tab(&mut self, tab: RightTab) {
+        self.right_panel_open = true;
+        self.right_panel = RightPanel::Review;
+        self.right_tab = tab;
+    }
+
     pub fn select_right_tab(&mut self, tab: RightTab) {
         self.right_tab = tab;
     }
@@ -1042,7 +1131,7 @@ impl WorkspaceModel {
     /// thread's title, or [`NEW_THREAD_LABEL`] while one is being written.
     pub fn title(&self) -> String {
         match self.center() {
-            Center::Thread { title, .. } => title,
+            Center::Thread { title, .. } | Center::Terminal { title, .. } => title,
             Center::Draft { .. } => NEW_THREAD_LABEL.to_owned(),
         }
     }
@@ -1052,6 +1141,12 @@ impl WorkspaceModel {
         match self.selection {
             Selection::Thread(id) => {
                 let thread = self.thread(id);
+                if let Some(thread) = thread.filter(|thread| thread.terminal.is_some()) {
+                    return Center::Terminal {
+                        title: thread.title.clone(),
+                        waiting: self.terminal_waits(thread),
+                    };
+                }
                 Center::Thread {
                     title: thread.map(|t| t.title.clone()).unwrap_or_default(),
                     project: self.group_name(thread.map_or(Group::NoProject, ThreadRow::group)),
@@ -1071,6 +1166,26 @@ impl WorkspaceModel {
                 }
             }
         }
+    }
+
+    /// Why `thread`'s terminal does not show, if it does not.
+    fn terminal_waits(&self, thread: &ThreadRow) -> Option<String> {
+        if self.terminals.agent_terminal().is_some() {
+            return None;
+        }
+        let worktree = thread.worktree.as_ref();
+        let failed = worktree.is_some_and(|worktree| worktree.setup_failure.is_some());
+        Some(match worktree.map(|worktree| &worktree.status) {
+            Some(WireWorktreeStatus::Failed { message, .. }) => {
+                format!("The worktree could not be made: {message}")
+            }
+            Some(WireWorktreeStatus::Creating) => "Making the worktree…".to_owned(),
+            Some(WireWorktreeStatus::SettingUp { .. }) => "Setting up the worktree…".to_owned(),
+            _ if failed => "It starts once its setup script ran, or was skipped".to_owned(),
+            _ if self.status != ConnectionStatus::Connected => NOT_CONNECTED.to_owned(),
+            _ if self.terminals.listed() => "Its terminal is closed".to_owned(),
+            _ => "Opening the terminal…".to_owned(),
+        })
     }
 
     /// Open thread `id`, as a click on its row or the palette does: one in
@@ -1180,6 +1295,20 @@ impl WorkspaceModel {
         self.rebuild();
     }
 
+    /// Whether the draft's thread is to run a program in a terminal: its
+    /// composer takes the command instead of a title.
+    pub fn draft_in_terminal(&self) -> bool {
+        self.draft_in_terminal
+    }
+
+    pub fn set_draft_in_terminal(&mut self, in_terminal: bool) {
+        self.draft_in_terminal = in_terminal;
+        // An issue goes with a first message, and a program gets none.
+        if in_terminal {
+            self.start.pick(StartPick::NoIssue);
+        }
+    }
+
     /// Show a new draft in `group`, with nothing chosen: every way to a
     /// draft goes through here, so none keeps what was picked for another
     /// one, whose project may be another.
@@ -1198,6 +1327,7 @@ impl WorkspaceModel {
         self.draft_model = None;
         self.draft_effort = None;
         self.draft_mode = None;
+        self.draft_in_terminal = false;
     }
 
     /// What the composers hold besides their words, and offer.
@@ -1242,6 +1372,10 @@ impl WorkspaceModel {
     /// list whose rows to ask the daemon for now, if one is open
     /// ([`Self::search_mentions`], [`Self::open_commands`]).
     pub fn composer_typed(&mut self, text: &str, cursor: usize) -> Option<ComposerList> {
+        // A command may well hold an `@` or start with a `/`.
+        if self.draft_in_terminal && matches!(self.selection, Selection::Draft(_)) {
+            return None;
+        }
         let place = self.place();
         self.composer.typed(self.selection, place, text, cursor)
     }
@@ -1304,10 +1438,23 @@ impl WorkspaceModel {
     }
 
     /// Whether the shown composer can send `text`: something typed or
-    /// attached, and no image still on its way.
+    /// attached (a terminal's output too), and no image still on its way.
     pub fn composer_can_send(&self, text: &str) -> bool {
         let of = self.selection;
-        !self.composer.saving(of) && (composer_ready(text) || self.composer.has_attachments(of))
+        let output = self
+            .selected_thread()
+            .is_some_and(|id| !self.terminals.attached(id).is_empty());
+        !self.composer.saving(of)
+            && (composer_ready(text) || output || self.composer.has_attachments(of))
+    }
+
+    /// Whether what is shown takes attachments: an agent's composer, not a
+    /// program in a terminal.
+    pub fn takes_attachments(&self) -> bool {
+        match self.selection {
+            Selection::Thread(id) => self.can_message(id),
+            Selection::Draft(_) => !self.draft_in_terminal,
+        }
     }
 
     /// Choose whether the draft's thread works in a worktree of its own
@@ -1416,9 +1563,11 @@ impl WorkspaceModel {
     }
 
     /// Whether the draft's composer can send `text`: something typed, or
-    /// a picked issue to name the thread after.
+    /// a picked issue to name the thread after, or a terminal to open.
     pub fn draft_ready(&self, text: &str) -> bool {
-        self.composer_can_send(text)
+        // A shell needs no command.
+        self.draft_in_terminal
+            || self.composer_can_send(text)
             || (self.start.issue().is_some() && !self.composer.saving(self.selection))
     }
 
@@ -1427,6 +1576,9 @@ impl WorkspaceModel {
     pub fn draft_placeholder(&self) -> &str {
         if self.offline() {
             return OFFLINE_PLACEHOLDER;
+        }
+        if self.draft_in_terminal {
+            return TERMINAL_PLACEHOLDER;
         }
         self.start
             .issue()
@@ -1589,6 +1741,9 @@ impl WorkspaceModel {
         let Selection::Draft(group) = self.selection else {
             return None;
         };
+        if self.draft_in_terminal {
+            return self.submit_terminal_draft(group, text);
+        }
         if self.composer.saving(self.selection) {
             return None;
         }
@@ -1656,6 +1811,46 @@ impl WorkspaceModel {
         submitted
     }
 
+    /// The command for a draft whose thread runs `text` in a terminal.
+    fn submit_terminal_draft(
+        &mut self,
+        group: Group,
+        text: &str,
+    ) -> Option<(SubmissionId, WireCommand)> {
+        let command = text.trim();
+        let project_id = group.project_id();
+        let worktree = project_id.is_some() && self.draft_in_worktree();
+        let command = WireCommand::CreateTerminalThread {
+            // Named after what it runs until the user names it.
+            title: match command.lines().next() {
+                Some(first) => first.to_owned(),
+                None => TERMINAL_THREAD_TITLE.to_owned(),
+            },
+            project_id,
+            worktree,
+            start: worktree.then(|| self.start.worktree_start()),
+            command: command.to_owned(),
+        };
+        // What was attached before it was to run in a terminal has nowhere
+        // to go; it comes back if the thread does not start.
+        let attachments = self.composer.take(self.selection);
+        let pending = Pending::Thread {
+            text: text.to_owned(),
+            attachments: attachments.clone(),
+            draft: group,
+            issue: None,
+        };
+        let submitted = self.submit(pending, command);
+        if submitted.is_none() {
+            self.composer.put_back(self.selection, attachments);
+        }
+        if submitted.is_some() && self.archived_open {
+            self.archived_open = false;
+            self.rebuild();
+        }
+        submitted
+    }
+
     /// The command for the selected thread's composer: `text`, sent as
     /// typed, to the thread, with the id its outcome will be reported
     /// under (while a turn runs, the daemon queues it). `None` if no
@@ -1673,6 +1868,12 @@ impl WorkspaceModel {
         if self.composer.saving(self.selection) {
             return None;
         }
+        let excerpts = self.terminals.attached(thread_id);
+        let text = &if excerpts.is_empty() {
+            text.to_owned()
+        } else {
+            message_with(text, excerpts)
+        };
         if !composer_ready(text)
             && !self.composer.has_attachments(self.selection)
             && let Some(first) = self
@@ -1696,8 +1897,30 @@ impl WorkspaceModel {
         let submitted = self.submit(pending, command);
         if submitted.is_none() {
             self.composer.put_back(self.selection, attachments);
+        } else {
+            // They are in the message now, which comes back whole if it is
+            // refused.
+            self.terminals.detach_all(thread_id);
         }
         submitted
+    }
+
+    /// Ask the selected thread's agent to fix what `excerpt` shows going
+    /// wrong: a message of its own, whatever is typed or attached.
+    pub fn submit_fix(&mut self, excerpt: &Excerpt) -> Option<(SubmissionId, WireCommand)> {
+        let thread_id = self.selected_thread()?;
+        let text = excerpt.fix_request();
+        let pending = Pending::Message {
+            thread_id,
+            text: text.clone(),
+            attachments: Vec::new(),
+        };
+        let command = WireCommand::SendMessage {
+            thread_id,
+            text,
+            attachments: Vec::new(),
+        };
+        self.submit(pending, command)
     }
 
     /// What the selected thread's composer says about its worktree once
@@ -2491,6 +2714,7 @@ impl WorkspaceModel {
     /// selected, its neighbour is selected ([`Self::change_rows`]).
     pub fn remove_thread(&mut self, id: ThreadId) {
         self.change_rows(|model| model.threads.retain(|thread| thread.id != id));
+        self.terminals.forget(id);
     }
 
     /// Whether thread `id` is listed in the archive: archived itself, or
@@ -2697,6 +2921,7 @@ fn thread_row(thread: &WireThread) -> ThreadRow {
         model: thread.model.clone(),
         effort: thread.effort.clone(),
         context: thread.context,
+        terminal: thread.terminal.clone(),
     }
 }
 
@@ -2788,6 +3013,7 @@ mod tests {
             worktree: None,
             git: None,
             seed: None,
+            terminal: None,
         }
     }
 

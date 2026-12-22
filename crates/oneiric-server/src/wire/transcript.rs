@@ -271,6 +271,7 @@ fn entry(entry: &Entry) -> WireEntry {
                     })
                     .collect(),
             }),
+            started_at_ms: call.started_at.map(oneiric_core::Timestamp::as_millis),
             status: status.map(|status| match status {
                 ToolStatus::Succeeded => WireToolStatus::Succeeded,
                 ToolStatus::Failed => WireToolStatus::Failed,
@@ -283,7 +284,6 @@ fn entry(entry: &Entry) -> WireEntry {
                 passed: tests.passed,
                 failed: tests.failed,
             }),
-            started_at_ms: call.started_at.map(|at| at.as_millis()),
             background: *background,
         }),
         Entry::Approval { request, outcome } => WireEntry::Approval {

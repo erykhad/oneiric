@@ -40,6 +40,7 @@ use oneiric_protocol::pull_requests::{
 };
 use oneiric_protocol::settings::{SettingStatus, Settings};
 use oneiric_protocol::start::WireStartKind;
+use oneiric_protocol::terminal::{TerminalId, WireBlock, WireScript, WireTerminal};
 use oneiric_protocol::transcript::{
     TranscriptChange, WireEntry, WireEntryAt, WireStreaming, WireTask, WireTurn,
 };
@@ -51,6 +52,7 @@ use oneiric_ui::view_model::pull_request_panel::editing::OptionsRequest;
 use oneiric_ui::view_model::pull_request_panel::{Followed, PullRequestKey, PullRequestRequest};
 use oneiric_ui::view_model::settings::{SETTINGS_CHANGED, SettingWrite};
 use oneiric_ui::view_model::start_from::{NoStartPoints, StartPoints};
+use oneiric_ui::view_model::terminals::{TerminalReply, TerminalRequest};
 use oneiric_ui::view_model::{CommandOutcome, NOT_CONNECTED, SubmissionId};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
@@ -238,6 +240,40 @@ pub enum Update {
         number: u64,
         view: Box<WirePullRequestView>,
     },
+    /// The followed thread's terminals.
+    Terminals {
+        thread_id: ThreadId,
+        terminals: Vec<WireTerminal>,
+    },
+    /// What a terminal shows, in place of what was drawn for it.
+    TerminalScreen {
+        terminal_id: TerminalId,
+        columns: u16,
+        lines: u16,
+        /// How many lines that scrolled away it keeps.
+        scrollback: usize,
+        text: String,
+        blocks: Vec<WireBlock>,
+    },
+    /// What a terminal wrote since.
+    TerminalOutput {
+        terminal_id: TerminalId,
+        text: String,
+        blocks: Vec<WireBlock>,
+        bell: bool,
+    },
+    /// What became of a terminal request that is answered, or why it was
+    /// not done.
+    TerminalReply {
+        thread_id: ThreadId,
+        reply: Result<TerminalReply, String>,
+    },
+    /// The scripts the thread can run.
+    Scripts {
+        thread_id: ThreadId,
+        scripts: Vec<WireScript>,
+        problem: Option<String>,
+    },
 }
 
 /// What the UI hands to the connection thread.
@@ -312,6 +348,9 @@ enum Submission {
     },
     /// Try the daemon again now; nothing while connected.
     Reconnect,
+    /// Follow this thread's terminals (or none); kept across reconnects.
+    FollowTerminals(Option<ThreadId>),
+    Terminal(TerminalRequest),
 }
 
 /// Whose request a reply answers: the workspace and the settings window
@@ -333,6 +372,8 @@ enum Origin {
     Files(u64),
     Commands(u64),
     Image(u64),
+    /// A request about this thread's terminals.
+    Terminal(ThreadId),
 }
 
 impl Submission {
@@ -342,6 +383,12 @@ impl Submission {
             Submission::Command(id, _) => Some(Origin::Command(*id)),
             Submission::Setting(id, _) => Some(Origin::Setting(*id)),
             Submission::DraftCommitMessage(thread_id) => Some(Origin::Draft(*thread_id)),
+            Submission::Terminal(
+                TerminalRequest::Open { thread_id, .. }
+                | TerminalRequest::Locate { thread_id, .. }
+                | TerminalRequest::Close { thread_id, .. }
+                | TerminalRequest::EditScripts(thread_id),
+            ) => Some(Origin::Terminal(*thread_id)),
             Submission::ActOnPullRequest(request) => Some(Origin::PullRequest(
                 (request.thread_id, request.number),
                 request.id,
@@ -351,7 +398,9 @@ impl Submission {
             Submission::FindFiles { id, .. } => Some(Origin::Files(*id)),
             Submission::ListCommands { id, .. } => Some(Origin::Commands(*id)),
             Submission::SaveImage { id, .. } => Some(Origin::Image(*id)),
-            Submission::CheckProviders
+            Submission::Terminal(_)
+            | Submission::FollowTerminals(_)
+            | Submission::CheckProviders
             | Submission::Reconnect
             | Submission::RefreshPullRequests
             | Submission::StageFiles { .. }
@@ -374,6 +423,10 @@ impl Origin {
             Origin::Draft(thread_id) => Update::CommitDraft {
                 thread_id,
                 draft: Err(problem(&outcome)),
+            },
+            Origin::Terminal(thread_id) => Update::TerminalReply {
+                thread_id,
+                reply: Err(problem(&outcome)),
             },
             Origin::PullRequest(key, id) => Update::PullRequestActed { key, id, outcome },
             Origin::Options(id) => Update::PullRequestOptions {
@@ -445,6 +498,31 @@ impl Origin {
             (Origin::Image(id), Reply::ImageSaved { path }) => Update::ImageSaved {
                 id,
                 saved: Ok(path),
+            },
+            (Origin::Terminal(thread_id), Reply::TerminalOpened(id)) => Update::TerminalReply {
+                thread_id,
+                reply: Ok(TerminalReply::Opened(id)),
+            },
+            (Origin::Terminal(thread_id), Reply::ScriptsFile(path)) => Update::TerminalReply {
+                thread_id,
+                reply: Ok(TerminalReply::ScriptsFile(path)),
+            },
+            (Origin::Terminal(thread_id), Reply::FileLocated(file)) => Update::TerminalReply {
+                thread_id,
+                reply: Ok(TerminalReply::Located(file)),
+            },
+            (
+                Origin::Terminal(thread_id),
+                Reply::TerminalsClosed {
+                    terminal_ids,
+                    running,
+                },
+            ) => Update::TerminalReply {
+                thread_id,
+                reply: Ok(TerminalReply::Closed {
+                    terminal_ids,
+                    running,
+                }),
             },
             (origin, reply) => origin.outcome(outcome(reply)),
         }
@@ -553,6 +631,20 @@ impl CommandSender {
         let _ = self.submit(Submission::DraftCommitMessage(thread_id));
     }
 
+    /// Follow `thread_id`'s terminals (`None`: stop): they arrive as
+    /// [`Update::Terminals`] and [`Update::TerminalScreen`], then
+    /// [`Update::TerminalOutput`], now and after every reconnect.
+    pub fn watch_terminals(&self, thread_id: Option<ThreadId>) {
+        let _ = self.submit(Submission::FollowTerminals(thread_id));
+    }
+
+    /// Hand over what the terminal panel asks for. What is answered comes
+    /// as [`Update::TerminalReply`]; what is not (typing, a size) is
+    /// dropped while not connected.
+    pub fn terminal(&self, request: TerminalRequest) {
+        let _ = self.submit(Submission::Terminal(request));
+    }
+
     /// Ask what a worktree in `project_id` can start from: `kind` matching
     /// `query`. It arrives as [`Update::StartPoints`] under `search`, or
     /// why nothing was found.
@@ -634,13 +726,14 @@ pub fn start(url: String) -> std::io::Result<Connection> {
 }
 
 /// What the UI follows, followed again on every connection: a thread's
-/// transcript (with its tasks), a subagent, and the Pull requests
-/// panel's thread and pull request.
+/// transcript (with its tasks), a subagent, the Pull requests panel's
+/// thread and pull request, and a thread's terminals.
 #[derive(Debug, Default)]
 struct Following {
     thread: Option<ThreadId>,
     subagent: Option<(ThreadId, String)>,
     pull_requests: Followed,
+    terminals: Option<ThreadId>,
 }
 
 /// Why the loop stopped serving a connection.
@@ -748,6 +841,11 @@ async fn serve(
     {
         return Stop::Lost(err.to_string());
     }
+    if following.terminals.is_some()
+        && let Err(err) = client.watch_terminals(following.terminals).await
+    {
+        return Stop::Lost(err.to_string());
+    }
     let stop = loop {
         // Both branches are cancel-safe: `next_message` loses nothing when
         // dropped before a frame arrives, and `recv` never loses a command.
@@ -847,6 +945,35 @@ async fn serve(
                         number,
                         changes,
                     })) => Update::PullRequestChanges { thread_id, number, changes },
+                    Ok(Incoming::Message(ServerMessage::Terminals { thread_id, terminals })) => {
+                        Update::Terminals { thread_id, terminals }
+                    }
+                    Ok(Incoming::Message(ServerMessage::TerminalScreen {
+                        terminal_id,
+                        cols,
+                        rows,
+                        scrollback,
+                        text,
+                        blocks,
+                    })) => Update::TerminalScreen {
+                        terminal_id,
+                        columns: cols,
+                        lines: rows,
+                        scrollback: usize::try_from(scrollback).unwrap_or(usize::MAX),
+                        text,
+                        blocks,
+                    },
+                    Ok(Incoming::Message(ServerMessage::TerminalOutput {
+                        terminal_id,
+                        text,
+                        blocks,
+                        bell,
+                    })) => Update::TerminalOutput { terminal_id, text, blocks, bell },
+                    Ok(Incoming::Message(ServerMessage::Scripts {
+                        thread_id,
+                        scripts,
+                        problem,
+                    })) => Update::Scripts { thread_id, scripts, problem },
                     // The daemon is about to close the connection.
                     Ok(Incoming::Message(ServerMessage::Error { message })) => break Stop::Lost(message),
                     // Nothing else is sent once connected.
@@ -888,6 +1015,11 @@ async fn serve(
                         following.pull_requests = followed;
                         watch(&mut client, followed).await
                     }
+                    Submission::FollowTerminals(thread_id) => {
+                        following.terminals = thread_id;
+                        client.watch_terminals(thread_id).await
+                    }
+                    Submission::Terminal(request) => terminal(&mut client, request).await,
                     Submission::ReadTranscript { thread_id, before } => {
                         client.read_transcript(thread_id, before).await
                     }
@@ -1019,7 +1151,63 @@ async fn watch(
         .await
 }
 
-/// Why `outcome` brought no draft, in words for the user.
+/// The size a terminal opens in: the view that shows it gives it its own at
+/// once.
+const FIRST_SIZE: (u16, u16) = (80, 24);
+
+async fn terminal(
+    client: &mut Client<Origin>,
+    request: TerminalRequest,
+) -> Result<(), oneiric_client::ClientError> {
+    match request {
+        TerminalRequest::Open {
+            thread_id,
+            what,
+            beside,
+        } => {
+            let origin = Origin::Terminal(thread_id);
+            client
+                .open_terminal(thread_id, what, beside, FIRST_SIZE, origin)
+                .await
+        }
+        TerminalRequest::Input { terminal_id, text } => {
+            client.terminal_input(terminal_id, text).await
+        }
+        TerminalRequest::Resize {
+            terminal_id,
+            columns,
+            lines,
+        } => client.resize_terminal(terminal_id, (columns, lines)).await,
+        TerminalRequest::Clear(terminal_id) => client.clear_terminal(terminal_id).await,
+        TerminalRequest::Locate {
+            thread_id,
+            terminal_id,
+            written,
+        } => {
+            let origin = Origin::Terminal(thread_id);
+            client
+                .locate_file(thread_id, terminal_id, written, origin)
+                .await
+        }
+        TerminalRequest::Restart(terminal_id) => client.restart_terminal(terminal_id).await,
+        TerminalRequest::Close {
+            thread_id,
+            terminal_ids,
+            ask,
+        } => {
+            let origin = Origin::Terminal(thread_id);
+            client.close_terminals(terminal_ids, ask, origin).await
+        }
+        TerminalRequest::ReadScripts(thread_id) => client.read_scripts(thread_id).await,
+        TerminalRequest::EditScripts(thread_id) => {
+            client
+                .edit_scripts(thread_id, Origin::Terminal(thread_id))
+                .await
+        }
+    }
+}
+
+/// Why `outcome` brought no reply, in words for the user.
 fn problem(outcome: &CommandOutcome) -> String {
     match outcome {
         CommandOutcome::Rejected(reason)
@@ -1050,6 +1238,11 @@ fn outcome(reply: Reply) -> CommandOutcome {
         Reply::Files(_) | Reply::SlashCommands(_) | Reply::ImageSaved { .. } => {
             CommandOutcome::Accepted
         }
+        // Nor these but a terminal request, which reads them the same way.
+        Reply::TerminalOpened(_)
+        | Reply::ScriptsFile(_)
+        | Reply::FileLocated(_)
+        | Reply::TerminalsClosed { .. } => CommandOutcome::Accepted,
     }
 }
 
@@ -1098,6 +1291,7 @@ async fn refusing<T>(
                     Submission::Follow(thread_id) => following.thread = thread_id,
                     Submission::FollowSubagent(subagent) => following.subagent = subagent,
                     Submission::FollowPullRequests(followed) => following.pull_requests = followed,
+                    Submission::FollowTerminals(thread_id) => following.terminals = thread_id,
                     // An earlier page, a check of the providers and a git
                     // status refresh are dropped: the next connection sends
                     // the newest page and the git status as it follows the

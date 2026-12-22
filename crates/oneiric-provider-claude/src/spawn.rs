@@ -57,6 +57,13 @@ const REMOVED_ENV: [&str; 18] = [
     "CLAUDE_CODE_SDK_READS_SESSION_STATE",
 ];
 
+/// The variables a Claude Code session sets for what it runs, for
+/// whatever else a daemon started from one runs for the user (a terminal):
+/// a `claude` typed there is no child of that session.
+pub fn hosted_session_env() -> &'static [&'static str] {
+    &REMOVED_ENV
+}
+
 /// What every `claude` the adapter starts gets set.
 ///
 /// - `CLAUDE_CODE_SDK_READS_SESSION_STATE=1`: `claude` sends
@@ -71,6 +78,14 @@ const SET_ENV: [(&str, &str); 2] = [
     ("CLAUDE_CODE_SDK_READS_SESSION_STATE", "1"),
     ("DISABLE_AUTOUPDATER", "1"),
 ];
+
+/// Whether the adapter sets `name`, or takes it away, itself.
+pub(crate) fn sets(name: &str) -> bool {
+    REMOVED_ENV
+        .iter()
+        .chain(SET_ENV.iter().map(|(name, _)| name))
+        .any(|own| own.eq_ignore_ascii_case(name))
+}
 
 /// The environment changes for a `claude` started from a process whose
 /// variables are named `inherited`: a value to set, or `None` to remove.

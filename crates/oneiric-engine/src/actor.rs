@@ -51,6 +51,10 @@ pub(crate) enum Request {
         thread_id: ThreadId,
         reply: oneshot::Sender<Option<WorkingFolder>>,
     },
+    TerminalPlace {
+        thread_id: ThreadId,
+        reply: oneshot::Sender<Result<oneiric_core::TerminalPlace, oneiric_core::DecideError>>,
+    },
     GitFolder {
         thread_id: ThreadId,
         reply: oneshot::Sender<Result<WorkingFolder, oneiric_core::DecideError>>,
@@ -210,6 +214,9 @@ impl<C: Clock> Actor<C> {
             }
             Request::WorkingFolder { thread_id, reply } => {
                 let _ = reply.send(self.state.working_folder(thread_id));
+            }
+            Request::TerminalPlace { thread_id, reply } => {
+                let _ = reply.send(self.state.terminal_place(thread_id));
             }
             Request::GitFolder { thread_id, reply } => {
                 let _ = reply.send(oneiric_core::git_folder(&self.state, thread_id));

@@ -79,6 +79,19 @@ pub(crate) fn command(command: WireCommand, settings: &Loaded) -> Command {
         WireCommand::SkipWorktreeSetup { thread_id } => Command::SkipWorktreeSetup {
             thread_id: thread_id_from_wire(thread_id),
         },
+        WireCommand::CreateTerminalThread {
+            title,
+            project_id,
+            worktree,
+            start,
+            command,
+        } => Command::CreateTerminalThread {
+            title,
+            project_id: project_id.map(project_id_from_wire),
+            worktree: worktree.then(|| start.map_or(StartFrom::CurrentCommit, start_from_wire)),
+            setup_script: crate::setup::script(settings),
+            command,
+        },
         WireCommand::RenameThread { thread_id, title } => Command::RenameThread {
             thread_id: thread_id_from_wire(thread_id),
             title,
@@ -211,7 +224,7 @@ pub(crate) fn thread_from_wire(id: protocol::ThreadId) -> ThreadId {
     thread_id_from_wire(id)
 }
 
-fn thread_id_to_wire(id: ThreadId) -> protocol::ThreadId {
+pub(crate) fn thread_id_to_wire(id: ThreadId) -> protocol::ThreadId {
     protocol::ThreadId::new(id.get())
 }
 
@@ -293,6 +306,7 @@ pub(crate) fn thread(thread: &Thread) -> WireThread {
             .map(|w| Box::new(worktree(w, thread))),
         git: thread.git.as_ref().map(|run| Box::new(git_run(run))),
         seed: thread.seed.clone(),
+        terminal: thread.terminal.clone(),
     }
 }
 
@@ -879,6 +893,7 @@ mod tests {
             worktree: None,
             git: None,
             seed: None,
+            terminal: None,
         };
         assert_eq!(
             change(&Change::ThreadUpserted {
@@ -907,6 +922,7 @@ mod tests {
                     worktree: None,
                     git: None,
                     seed: None,
+                    terminal: None,
                 }),
             }
         );
@@ -949,6 +965,7 @@ mod tests {
             worktree: None,
             git: None,
             seed: None,
+            terminal: None,
         };
         assert_eq!(
             thread(&waiting).status,

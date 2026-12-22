@@ -84,6 +84,18 @@ pub enum Command {
     SkipWorktreeSetup {
         thread_id: ThreadId,
     },
+    /// Start a thread whose agent is a program in a terminal rather than a
+    /// provider (ADR 0027): `command` runs in the user's shell, or, when
+    /// it is empty, the shell alone. In a project it may work in a git
+    /// worktree of its own, starting from `worktree` and set up by
+    /// `setup_script`, as `CreateThreadInWorktree`'s does.
+    CreateTerminalThread {
+        title: String,
+        project_id: Option<ProjectId>,
+        worktree: Option<StartFrom>,
+        setup_script: Option<String>,
+        command: String,
+    },
     /// The thread's worktree is ready at `path` (an absolute path): what
     /// [`crate::Effect::CreateWorktree`] reports. The first queued message,
     /// if any, is sent.

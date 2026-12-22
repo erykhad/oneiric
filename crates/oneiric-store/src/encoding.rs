@@ -282,6 +282,10 @@ enum Stored {
         thread_id: u64,
         text: String,
     },
+    TerminalThreadStarted {
+        thread_id: u64,
+        command: String,
+    },
     WorktreeCreated {
         thread_id: u64,
         path: String,
@@ -697,6 +701,10 @@ pub(crate) fn encode(event: &Event) -> Result<String, serde_json::Error> {
             thread_id: thread_id.get(),
             text: text.clone(),
         },
+        Event::TerminalThreadStarted { thread_id, command } => Stored::TerminalThreadStarted {
+            thread_id: thread_id.get(),
+            command: command.clone(),
+        },
         Event::WorktreeCreated { thread_id, path } => Stored::WorktreeCreated {
             thread_id: thread_id.get(),
             path: path.clone(),
@@ -1029,6 +1037,10 @@ pub(crate) fn decode(payload: &str) -> Result<Event, serde_json::Error> {
         Stored::FirstMessageSeeded { thread_id, text } => Event::FirstMessageSeeded {
             thread_id: ThreadId::new(thread_id),
             text,
+        },
+        Stored::TerminalThreadStarted { thread_id, command } => Event::TerminalThreadStarted {
+            thread_id: ThreadId::new(thread_id),
+            command,
         },
         Stored::WorktreeCreated { thread_id, path } => Event::WorktreeCreated {
             thread_id: ThreadId::new(thread_id),
@@ -2417,6 +2429,21 @@ mod tests {
                 Event::TranscriptRecorded {
                     thread_id: ThreadId::new(3),
                     turn: 1,
+                    item: TranscriptItem::main(ItemKind::ToolCall(ToolCall {
+                        id: "toolu_2".into(),
+                        tool: "Bash".into(),
+                        kind: ToolKind::Command,
+                        target: "ls".into(),
+                        change: None,
+                        started_at: Some(Timestamp::from_millis(2_000)),
+                    })),
+                },
+                r#"{"type":"transcript_recorded","thread_id":3,"turn":1,"item":{"kind":"tool_call","id":"toolu_2","tool":"Bash","tool_kind":"command","target":"ls","started_at":2000}}"#,
+            ),
+            (
+                Event::TranscriptRecorded {
+                    thread_id: ThreadId::new(3),
+                    turn: 1,
                     item: TranscriptItem {
                         model: None,
                         parent: Some("toolu_0".into()),
@@ -2625,6 +2652,13 @@ mod tests {
                     setup_script: None,
                 },
                 r#"{"type":"worktree_requested","thread_id":3,"branch":"oneiric/thread-3"}"#,
+            ),
+            (
+                Event::TerminalThreadStarted {
+                    thread_id: ThreadId::new(3),
+                    command: "codex".into(),
+                },
+                r#"{"type":"terminal_thread_started","thread_id":3,"command":"codex"}"#,
             ),
             (
                 Event::WorktreeRequested {
@@ -2910,6 +2944,7 @@ mod tests {
                 | Event::WorktreeCopyStarted { .. }
                 | Event::WorktreeRetried { .. }
                 | Event::WorktreeSetupSkipped { .. }
+                | Event::TerminalThreadStarted { .. }
                 | Event::WorktreeCreated { .. }
                 | Event::WorktreeSetupStarted { .. }
                 | Event::WorktreeSetupEnded { .. }
@@ -2921,7 +2956,7 @@ mod tests {
                 | Event::TurnEnded { .. } => {}
             }
         }
-        assert_eq!(pinned().len(), 106);
+        assert_eq!(pinned().len(), 108);
     }
 
     /// Every effect variant and exactly the JSON it is stored as, as

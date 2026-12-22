@@ -91,8 +91,10 @@ pub use file::{footprint, remove, restore, snapshot};
 /// an agent creates (ADR 0026): `created_by` in `thread_created`, which a
 /// build at 20 would ignore (and stop counting them), a request for the
 /// user to allow many, and the kind of tool call that creates them, which
-/// it cannot read; what was stored before reads as it did.
-pub const SCHEMA_VERSION: u32 = 21;
+/// it cannot read; what was stored before reads as it did. 22 added
+/// terminal threads (ADR 0027): the `terminal_thread_started` event, which a
+/// build at 21 cannot read.
+pub const SCHEMA_VERSION: u32 = 22;
 
 #[cfg(feature = "test-support")]
 pub use event_log::testing;

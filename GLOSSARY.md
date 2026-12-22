@@ -27,6 +27,19 @@
   its folder stays. A deleted thread's transcript stays in the event log,
   where no client can reach it, until ADR 0007's purge exists (decided,
   ADR 0011).
+- **Terminal**: a program on a pseudo-terminal in a thread's folder, with
+  its screen and scrollback, owned by the daemon and drawn by clients (ADR
+  0027): a shell, or a command that stays to be read once it ends. Not in
+  the event log; kept in the state directory to show again after a
+  restart.
+- **Block (terminal)**: a command run at a terminal's prompt and what it
+  printed, told apart by the marks its shell writes, with its exit code.
+- **Terminal thread**: a thread that runs a program (a CLI agent) in a
+  terminal instead of turns on a provider. It takes no messages.
+- **Script**: a command a project names in its `oneiric.json`, run from the
+  terminal panel in a terminal of its own.
+- **Excerpt**: a block's output, or a selection, that goes along with the
+  next message to the agent.
 - **Turn**: one prompt to a provider and everything it produces until it
   ends. A thread runs one at a time, numbered from 1; a message starts
   one, and the provider can start one itself (going on with a background

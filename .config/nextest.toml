@@ -10,5 +10,15 @@ process-heavy = { max-threads = 2 }
 filter = "test(/process_heavy|daemon/)"
 test-group = "process-heavy"
 
+# Those that start this machine's real shells: a shell takes seconds of a
+# processor to start, which tests that time something would feel.
+[[profile.default.overrides]]
+filter = """
+(package(oneiric-pty) & binary(shells))
+| (package(oneiric-server) & binary(terminals))
+| (package(oneiric) & binary(terminal))
+"""
+test-group = "process-heavy"
+
 [profile.ci]
 fail-fast = false

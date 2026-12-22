@@ -43,6 +43,9 @@
 //!   command did not go through. A thread's sidebar row says what it is
 //!   doing after its age (running, waiting for a usage limit, needing
 //!   approval), as the design's two-line rows do.
+//!   A thread whose agent runs in a terminal shows that terminal in the
+//!   conversation's place. Under the conversation, or beside it, the
+//!   terminal panel ([`terminals`]) while it is open.
 //! - Right: one panel at a time ([`crate::view_model::RightPanel`]), as
 //!   Zed's dock shows them. The review: Changes and History tabs
 //!   ([`crate::view_model::RightTab`]): Changes lists the selected
@@ -56,9 +59,9 @@
 //!   GitHub, with a comment box and the merge button at its foot.
 //! - Status bar: while the sidebar is collapsed, the button that brings it
 //!   back; the problem the notice names, in its tone; and at its end a
-//!   button per panel, the subagents' (with how many run), the pull
-//!   requests', then the review's, each showing its panel or hiding the
-//!   pane while it shows it.
+//!   button per panel, the terminal's, the subagents' (with how many run),
+//!   the pull requests', then the review's, each showing its panel or
+//!   hiding the pane while it shows it.
 
 mod cards;
 mod changes;
@@ -78,6 +81,7 @@ use crate::view_model::pull_request_panel::{
 };
 mod setup;
 mod subagents;
+pub(crate) mod terminals;
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
@@ -214,6 +218,9 @@ pub enum WorkspaceEvent {
     /// Try to reach the daemon now, not once the wait between tries is
     /// over.
     Reconnect,
+    /// Do this with a terminal; what is answered arrives through
+    /// [`WorkspaceView::terminal_reply`].
+    Terminal(crate::view_model::terminals::TerminalRequest),
 }
 
 actions!(
@@ -263,7 +270,10 @@ pub const KEY_CONTEXT: &str = "Workspace";
 /// never while a text field (gpui-component's `Input`, anywhere in the
 /// focus path) has focus, so Backspace with a modifier only ever edits
 /// text there, on every platform.
-const ROW_KEY_CONTEXT: &str = "Workspace && !Input";
+const ROW_KEY_CONTEXT: &str = "Workspace && !Input && !Terminal";
+/// Where the workspace's other keys act: anywhere but in a terminal, whose
+/// program may know them.
+const SHORTCUT_CONTEXT: &str = "Workspace && !Terminal";
 
 /// A keystroke with the platform's main modifier: Cmd on macOS, Ctrl
 /// elsewhere.
@@ -303,19 +313,22 @@ fn key_label(keys: &'static str) -> SharedString {
 /// The workspace's keys: F2 renames what is selected, Del or
 /// Ctrl+Backspace deletes it (after asking), Shift+Backspace archives it,
 /// Ctrl+G shows or hides the archive, Ctrl+K opens the command palette,
-/// Ctrl+O adds a project, Ctrl+. stops the selected thread's turn. A field
-/// that has focus takes Del and Backspace first.
+/// Ctrl+O adds a project, Ctrl+. stops the selected thread's turn, and
+/// Ctrl+` shows or hides its terminals. A field that has focus takes Del
+/// and Backspace first, and a terminal every key but its panel's.
 pub fn key_bindings() -> Vec<KeyBinding> {
-    vec![
-        KeyBinding::new("f2", Rename, Some(KEY_CONTEXT)),
-        KeyBinding::new("delete", Delete, Some(KEY_CONTEXT)),
+    let mut bindings = vec![
+        KeyBinding::new("f2", Rename, Some(SHORTCUT_CONTEXT)),
+        KeyBinding::new("delete", Delete, Some(SHORTCUT_CONTEXT)),
         KeyBinding::new(DELETE_THREAD_KEY, Delete, Some(ROW_KEY_CONTEXT)),
         KeyBinding::new(ARCHIVE_THREAD_KEY, ArchiveThread, Some(ROW_KEY_CONTEXT)),
-        KeyBinding::new(TOGGLE_ARCHIVE_KEY, ToggleArchive, Some(KEY_CONTEXT)),
-        KeyBinding::new(COMMAND_PALETTE_KEY, CommandPalette, Some(KEY_CONTEXT)),
-        KeyBinding::new(ADD_PROJECT_KEY, AddProject, Some(KEY_CONTEXT)),
-        KeyBinding::new(STOP_TURN_KEY, StopTurn, Some(KEY_CONTEXT)),
-    ]
+        KeyBinding::new(TOGGLE_ARCHIVE_KEY, ToggleArchive, Some(SHORTCUT_CONTEXT)),
+        KeyBinding::new(COMMAND_PALETTE_KEY, CommandPalette, Some(SHORTCUT_CONTEXT)),
+        KeyBinding::new(ADD_PROJECT_KEY, AddProject, Some(SHORTCUT_CONTEXT)),
+        KeyBinding::new(STOP_TURN_KEY, StopTurn, Some(SHORTCUT_CONTEXT)),
+    ];
+    bindings.extend(terminals::key_bindings());
+    bindings
 }
 
 /// The app's menus, for `cx.set_menus`: the title bar draws them on
@@ -375,6 +388,9 @@ pub fn app_menus() -> Vec<Menu> {
                 MenuItem::action(TOGGLE_SIDEBAR_LABEL, ToggleSidebar),
                 MenuItem::action(TOGGLE_ARCHIVE_LABEL, ToggleArchive),
                 MenuItem::action(TOGGLE_RIGHT_PANEL_LABEL, ToggleRightPanel),
+                MenuItem::separator(),
+                MenuItem::action(terminals::TOGGLE_LABEL, terminals::ToggleTerminal),
+                MenuItem::action(terminals::NEW_LABEL, terminals::NewTerminal),
             ],
             disabled: false,
         },
@@ -476,6 +492,7 @@ const CHEVRON_DOWN_ICON: &str = "icons/chevron-down.svg";
 pub(super) const CHEVRON_RIGHT_ICON: &str = "icons/chevron-right.svg";
 const ARCHIVE_ICON: &str = "icons/archive.svg";
 const TRASH_ICON: &str = "icons/trash-2.svg";
+const TERMINAL_ICON: &str = "icons/terminal.svg";
 const PENCIL_ICON: &str = "icons/pencil.svg";
 const SHIELD_ICON: &str = "icons/shield.svg";
 const CLOCK_ICON: &str = "icons/clock.svg";
@@ -611,6 +628,8 @@ pub struct WorkspaceView {
     /// The field for what is written in place, and the open detail's list.
     pull_request_editor: pull_requests::InlineEditor,
     pull_request_picker: Option<Entity<CommandState>>,
+    /// The followed thread's terminals, drawn.
+    terminal_views: terminals::TerminalViews,
 }
 
 /// The title bar's open menu ([`MenuBar::open`]): the popup that shows its
@@ -748,6 +767,7 @@ impl WorkspaceView {
             pull_request_comment: pull_requests::CommentBox::new(window, cx),
             pull_request_editor: pull_requests::InlineEditor::new(window, cx),
             pull_request_picker: None,
+            terminal_views: terminals::TerminalViews::default(),
             _ticks: cx.spawn(async move |this, cx| {
                 for second in 1_u64.. {
                     cx.background_executor().timer(SECOND_TICK).await;
@@ -825,6 +845,7 @@ impl WorkspaceView {
     pub fn set_status(&mut self, status: ConnectionStatus, cx: &mut Context<Self>) {
         if matches!(status, ConnectionStatus::Disconnected(_)) {
             self.model.transcript_mut().disconnected();
+            self.model.terminals_mut().disconnected();
         }
         self.model.set_status(status);
         cx.notify();
@@ -1055,6 +1076,7 @@ impl WorkspaceView {
         self.model
             .transcript_mut()
             .page(thread_id, before, seq, turns, earlier);
+        self.sync_agent_terminal(cx);
         cx.notify();
     }
 
@@ -1067,6 +1089,7 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         self.model.transcript_mut().changed(thread_id, seq, change);
+        self.sync_agent_terminal(cx);
         cx.notify();
     }
 
@@ -1975,6 +1998,17 @@ impl WorkspaceView {
         });
         // No header: the title bar names what is shown.
         match self.model.center() {
+            Center::Terminal { waiting, .. } => {
+                let terminal = self.render_agent_terminal(waiting, cx);
+                // It has no composer for its worktree's setup to show over.
+                let setup = self
+                    .model
+                    .setup_steps()
+                    .map(|steps| div().p_3().child(setup::setup_steps(steps, cx)));
+                Pane::new()
+                    .body(div().children(notice).children(setup))
+                    .body(div().flex_1().min_h_0().child(terminal))
+            }
             Center::Thread { .. } => Pane::new()
                 .body(div().children(notice))
                 .body(self.render_conversation(cx))
@@ -2262,6 +2296,10 @@ impl WorkspaceView {
         );
         let bar = match self.model.usage_meter() {
             Some(meter) => bar.end(UsageIndicator::new(meter)),
+            None => bar,
+        };
+        let bar = match self.terminal_toggle(cx) {
+            Some(toggle) => bar.end(toggle),
             None => bar,
         };
         bar.end(self.subagents_toggle(cx))
@@ -2596,6 +2634,7 @@ fn sidebar_row(
             id,
             title,
             agent,
+            terminal,
             age,
             status,
             selected,
@@ -2677,7 +2716,15 @@ fn sidebar_row(
             ListRow::new(Tag::new(selector::thread_row(id), Role::ListItem, &title))
                 .height(height)
                 .nested()
-                .marker(AgentMark::new(agent))
+                .map(|row| match terminal {
+                    true => row.marker(
+                        Icon::empty()
+                            .path(TERMINAL_ICON)
+                            .size(IconSize::Small.px())
+                            .text_color(cx.colors().color(Color::Muted)),
+                    ),
+                    false => row.marker(AgentMark::new(agent)),
+                })
                 .detail(detail)
                 .selected(selected)
                 .map(|row| actions.into_iter().fold(row, ListRow::end_on_hover))
@@ -2964,6 +3011,8 @@ impl Render for WorkspaceView {
         let main = if full_screen {
             self.render_right(window, cx).into_any_element()
         } else {
+            let centre = self.render_center(window, cx).into_any_element();
+            let centre = self.with_terminals(centre, window, cx);
             h_resizable("workspace-main")
                 .child(
                     resizable_panel().child(
@@ -2976,7 +3025,7 @@ impl Render for WorkspaceView {
                             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
                                 this.attach_paths(paths, cx);
                             }))
-                            .child(self.render_center(window, cx)),
+                            .child(centre),
                     ),
                 )
                 .child(
@@ -3040,6 +3089,8 @@ impl Render for WorkspaceView {
                     .on_action(cx.listener(Self::archive_selected))
                     .on_action(cx.listener(Self::delete_selected))
                     .on_action(cx.listener(Self::stop_turn))
+                    .on_action(cx.listener(Self::toggle_terminal))
+                    .on_action(cx.listener(Self::new_terminal))
             })
             .on_action(cx.listener(Self::new_thread))
             .on_action(cx.listener(Self::command_palette))

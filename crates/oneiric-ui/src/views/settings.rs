@@ -9,29 +9,34 @@
 //! window asks. What a click asks for comes from the model
 //! ([`SettingsChange`]); the view only passes it on.
 
+use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
+
 use gpui::{
     AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, Hsla, IntoElement,
-    KeyBinding, ParentElement, PathPromptOptions, Pixels, Render, Role, SharedString, Size, Styled,
-    Subscription, Window, WindowControlArea, actions, div, prelude::*, px, svg,
+    KeyBinding, ParentElement, PathPromptOptions, Pixels, Render, Role, ScrollHandle, SharedString,
+    Size, Styled, Subscription, Window, WindowControlArea, actions, div, prelude::*, px, svg,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_component::switch::Switch;
 use gpui_component::{Disableable as _, Icon, Sizable as _};
 
-use crate::components::{AgentMark, TRAFFIC_LIGHTS, WindowCaptions};
+use crate::components::{
+    AgentMark, IconButton, MenuTrigger, TRAFFIC_LIGHTS, TriggerFace, WindowCaptions,
+};
 use crate::elements::{Accessible as _, Tag, selector};
 use crate::theme::{
     ActiveColors as _, BarHeight, ControlSize, HEADING_WEIGHT, IconSize, OneiricColors, Radius,
     RowHeight, StyledTypography as _, TextSize, active_theme, colors_of,
 };
 use crate::view_model::settings::card::{CardList, CardMark, StatusCard};
-use crate::view_model::settings::source_control::SourceControl;
 use crate::view_model::settings::{
-    ChoiceOption, ClientPreferences, Page, PathValue, Row, RowControl, SectionId, SectionItem,
-    SettingsChange, SettingsModel, ThemeOption,
+    ChoiceOption, ClientPreferences, GroupItem, OWN_VARIABLES, PROVIDERS_SETUP, Page, PathValue,
+    Row, RowControl, SOURCE_CONTROL_PROVIDERS, SectionId, SectionItem, SettingsChange,
+    SettingsModel, ThemeOption, VERSION_CONTROL,
 };
 use crate::view_model::{AgentKind, CommandOutcome, SubmissionId};
-use oneiric_protocol::settings::{SettingControl, definitions};
 use oneiric_protocol::usage::WireProvider;
 
 /// What the settings window asks of its owner, which sends changes to the
@@ -91,6 +96,10 @@ const NOT_SET: &str = "Not set";
 const CHANGE_LABEL: &str = "Change…";
 const CHOOSE_PROGRAM: &str = "Choose";
 const CHECK_ICON: &str = "icons/check.svg";
+const CHEVRON_RIGHT_ICON: &str = "icons/chevron-right.svg";
+const CHEVRON_DOWN_ICON: &str = "icons/chevron-down.svg";
+/// Where the sidebar has its chevrons, and the line under one.
+const CHEVRON_COLUMN: Pixels = px(22.);
 /// The theme cards' columns, and the height of the window each draws.
 const THEME_COLUMNS: u16 = 3;
 const THEME_PREVIEW_HEIGHT: Pixels = px(72.);
@@ -100,12 +109,44 @@ const CONTENT_WIDTH: Pixels = px(720.);
 pub struct SettingsView {
     model: Entity<SettingsModel>,
     search: Entity<InputState>,
-    /// The text field of each command setting, by key: what is typed is
-    /// sent on Enter or when the field loses focus.
-    fields: Vec<(String, Entity<InputState>)>,
     section: SectionId,
+    /// The heading on its page the user went to, selected in the sidebar in
+    /// its place.
+    group: Option<&'static str>,
+    /// The sections whose headings the sidebar lists.
+    expanded: HashSet<SectionId>,
     focus: FocusHandle,
+    /// The fields of the rows that take text, by what each is for
+    /// ([`Self::sync_fields`]).
+    fields: HashMap<FieldId, Field>,
+    /// Where the page is scrolled to, and the heading to scroll it to as it
+    /// is drawn next.
+    scroll: ScrollHandle,
+    go_to: Cell<Option<&'static str>>,
     _subscriptions: Vec<Subscription>,
+}
+
+/// A part of a page, and its name if it is a heading.
+type Part = (Option<&'static str>, AnyElement);
+
+/// What a field on the page is for.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum FieldId {
+    /// The value of the row with this key.
+    Row(String),
+    /// The value of a variable of the row with this key.
+    Variable(String, String),
+    /// The name and the value of a variable to add to it.
+    NewName(String),
+    NewValue(String),
+}
+
+struct Field {
+    input: Entity<InputState>,
+    /// The value it was last given: another replaces what it holds, unless
+    /// the user is typing there.
+    given: String,
+    _events: Subscription,
 }
 
 impl EventEmitter<SettingsEvent> for SettingsView {}
@@ -119,7 +160,7 @@ impl Focusable for SettingsView {
 impl SettingsView {
     pub fn new(model: Entity<SettingsModel>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder(SEARCH_PLACEHOLDER));
-        let mut subscriptions = vec![
+        let subscriptions = vec![
             // A field being typed in keeps what is typed; the others show
             // what the daemon sent.
             cx.observe_in(&model, window, |this, _, window, cx| {
@@ -132,77 +173,20 @@ impl SettingsView {
                 }
             }),
         ];
-        let fields: Vec<(String, Entity<InputState>)> = definitions()
-            .into_iter()
-            .filter(|def| def.control == SettingControl::Command)
-            .map(|def| {
-                let field = cx.new(|cx| InputState::new(window, cx).placeholder(NOT_SET));
-                (def.key, field)
-            })
-            .collect();
-        for (key, field) in &fields {
-            let key = key.clone();
-            subscriptions.push(cx.subscribe_in(
-                field,
-                window,
-                move |this, _, event: &InputEvent, _, cx| {
-                    if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
-                        this.commit_field(&key, cx);
-                    }
-                },
-            ));
-        }
         let mut view = Self {
             model,
             search,
-            fields,
+            fields: HashMap::new(),
             section: SectionId::default(),
+            group: None,
+            expanded: HashSet::new(),
             focus: cx.focus_handle(),
+            scroll: ScrollHandle::new(),
+            go_to: Cell::new(None),
             _subscriptions: subscriptions,
         };
         view.sync_fields(window, cx);
         view
-    }
-
-    fn field(&self, key: &str) -> Option<&Entity<InputState>> {
-        self.fields
-            .iter()
-            .find(|(field_key, _)| field_key == key)
-            .map(|(_, field)| field)
-    }
-
-    /// Show in each field not being typed in what its setting holds.
-    fn sync_fields(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let current = client_preferences(cx);
-        for (key, field) in &self.fields {
-            if field.read(cx).focus_handle(cx).is_focused(window) {
-                continue;
-            }
-            let value = match self.model.read(cx).row_control(key, current) {
-                Some(RowControl::Command(PathValue::Set(line))) => line,
-                _ => String::new(),
-            };
-            if field.read(cx).value().as_ref() != value {
-                field.update(cx, |field, cx| field.set_value(value, window, cx));
-            }
-        }
-    }
-
-    /// Send what the field at `key` holds, if it changed.
-    fn commit_field(&mut self, key: &str, cx: &mut Context<Self>) {
-        let Some(text) = self
-            .field(key)
-            .map(|field| field.read(cx).value().to_string())
-        else {
-            return;
-        };
-        let change = self.model.update(cx, |model, cx| {
-            cx.notify();
-            model.set_text(key, &text)
-        });
-        if let Some(change) = change {
-            cx.emit(SettingsEvent::Change(change));
-        }
     }
 
     pub fn model(&self) -> &Entity<SettingsModel> {
@@ -224,14 +208,46 @@ impl SettingsView {
     /// Show the section `id`, clearing the search, as clicking it in the
     /// sidebar does (for gallery fixtures, like [`Self::set_query`]).
     pub fn select(&mut self, id: SectionId, window: &mut Window, cx: &mut Context<Self>) {
+        if self.section != id {
+            self.scroll.set_offset(gpui::Point::default());
+        }
         self.section = id;
+        self.group = None;
         self.set_query("", window, cx);
     }
 
+    /// Show the page of section `id` from its heading `group` on.
+    pub fn open_group(
+        &mut self,
+        id: SectionId,
+        group: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.select(id, window, cx);
+        self.group = Some(group);
+        self.expanded.insert(id);
+        self.go_to.set(Some(group));
+    }
+
+    /// List section `id`'s headings in the sidebar, or stop listing them.
+    pub fn toggle_section(&mut self, id: SectionId, cx: &mut Context<Self>) {
+        if self.expanded.remove(&id) {
+            // One that is not listed cannot be the one selected.
+            if self.section == id {
+                self.group = None;
+            }
+        } else {
+            self.expanded.insert(id);
+        }
+        cx.notify();
+    }
+
     fn set_switch(&mut self, key: &str, on: bool, cx: &mut Context<Self>) {
+        let current = client_preferences(cx);
         let change = self.model.update(cx, |model, cx| {
             cx.notify();
-            model.set_switch(key, on)
+            model.set_switch(key, on, &current)
         });
         if let Some(change) = change {
             cx.emit(SettingsEvent::Change(change));
@@ -247,6 +263,178 @@ impl SettingsView {
         if let Some(change) = change {
             cx.emit(SettingsEvent::Change(change));
         }
+    }
+
+    /// Give every field on the page the value its row has, making those
+    /// that are not there yet and dropping the rest.
+    fn sync_fields(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let query = self.query(cx);
+        let page = self
+            .model
+            .read(cx)
+            .page(self.section, &query, client_preferences(cx));
+        let mut wanted: Vec<(FieldId, String, String)> = Vec::new();
+        for row in page.rows {
+            match row.control {
+                RowControl::Number(field) => {
+                    let value = field.value.map(|value| value.to_string());
+                    let value = value.unwrap_or_default();
+                    wanted.push((FieldId::Row(row.key), value, String::new()));
+                }
+                RowControl::Text(field) => wanted.push((
+                    FieldId::Row(row.key),
+                    field.value.unwrap_or_default(),
+                    field.placeholder,
+                )),
+                RowControl::Command(value) => {
+                    let line = match value {
+                        PathValue::Set(line) => line,
+                        PathValue::Unset | PathValue::Unknown => String::new(),
+                    };
+                    wanted.push((FieldId::Row(row.key), line, NOT_SET.to_owned()));
+                }
+                RowControl::Variables(variables) => {
+                    let key = row.key;
+                    for (name, value) in variables.unwrap_or_default() {
+                        let id = FieldId::Variable(key.clone(), name);
+                        wanted.push((id, value, String::new()));
+                    }
+                    let new = [
+                        (FieldId::NewName(key.clone()), "Name"),
+                        (FieldId::NewValue(key), "Value"),
+                    ];
+                    wanted.extend(new.map(|(id, hint)| (id, String::new(), hint.to_owned())));
+                }
+                _ => {}
+            }
+        }
+        self.fields
+            .retain(|id, _| wanted.iter().any(|(wanted, ..)| wanted == id));
+        for (id, value, placeholder) in wanted {
+            let Some(field) = self.fields.get_mut(&id) else {
+                let input = cx.new(|cx| {
+                    InputState::new(window, cx)
+                        .placeholder(placeholder)
+                        .default_value(value.clone())
+                });
+                let events = cx.subscribe_in(&input, window, {
+                    let id = id.clone();
+                    move |this, _, event: &InputEvent, window, cx| {
+                        let done = matches!(event, InputEvent::PressEnter { .. })
+                            // A variable is added when it is whole, not as
+                            // its first field is left.
+                            || (matches!(event, InputEvent::Blur)
+                                && matches!(id, FieldId::Row(_) | FieldId::Variable(..)));
+                        if done {
+                            this.commit(&id, window, cx);
+                        }
+                    }
+                });
+                self.fields.insert(
+                    id,
+                    Field {
+                        input,
+                        given: value,
+                        _events: events,
+                    },
+                );
+                continue;
+            };
+            let typing = field.input.read(cx).focus_handle(cx).is_focused(window);
+            if field.given != value && !typing {
+                field.given.clone_from(&value);
+                field
+                    .input
+                    .update(cx, |input, cx| input.set_value(value, window, cx));
+            }
+        }
+    }
+
+    fn typed(&self, id: &FieldId, cx: &App) -> String {
+        self.fields
+            .get(id)
+            .map(|field| field.input.read(cx).value().to_string())
+            .unwrap_or_default()
+    }
+
+    /// Send what field `id` holds. What cannot be taken goes back to what
+    /// the setting is.
+    fn commit(&mut self, id: &FieldId, window: &mut Window, cx: &mut Context<Self>) {
+        let typed = self.typed(id, cx);
+        let current = client_preferences(cx);
+        let change = match id {
+            FieldId::Row(key) => self.model.update(cx, |model, cx| {
+                cx.notify();
+                model.type_value(key, &typed, &current)
+            }),
+            FieldId::Variable(key, name) => self.model.update(cx, |model, cx| {
+                cx.notify();
+                model.set_variable(key, name, Some(&typed))
+            }),
+            FieldId::NewName(key) | FieldId::NewValue(key) => {
+                return self.add_variable(&key.clone(), window, cx);
+            }
+        };
+        match change {
+            Some(change) => cx.emit(SettingsEvent::Change(change)),
+            None => self.put_back(id, window, cx),
+        }
+    }
+
+    /// Show the value the setting has in field `id` again.
+    fn put_back(&mut self, id: &FieldId, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(field) = self.fields.get(id)
+            && field.input.read(cx).value() != field.given.as_str()
+        {
+            let given = field.given.clone();
+            field
+                .input
+                .update(cx, |input, cx| input.set_value(given, window, cx));
+        }
+    }
+
+    fn add_variable(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let fields = [
+            FieldId::NewName(key.to_owned()),
+            FieldId::NewValue(key.to_owned()),
+        ];
+        let [name, value] = fields.each_ref().map(|id| self.typed(id, cx));
+        let change = self.model.update(cx, |model, cx| {
+            cx.notify();
+            model.set_variable(key, &name, Some(&value))
+        });
+        if let Some(change) = change {
+            for id in &fields {
+                self.put_back(id, window, cx);
+            }
+            cx.emit(SettingsEvent::Change(change));
+        }
+    }
+
+    fn remove_variable(&mut self, key: &str, name: &str, cx: &mut Context<Self>) {
+        let change = self.model.update(cx, |model, cx| {
+            cx.notify();
+            model.set_variable(key, name, None)
+        });
+        if let Some(change) = change {
+            cx.emit(SettingsEvent::Change(change));
+        }
+    }
+
+    /// A group's heading within a section, as Zed's settings head theirs:
+    /// small, muted, above its rows, and where the sidebar goes to.
+    fn heading(label: &'static str, colors: &OneiricColors, cx: &App) -> Part {
+        let heading = div()
+            .h(ControlSize::Field.height())
+            .mt_5()
+            .mb_1()
+            .flex()
+            .items_center()
+            .typography(TextSize::Meta, cx)
+            .font_weight(HEADING_WEIGHT)
+            .text_color(colors.text_muted)
+            .child(label);
+        (Some(label), heading.into_any_element())
     }
 
     /// Pick a program with the platform's dialog and set the path setting
@@ -334,7 +522,7 @@ impl SettingsView {
 
     fn sidebar(&self, colors: &OneiricColors, query: &str, cx: &mut Context<Self>) -> AnyElement {
         let model = self.model.read(cx);
-        let sections = model.sections(self.section, query);
+        let sections = model.sections((self.section, self.group), &self.expanded, query);
         let (status, tone) = model.status();
         let search = div()
             .h(ControlSize::Field.height())
@@ -370,20 +558,33 @@ impl SettingsView {
             ));
         let items: Vec<AnyElement> = sections
             .into_iter()
-            .map(|item| self.section_item(item, colors, cx))
+            .flat_map(|item| {
+                let (id, groups) = (item.id, item.groups.clone());
+                let section = self.section_item(item, colors, cx);
+                let groups = groups
+                    .into_iter()
+                    .map(|group| self.group_item(id, group, colors, cx))
+                    .collect::<Vec<_>>();
+                std::iter::once(section).chain(groups)
+            })
             .collect();
         div()
             .w(SIDEBAR_WIDTH)
             .flex_none()
             .flex()
             .flex_col()
-            .gap(px(2.))
             .p_2()
             .border_r_1()
             .border_color(colors.border)
             .child(search)
-            .children(items)
-            .child(div().flex_1())
+            .child(
+                div()
+                    .id("settings-sidebar")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .children(items),
+            )
             .child(
                 div()
                     .flex()
@@ -400,6 +601,9 @@ impl SettingsView {
             .into_any_element()
     }
 
+    /// A section, as Zed's settings list one: a chevron that lists its
+    /// headings, and its name, which opens its page (and
+    /// lists them too on a double click).
     fn section_item(
         &self,
         item: SectionItem,
@@ -408,28 +612,78 @@ impl SettingsView {
     ) -> AnyElement {
         let id = item.id;
         let selector = selector::settings_section(id.as_str());
-        div()
-            .id(SharedString::from(selector.clone()))
-            .h(RowHeight::Menu.height())
-            .flex()
-            .items_center()
-            .gap_2()
-            .px_2()
-            .rounded(Radius::Control.px())
-            .typography(TextSize::Ui, cx)
-            .map(|row| {
-                if item.selected {
-                    row.bg(colors.element_selected).text_color(colors.text)
-                } else {
-                    row.text_color(colors.text_secondary)
-                        .cursor_pointer()
-                        .hover(|style| style.bg(colors.ghost_element_hover))
-                }
-            })
-            .on_click(cx.listener(move |this, _, window, cx| this.select(id, window, cx)))
+        let chevron = {
+            let (label, icon) = if item.expanded {
+                (format!("Collapse {}", item.label), CHEVRON_DOWN_ICON)
+            } else {
+                (format!("Expand {}", item.label), CHEVRON_RIGHT_ICON)
+            };
+            IconButton::new(
+                Tag::new(
+                    selector::settings_section_toggle(id.as_str()),
+                    Role::DisclosureTriangle,
+                    label,
+                ),
+                Icon::empty().path(icon),
+            )
+            .control_size(ControlSize::Chip)
+            .icon_size(IconSize::Small)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                // Not a click on the section too.
+                cx.stop_propagation();
+                this.toggle_section(id, cx);
+            }))
+        };
+        sidebar_line(selector.clone(), item.selected, colors, cx)
+            .on_click(
+                cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
+                    if event.click_count() == 2 {
+                        this.toggle_section(id, cx);
+                    } else {
+                        this.select(id, window, cx);
+                    }
+                }),
+            )
+            .child(
+                div()
+                    .w(CHEVRON_COLUMN)
+                    .flex_none()
+                    .flex()
+                    .justify_center()
+                    .child(chevron),
+            )
             .child(div().flex_1().child(item.label))
             .when(item.has_problem, |row| row.child(dot(colors.error)))
             .tagged(Tag::new(selector, Role::Tab, item.label))
+            .into_any_element()
+    }
+
+    /// A heading of section `id`'s page, listed under it beside a line that
+    /// runs down from its chevron.
+    fn group_item(
+        &self,
+        id: SectionId,
+        item: GroupItem,
+        colors: &OneiricColors,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let label = item.label;
+        let selector = selector::settings_group(label);
+        sidebar_line(selector.clone(), item.selected, colors, cx)
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.open_group(id, label, window, cx);
+            }))
+            .child(
+                div()
+                    .w(CHEVRON_COLUMN)
+                    .h_full()
+                    .flex_none()
+                    .flex()
+                    .justify_center()
+                    .child(div().w(px(1.)).h_full().bg(colors.border_variant)),
+            )
+            .child(label)
+            .tagged(Tag::new(selector, Role::Link, label))
             .into_any_element()
     }
 
@@ -461,53 +715,71 @@ impl SettingsView {
                     .text_color(colors.text_muted)
                     .child(intro),
             );
-        let rows: Vec<AnyElement> = rows
+        let plain = |element: AnyElement| -> Part { (None, element) };
+        let mut parts = vec![plain(header.into_any_element())];
+        if !problems.is_empty() {
+            parts.push(plain(
+                problem_banner(&problems, colors, cx).into_any_element(),
+            ));
+        }
+        if let Some(notice) = notice {
+            let shown = div()
+                .pb_2()
+                .typography(TextSize::Ui, cx)
+                .text_color(colors.error)
+                .child(notice.clone())
+                .tagged(Tag::new(selector::SETTINGS_NOTICE, Role::Status, notice));
+            parts.push(plain(shown.into_any_element()));
+        }
+        if let Some(list) = providers {
+            parts.push(Self::heading(PROVIDERS_SETUP, colors, cx));
+            let cards = self.cards(list, selector::SETTINGS_PROVIDERS, colors, cx);
+            parts.extend(cards.into_iter().map(plain));
+        }
+        for row in rows {
+            parts.extend(row.group.map(|group| Self::heading(group, colors, cx)));
+            parts.push(plain(self.row(row, colors, cx)));
+        }
+        if let Some(found) = source_control {
+            let lists = [
+                (
+                    VERSION_CONTROL,
+                    found.version_control,
+                    selector::SETTINGS_VERSION_CONTROL,
+                ),
+                (
+                    SOURCE_CONTROL_PROVIDERS,
+                    found.providers,
+                    selector::SETTINGS_SOURCE_CONTROL_PROVIDERS,
+                ),
+            ];
+            for (heading, list, placeholder) in lists {
+                parts.push(Self::heading(heading, colors, cx));
+                let cards = self.cards(list, placeholder, colors, cx);
+                parts.extend(cards.into_iter().map(plain));
+            }
+        }
+        if let Some(group) = self.go_to.take()
+            && let Some(index) = parts.iter().position(|(label, _)| *label == Some(group))
+        {
+            self.scroll.scroll_to_top_of_item(index);
+        }
+        // Each a child of what scrolls, which goes to one by its index.
+        let parts = parts
             .into_iter()
-            .map(|row| self.row(row, colors, cx))
-            .collect();
-        let providers: Vec<AnyElement> = providers
-            .map(|list| self.cards(list, selector::SETTINGS_PROVIDERS, colors, cx))
-            .unwrap_or_default();
-        // Source Control: its settings under "Repositories", then what
-        // the daemon found.
-        let repositories = source_control
-            .as_ref()
-            .map(|_| group_heading("Repositories", colors, cx).into_any_element());
-        let found = source_control
-            .map(|found| self.source_control(found, colors, cx))
-            .unwrap_or_default();
+            .map(|(_, part)| div().w_full().max_w(CONTENT_WIDTH).flex_none().child(part));
         div()
             .id("settings-content")
+            .track_scroll(&self.scroll)
             .flex_1()
             .min_w_0()
             .overflow_y_scroll()
+            .flex()
+            .flex_col()
             .px_8()
             .pt_5()
             .pb_8()
-            .child(
-                div()
-                    .max_w(CONTENT_WIDTH)
-                    .flex()
-                    .flex_col()
-                    .child(header)
-                    .when(!problems.is_empty(), |page| {
-                        page.child(problem_banner(&problems, colors, cx))
-                    })
-                    .when_some(notice, |page, notice| {
-                        page.child(
-                            div()
-                                .pb_2()
-                                .typography(TextSize::Ui, cx)
-                                .text_color(colors.error)
-                                .child(notice.clone())
-                                .tagged(Tag::new(selector::SETTINGS_NOTICE, Role::Status, notice)),
-                        )
-                    })
-                    .children(providers)
-                    .children(repositories)
-                    .children(rows)
-                    .children(found),
-            )
+            .children(parts)
             .into_any_element()
     }
 
@@ -622,30 +894,6 @@ impl SettingsView {
             .into_any_element()
     }
 
-    /// The Source Control section's lists, each under its heading.
-    fn source_control(
-        &self,
-        found: SourceControl,
-        colors: &OneiricColors,
-        cx: &mut Context<Self>,
-    ) -> Vec<AnyElement> {
-        let mut elements = vec![group_heading("Version control", colors, cx).into_any_element()];
-        elements.extend(self.cards(
-            found.version_control,
-            selector::SETTINGS_VERSION_CONTROL,
-            colors,
-            cx,
-        ));
-        elements.push(group_heading("Source control providers", colors, cx).into_any_element());
-        elements.extend(self.cards(
-            found.providers,
-            selector::SETTINGS_SOURCE_CONTROL_PROVIDERS,
-            colors,
-            cx,
-        ));
-        elements
-    }
-
     /// A row: its text and Reset, and its control: a choice beside them,
     /// or the theme cards under them, across the row.
     fn row(&self, row: Row, colors: &OneiricColors, cx: &mut Context<Self>) -> AnyElement {
@@ -662,6 +910,43 @@ impl SettingsView {
             RowControl::Switch(on) => (
                 Some(self.switch(&row.key, &row.title, *on, row.enabled, cx)),
                 None,
+            ),
+            RowControl::Menu(options) => {
+                (Some(self.menu(&row.key, options, row.enabled, cx)), None)
+            }
+            RowControl::Number(field) => (
+                Some(self.field(
+                    &FieldId::Row(row.key.clone()),
+                    &row.title,
+                    NUMBER_WIDTH,
+                    Some(&field.unit),
+                    row.enabled,
+                    colors,
+                    cx,
+                )),
+                None,
+            ),
+            RowControl::Text(_) => (
+                Some(self.field(
+                    &FieldId::Row(row.key.clone()),
+                    &row.title,
+                    TEXT_WIDTH,
+                    None,
+                    row.enabled,
+                    colors,
+                    cx,
+                )),
+                None,
+            ),
+            RowControl::Variables(variables) => (
+                None,
+                Some(self.variables(
+                    &row.key,
+                    variables.as_deref().unwrap_or_default(),
+                    row.enabled,
+                    colors,
+                    cx,
+                )),
             ),
             RowControl::Command(_) => (None, self.command_field(&row, colors, cx)),
             RowControl::Note(text) => (
@@ -686,7 +971,7 @@ impl SettingsView {
                 controls.child(self.reset_button(&row.key, row.enabled, colors, cx))
             })
             .children(beside);
-        div()
+        let line = div()
             .flex()
             .flex_wrap()
             .items_center()
@@ -694,10 +979,214 @@ impl SettingsView {
             .gap_y(px(10.))
             .py_3p5()
             .border_t_1()
-            .border_color(colors.border)
+            .map(|line| {
+                // As Zed draws what belongs to the choice over it.
+                if row.under {
+                    line.px_4()
+                        .border_dashed()
+                        .border_color(colors.border_variant)
+                        .bg(colors.element_background.opacity(0.4))
+                } else {
+                    line.border_color(colors.border)
+                }
+            })
             .child(about(&row, colors, cx))
             .child(controls)
-            .when_some(below, |line, below| line.child(div().w_full().child(below)))
+            .when_some(below, |line, below| line.child(div().w_full().child(below)));
+        line.into_any_element()
+    }
+
+    /// One of a few, chosen from a menu.
+    fn menu(
+        &self,
+        key: &str,
+        options: &[ChoiceOption],
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let label = options
+            .iter()
+            .find(|option| option.selected)
+            .map_or_else(String::new, |option| option.label.clone());
+        let trigger = MenuTrigger::new(
+            Tag::new(selector::settings_menu(key), Role::ComboBox, label),
+            TriggerFace::Picker,
+        );
+        if !enabled {
+            return trigger.into_any_element();
+        }
+        let view = cx.entity().downgrade();
+        let (key, options) = (key.to_owned(), options.to_vec());
+        trigger
+            .dropdown_menu_with_anchor(gpui::Anchor::TopRight, move |menu, _, _| {
+                options.iter().fold(menu, |menu, option| {
+                    let (view, key) = (view.clone(), key.clone());
+                    let value = option.value.clone();
+                    menu.item(
+                        PopupMenuItem::new(option.label.clone())
+                            .checked(option.selected)
+                            .on_click(move |_, _, cx| {
+                                let _ = view.update(cx, |this, cx| this.choose(&key, &value, cx));
+                            }),
+                    )
+                })
+            })
+            .into_any_element()
+    }
+
+    /// The field `id` in a well, with what it counts after it.
+    #[expect(clippy::too_many_arguments, reason = "how one control is drawn")]
+    fn field(
+        &self,
+        id: &FieldId,
+        title: &str,
+        width: Pixels,
+        unit: Option<&str>,
+        enabled: bool,
+        colors: &OneiricColors,
+        cx: &App,
+    ) -> AnyElement {
+        let Some(field) = self.fields.get(id) else {
+            return div().into_any_element();
+        };
+        let selector = match id {
+            FieldId::Row(key) => selector::settings_field(key),
+            FieldId::Variable(key, name) => selector::settings_field(&format!("{key}.{name}")),
+            FieldId::NewName(key) => selector::settings_field(&format!("{key}+name")),
+            FieldId::NewValue(key) => selector::settings_field(&format!("{key}+value")),
+        };
+        div()
+            .w(width)
+            .h(ControlSize::Field.height())
+            .pl_1()
+            .pr_2()
+            .flex()
+            .items_center()
+            .rounded(Radius::Control.px())
+            .bg(colors.window_background)
+            .border_1()
+            .border_color(colors.border_variant)
+            .child(
+                Input::new(&field.input)
+                    .appearance(false)
+                    .with_size(gpui_component::Size::XSmall)
+                    .disabled(!enabled)
+                    .tagged(Tag::new(selector, Role::TextInput, title.to_owned()))
+                    .flex_1()
+                    .min_w_0(),
+            )
+            .children(unit.filter(|unit| !unit.is_empty()).map(|unit| {
+                div()
+                    .flex_none()
+                    .typography(TextSize::Meta, cx)
+                    .text_color(colors.text_muted)
+                    .child(unit.to_owned())
+            }))
+            .into_any_element()
+    }
+
+    /// Names with values (board 5): the user's, each to change or remove,
+    /// a line to add one, and those oneiricd sets.
+    fn variables(
+        &self,
+        key: &str,
+        variables: &[(String, String)],
+        enabled: bool,
+        colors: &OneiricColors,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let line = || {
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .px_2p5()
+                .py_1()
+                .border_t_1()
+                .border_color(colors.border)
+        };
+        let name = |name: String| {
+            div()
+                .w(NAME_WIDTH)
+                .flex_none()
+                .truncate()
+                .typography(TextSize::CodeSmall, cx)
+                .child(name)
+        };
+        let titles = div()
+            .flex()
+            .gap_2()
+            .px_2p5()
+            .py_1()
+            .typography(TextSize::Meta, cx)
+            .text_color(colors.text_muted)
+            .child(div().w(NAME_WIDTH).flex_none().child("Name"))
+            .child("Value");
+        let own: Vec<AnyElement> = variables
+            .iter()
+            .map(|(variable, _)| {
+                let id = FieldId::Variable(key.to_owned(), variable.clone());
+                let (key, removed) = (key.to_owned(), variable.clone());
+                let remove = IconButton::new(
+                    Tag::new(
+                        selector::settings_remove(&format!("{key}.{variable}")),
+                        Role::Button,
+                        format!("Remove {variable}"),
+                    ),
+                    Icon::empty().path("icons/x.svg"),
+                )
+                .icon_size(IconSize::XSmall)
+                .disabled(!enabled)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.remove_variable(&key, &removed, cx);
+                }));
+                line()
+                    .child(name(variable.clone()))
+                    .child(self.field(&id, variable, VALUE_WIDTH, None, enabled, colors, cx))
+                    .child(div().flex_1())
+                    .child(remove)
+                    .into_any_element()
+            })
+            .collect();
+        let (new_name, new_value) = (
+            FieldId::NewName(key.to_owned()),
+            FieldId::NewValue(key.to_owned()),
+        );
+        let add_to = key.to_owned();
+        let add = line()
+            .child(self.field(&new_name, "Name", NAME_WIDTH, None, enabled, colors, cx))
+            .child(self.field(&new_value, "Value", VALUE_WIDTH, None, enabled, colors, cx))
+            .child(div().flex_1())
+            .child(tinted_button(
+                selector::settings_add(key),
+                "Add variable",
+                enabled,
+                cx.listener(move |this, _, window, cx| this.add_variable(&add_to, window, cx)),
+                colors,
+                cx,
+            ));
+        let set_by_us = OWN_VARIABLES.iter().map(|(variable, about)| {
+            line()
+                .text_color(colors.text_muted)
+                .child(name((*variable).to_owned()))
+                .child(div().typography(TextSize::Meta, cx).child(*about))
+        });
+        div()
+            .rounded(Radius::Block.px())
+            .border_1()
+            .border_color(colors.border_variant)
+            .overflow_hidden()
+            .child(titles)
+            .children(own)
+            .child(add)
+            .child(
+                line()
+                    .bg(colors.window_background)
+                    .typography(TextSize::Meta, cx)
+                    .text_color(colors.text_muted)
+                    .child("Set by oneiricd in every terminal and script"),
+            )
+            .children(set_by_us)
             .into_any_element()
     }
 
@@ -796,14 +1285,14 @@ impl SettingsView {
         colors: &OneiricColors,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let field = self.field(&row.key)?;
+        let field = self.fields.get(&FieldId::Row(row.key.clone()))?;
         let selector = selector::settings_field(&row.key);
         Some(
             div()
                 .typography(TextSize::CodeSmall, cx)
                 .text_color(colors.text)
                 .child(
-                    Input::new(field)
+                    Input::new(&field.input)
                         .with_size(gpui_component::Size::Small)
                         .disabled(!row.enabled)
                         .tagged(Tag::new(selector, Role::TextInput, row.title.clone())),
@@ -994,12 +1483,14 @@ fn about(row: &Row, colors: &OneiricColors, cx: &App) -> impl IntoElement {
             )
         })
         .child(name)
-        .child(
-            div()
-                .typography(TextSize::Ui, cx)
-                .text_color(colors.text_muted)
-                .child(row.description.clone()),
-        )
+        .when(!row.description.is_empty(), |about| {
+            about.child(
+                div()
+                    .typography(TextSize::Ui, cx)
+                    .text_color(colors.text_muted)
+                    .child(row.description.clone()),
+            )
+        })
         .when_some(row.note.clone(), |about, note| {
             let label = note.text.clone();
             about.child(
@@ -1162,6 +1653,7 @@ fn theme_preview(theme: &OneiricColors) -> impl IntoElement {
 fn client_preferences(cx: &App) -> ClientPreferences {
     ClientPreferences {
         theme: active_theme(cx),
+        terminal: crate::terminal::preferences(cx),
     }
 }
 
@@ -1186,23 +1678,44 @@ fn cards_placeholder(
         .into_any_element()
 }
 
-/// A group's heading within a section, as Zed's settings head theirs:
-/// small, muted, above its rows.
-fn group_heading(label: &'static str, colors: &OneiricColors, cx: &App) -> gpui::Div {
+/// A line of the sidebar, a section's or a heading's.
+fn sidebar_line(
+    selector: String,
+    selected: bool,
+    colors: &OneiricColors,
+    cx: &App,
+) -> gpui::Stateful<gpui::Div> {
+    let hover = colors.ghost_element_hover;
     div()
-        .h(ControlSize::Field.height())
-        .mt_5()
-        .mb_1()
+        .id(SharedString::from(selector))
+        .h(RowHeight::Menu.height())
+        .flex_none()
         .flex()
         .items_center()
-        .typography(TextSize::Meta, cx)
-        .font_weight(HEADING_WEIGHT)
-        .text_color(colors.text_muted)
-        .child(label)
+        .gap_1p5()
+        .pl_0p5()
+        .pr_2()
+        .rounded(Radius::Control.px())
+        .typography(TextSize::Ui, cx)
+        .cursor_pointer()
+        .map(|row| {
+            if selected {
+                row.bg(colors.element_selected).text_color(colors.text)
+            } else {
+                row.text_color(colors.text_secondary)
+                    .hover(move |style| style.bg(hover))
+            }
+        })
 }
 
 /// The widest a path well grows before it truncates.
 const PATH_WELL_WIDTH: Pixels = px(240.);
+
+/// A field's width, for a number, words, and a variable's name and value.
+const NUMBER_WIDTH: Pixels = px(112.);
+const TEXT_WIDTH: Pixels = px(220.);
+const NAME_WIDTH: Pixels = px(200.);
+const VALUE_WIDTH: Pixels = px(300.);
 
 /// A button on a tinted ground, as the design canvas draws Change… and
 /// Check again; muted and inert while `enabled` is false.
@@ -1302,7 +1815,8 @@ fn problem_banner(problems: &[String], colors: &OneiricColors, cx: &App) -> AnyE
 }
 
 impl Render for SettingsView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_fields(window, cx);
         let colors = cx.colors().clone();
         let query = self.query(cx);
         let title_bar = self.title_bar(&colors, cx).into_any_element();

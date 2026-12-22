@@ -31,8 +31,9 @@
 //! those of the branches it works on, and the one it opens in full, read
 //! for it alone ([`pull_requests`]: at once, every minute while it follows
 //! them, and when it refreshes), and can comment on one, merge it or close
-//! it (ADR 0023). The connection only translates
-//! frames; [`wire`] maps
+//! it (ADR 0023). One that follows a thread's terminals gets their list
+//! and screens, then what they write ([`Terminals`], ADR 0027). The
+//! connection only translates frames; [`wire`] maps
 //! domain types to wire types.
 //!
 //! Effects run on [`DaemonExecutor`]: a thread's worktree through the
@@ -75,6 +76,7 @@ mod github;
 mod pull_requests;
 mod setup;
 mod start_from;
+mod terminals;
 #[cfg(feature = "test-support")]
 pub mod test_support;
 mod transcript;
@@ -83,6 +85,7 @@ mod worktrees;
 
 pub use claude::{ClaudeExecutor, IDLE_STOP_AFTER};
 pub use github::{GithubServices, PULL_REQUESTS_INTERVAL};
+pub use terminals::Terminals;
 pub use transcript::{LiveStreaming, StreamingFeed};
 pub use worktrees::DaemonExecutor;
 
@@ -99,6 +102,7 @@ struct Shared {
     /// The commands and skills Claude offers, kept for every connection.
     commands: composer::Commands,
     streaming: StreamingFeed,
+    terminals: Terminals,
     /// Becomes `true` when the server shuts down.
     shutdown: watch::Receiver<bool>,
 }
@@ -212,6 +216,7 @@ pub async fn serve(
     claude: ClaudeServices,
     github: GithubServices,
     streaming: StreamingFeed,
+    terminals: Terminals,
 ) -> std::io::Result<()> {
     serve_until(
         listener,
@@ -220,6 +225,7 @@ pub async fn serve(
         claude,
         github,
         streaming,
+        terminals,
         std::future::pending(),
     )
     .await
@@ -228,6 +234,10 @@ pub async fn serve(
 /// Serve until `shutdown` completes: then stop accepting and close every
 /// open connection (clients reconnect and resume, as from any lost
 /// connection).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each is a service of its own the daemon starts"
+)]
 pub async fn serve_until(
     listener: TcpListener,
     engine: EngineHandle,
@@ -235,9 +245,11 @@ pub async fn serve_until(
     claude: ClaudeServices,
     github: GithubServices,
     streaming: StreamingFeed,
+    terminals: Terminals,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
     let (closing, closed) = watch::channel(false);
+    terminals.follow(engine.clone());
     let gh = std::sync::Arc::clone(&github.gh);
     let github = github::monitor(github, engine.clone());
     let commands = composer::Commands::new(std::sync::Arc::clone(&claude.commands));
@@ -249,6 +261,7 @@ pub async fn serve_until(
         gh,
         commands,
         streaming,
+        terminals,
         shutdown: closed,
     });
     axum::serve(listener, app)
@@ -361,6 +374,9 @@ struct Connection {
     /// Changes and change sources being read for this client, each ending
     /// in its reply (ADR 0018).
     reads: JoinSet<ServerMessage>,
+    terminals: Terminals,
+    /// The thread whose terminals the client follows, if any.
+    following_terminals: Option<terminals::Following>,
     shutdown: watch::Receiver<bool>,
 }
 
@@ -447,6 +463,8 @@ impl Connection {
             drafts: JoinSet::new(),
             draft_requests: std::collections::HashMap::new(),
             reads: JoinSet::new(),
+            terminals: shared.terminals,
+            following_terminals: None,
             shutdown: shared.shutdown,
         }
     }
@@ -527,9 +545,15 @@ impl Connection {
                         Some(change) => {
                             self.send(&wire::change(&change)).await?;
                             self.thread_changed(&change);
+                            if let oneiric_engine::Change::ThreadUpserted { thread, .. } = &change {
+                                self.terminals_thread_changed(thread.id).await?;
+                            }
                         }
                         None => return Ok(()),
                     }
+                }
+                changes = terminals::changed(&mut self.following_terminals) => {
+                    self.terminals_changed(changes).await?;
                 }
                 Some(read) = self.git.finished.recv() => {
                     self.git_status_read(read).await?;
@@ -829,6 +853,66 @@ impl Connection {
                 self.reads
                     .spawn(async move { git_status::sources(&engine, thread_id).await });
                 Ok(())
+            }
+            Ok(ClientMessage::WatchTerminals { thread_id }) => {
+                self.follow_terminals(thread_id.map(wire::thread_from_wire))
+                    .await
+            }
+            Ok(ClientMessage::OpenTerminal {
+                request_id,
+                thread_id,
+                what,
+                beside,
+                cols,
+                rows,
+            }) => {
+                let thread_id = wire::thread_from_wire(thread_id);
+                let size = oneiric_pty::Size::new(cols, rows);
+                self.open_terminal(request_id, thread_id, what, beside, size)
+                    .await
+            }
+            Ok(ClientMessage::TerminalInput { terminal_id, text }) => {
+                self.terminal_input(terminal_id, text);
+                Ok(())
+            }
+            Ok(ClientMessage::ResizeTerminal {
+                terminal_id,
+                cols,
+                rows,
+            }) => {
+                self.resize_terminal(terminal_id, oneiric_pty::Size::new(cols, rows))
+                    .await
+            }
+            Ok(ClientMessage::ClearTerminal { terminal_id }) => {
+                self.clear_terminal(terminal_id).await
+            }
+            Ok(ClientMessage::LocateFile {
+                request_id,
+                thread_id,
+                terminal_id,
+                written,
+            }) => {
+                let thread_id = wire::thread_from_wire(thread_id);
+                self.locate_file(request_id, thread_id, terminal_id, written)
+                    .await
+            }
+            Ok(ClientMessage::RestartTerminal { terminal_id }) => {
+                self.restart_terminal(terminal_id).await
+            }
+            Ok(ClientMessage::CloseTerminals {
+                request_id,
+                terminal_ids,
+                ask,
+            }) => self.close_terminals(request_id, terminal_ids, ask).await,
+            Ok(ClientMessage::ReadScripts { thread_id }) => {
+                self.read_scripts(wire::thread_from_wire(thread_id)).await
+            }
+            Ok(ClientMessage::EditScripts {
+                request_id,
+                thread_id,
+            }) => {
+                self.edit_scripts(request_id, wire::thread_from_wire(thread_id))
+                    .await
             }
             Ok(ClientMessage::FindStartPoints {
                 request_id,

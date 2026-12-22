@@ -24,7 +24,7 @@ use gpui_component::input::{
     Enter, Escape, IndentInline, InlineToken, InputToken, MoveDown, MoveUp, Textarea,
     TextareaState, ToggleCodeActions,
 };
-use gpui_component::menu::DropdownMenu as _;
+use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_component::progress::ProgressCircle;
 use gpui_component::tooltip::Tooltip;
 use gpui_component::{Icon, Sizable as _};
@@ -34,8 +34,8 @@ use oneiric_protocol::{ThreadId, WireApprovalDecision, WirePermissionMode};
 use super::{
     COMPOSER_FIELD_BOTTOM, COMPOSER_FIELD_TOP, COMPOSER_FIELD_X, COMPOSER_HINT_HEIGHT,
     COMPOSER_TOOLBAR_HEIGHT, COMPOSER_TOOLBAR_X, KEY_CONTEXT, SEND_ICON, SEND_MESSAGE_LABEL,
-    SHIELD_ICON, STOP_TURN_LABEL, StopTurn, WorkspaceEvent, WorkspaceView, X_ICON, described_item,
-    setup,
+    SHIELD_ICON, STOP_TURN_LABEL, StopTurn, TERMINAL_ICON, WorkspaceEvent, WorkspaceView, X_ICON,
+    described_item, setup,
 };
 use crate::components::{AgentMark, IconButton, MenuTrigger, SendButton, StopButton, TriggerFace};
 use crate::elements::{Accessible as _, Tag, selector};
@@ -50,6 +50,11 @@ use crate::view_model::composer::{
 use crate::view_model::start_from::StartList;
 use crate::view_model::{AgentKind, MESSAGE_PLACEHOLDER, NEW_THREAD_LABEL, TASK_PLACEHOLDER, Tone};
 
+/// A draft's choice of what its thread runs.
+const RUNS_CLAUDE_LABEL: &str = "Claude";
+const RUNS_TERMINAL_LABEL: &str = "Terminal";
+const RUNS_MENU_WIDTH: Pixels = px(260.);
+const REMOVE_EXCERPT_LABEL: &str = "Leave out";
 const PLUS_ICON: &str = "icons/plus.svg";
 const AT_ICON: &str = "icons/at-sign.svg";
 const SLASH_ICON: &str = "icons/slash.svg";
@@ -470,6 +475,9 @@ impl WorkspaceView {
     /// Attach the files and folders `paths` to the shown composer: they
     /// were dropped on it, or copied and pasted.
     pub fn attach_paths(&mut self, paths: &ExternalPaths, cx: &mut Context<Self>) {
+        if !self.model.takes_attachments() {
+            return;
+        }
         let of = self.model.selection();
         for path in paths.paths() {
             let path = path.to_string_lossy();
@@ -483,6 +491,9 @@ impl WorkspaceView {
     /// field takes itself (a copied cell is words and a picture of them).
     pub(super) fn paste(&mut self, item: &ClipboardItem, cx: &mut Context<Self>) -> bool {
         let entries = item.entries();
+        if !self.model.takes_attachments() {
+            return false;
+        }
         if entries
             .iter()
             .any(|entry| matches!(entry, ClipboardEntry::String(_)))
@@ -554,7 +565,12 @@ impl WorkspaceView {
             ComposerKind::Draft { .. } => None,
         }
         .map(|queue| self.render_queue(queue, cx).into_any_element());
-        let chips = self.render_chips(cx);
+        let runs_in_terminal = self.draft_runs_in_terminal(kind);
+        let chips = (!runs_in_terminal).then(|| self.render_chips(cx)).flatten();
+        let excerpts = (kind == ComposerKind::Message)
+            .then(|| self.render_excerpts(cx))
+            .flatten();
+        let issue = issue.filter(|_| !runs_in_terminal);
         let list = self
             .model
             .suggestions()
@@ -588,11 +604,137 @@ impl WorkspaceView {
                         .overflow_hidden()
                         .children(queue)
                         .children(chips)
+                        .children(excerpts)
                         .child(field)
                         .child(toolbar),
                 ),
             )
             .child(hint)
+    }
+
+    /// What a draft's thread runs: Claude, or a program in a terminal.
+    fn render_runs(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let in_terminal = self.model.draft_in_terminal();
+        let view = cx.entity().downgrade();
+        let label = if in_terminal {
+            RUNS_TERMINAL_LABEL
+        } else {
+            RUNS_CLAUDE_LABEL
+        };
+        MenuTrigger::new(
+            Tag::new(selector::DRAFT_RUNS, Role::Button, label),
+            TriggerFace::Picker,
+        )
+        .dropdown_menu(move |menu, _, _| {
+            [
+                (RUNS_CLAUDE_LABEL, "A conversation", false),
+                (
+                    RUNS_TERMINAL_LABEL,
+                    "Any agent’s own program, or a shell",
+                    true,
+                ),
+            ]
+            .into_iter()
+            .fold(
+                menu.min_w(RUNS_MENU_WIDTH),
+                |menu, (label, about, value)| {
+                    let view = view.clone();
+                    menu.item(
+                        PopupMenuItem::element(move |_, cx| {
+                            div().flex().flex_col().child(label).child(
+                                div()
+                                    .typography(TextSize::Meta, cx)
+                                    .text_color(cx.colors().text_muted)
+                                    .child(about),
+                            )
+                        })
+                        .accessibility_label(label)
+                        .checked(value == in_terminal)
+                        .on_click(move |_, window, cx| {
+                            let _ = view.update(cx, |this, cx| {
+                                this.run_in_terminal(value, window, cx);
+                            });
+                        }),
+                    )
+                },
+            )
+        })
+    }
+
+    /// Choose whether the draft's thread runs a program in a terminal: its
+    /// composer then takes the command.
+    pub fn run_in_terminal(
+        &mut self,
+        in_terminal: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.model.set_draft_in_terminal(in_terminal);
+        let focus = self.composer.focus_handle(cx);
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+
+    /// The terminal output that goes with the next message (board 2): a
+    /// chip each, which takes it off.
+    fn render_excerpts(&self, cx: &Context<Self>) -> Option<impl IntoElement + use<>> {
+        let thread_id = self.model.selected_thread()?;
+        let labels: Vec<String> = self
+            .model
+            .terminals()
+            .attached(thread_id)
+            .iter()
+            .map(|excerpt| excerpt.label())
+            .collect();
+        if labels.is_empty() {
+            return None;
+        }
+        let colors = cx.colors();
+        let chips = labels.into_iter().enumerate().map(|(index, label)| {
+            div()
+                .h(px(22.))
+                .max_w_full()
+                .pl_1p5()
+                .flex()
+                .items_center()
+                .gap(px(5.))
+                .rounded(Radius::Control.px())
+                .bg(colors.element_background)
+                .typography(TextSize::Meta, cx)
+                .text_color(colors.color(Color::Secondary))
+                .child(
+                    Icon::empty()
+                        .path(TERMINAL_ICON)
+                        .size(IconSize::XSmall.px()),
+                )
+                .child(div().min_w_0().truncate().child(label.clone()))
+                .child(
+                    IconButton::new(
+                        Tag::new(
+                            selector::excerpt_remove(index),
+                            Role::Button,
+                            REMOVE_EXCERPT_LABEL,
+                        ),
+                        Icon::empty().path(X_ICON),
+                    )
+                    .control_size(ControlSize::Chip)
+                    .icon_size(IconSize::XSmall)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.model.terminals_mut().detach(thread_id, index);
+                        cx.notify();
+                    })),
+                )
+                .tagged(Tag::new(selector::excerpt(index), Role::ListItem, label))
+        });
+        Some(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_1()
+                .px(COMPOSER_FIELD_X)
+                .pt(COMPOSER_FIELD_TOP)
+                .children(chips),
+        )
     }
 
     /// What is attached, over the field.
@@ -772,6 +914,10 @@ impl WorkspaceView {
             .then(|| self.render_context(cx))
             .flatten();
         let send = self.render_send(kind, cx);
+        let runs = matches!(kind, ComposerKind::Draft { .. }).then(|| self.render_runs(cx));
+        // What goes with a message, or says how Claude runs, is nothing to
+        // a program in a terminal.
+        let to_claude = !self.draft_runs_in_terminal(kind);
         // In a narrow pane what does not fit goes on a row of its own.
         div()
             .min_h(COMPOSER_TOOLBAR_HEIGHT)
@@ -781,11 +927,15 @@ impl WorkspaceView {
             .flex_wrap()
             .items_center()
             .gap_0p5()
-            .child(attach)
-            .child(mention)
-            .child(commands)
-            .child(divider)
-            .child(mode)
+            .children(runs)
+            .when(to_claude, |toolbar| {
+                toolbar
+                    .child(attach)
+                    .child(mention)
+                    .child(commands)
+                    .child(divider)
+                    .child(mode)
+            })
             .children(issue)
             .child(
                 div()
@@ -793,11 +943,16 @@ impl WorkspaceView {
                     .flex()
                     .items_center()
                     .gap_0p5()
-                    .children(model)
+                    .children(model.filter(|_| to_claude))
                     .children(ring)
                     .child(div().flex_none().ml_1p5().child(send)),
             )
             .into_any_element()
+    }
+
+    /// Whether `kind` is a draft whose thread runs a program in a terminal.
+    fn draft_runs_in_terminal(&self, kind: ComposerKind) -> bool {
+        matches!(kind, ComposerKind::Draft { .. }) && self.model.draft_in_terminal()
     }
 
     /// Send what composer `kind` holds.

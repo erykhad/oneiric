@@ -256,6 +256,21 @@ impl Git {
         Ok(())
     }
 
+    /// Whether the repository `dir` is in tracks `path`, or anything in it.
+    pub fn tracks(&self, dir: &Path, path: &Path) -> Result<bool, GitError> {
+        let listed = self.run(
+            dir,
+            [
+                OsStr::new("--literal-pathspecs"),
+                OsStr::new("ls-files"),
+                OsStr::new("-z"),
+                OsStr::new("--"),
+                path.as_os_str(),
+            ],
+        )?;
+        Ok(!listed.is_empty())
+    }
+
     /// Copy into `worktree` each untracked file or folder of `repo` that
     /// `repo`'s [`WORKTREE_INCLUDE`] names, at the same relative path, and
     /// return those paths. Tracked files are in the worktree already. With
@@ -473,6 +488,21 @@ mod tests {
     fn branch_of(git: &Git, dir: &Path) -> String {
         let out = git.run(dir, ["rev-parse", "--abbrev-ref", "HEAD"]).unwrap();
         String::from_utf8(out).unwrap().trim().to_owned()
+    }
+
+    #[test]
+    fn what_is_in_the_repository_is_told_from_what_only_lies_in_it() {
+        let (repo, git) = repo();
+        let root = repo.path();
+        for venv in ["mine", "theirs"] {
+            fs::create_dir(root.join(venv)).unwrap();
+            fs::write(root.join(venv).join("pyvenv.cfg"), "").unwrap();
+        }
+        git.run(root, ["add", "theirs"]).unwrap();
+        assert!(git.tracks(root, &root.join("theirs")).unwrap());
+        assert!(!git.tracks(root, &root.join("mine")).unwrap());
+        let elsewhere = tempfile::tempdir().unwrap();
+        assert!(git.tracks(elsewhere.path(), elsewhere.path()).is_err());
     }
 
     #[test]
@@ -717,12 +747,15 @@ mod tests {
     fn removing_what_is_already_gone_succeeds() {
         let (repo, git) = repo();
         let elsewhere = tempfile::tempdir().unwrap();
-        let path = elsewhere.path().join("wt");
+        let path = elsewhere.path().join("thread-5");
         add_worktree(&git, repo.path(), &path, "oneiric/thread-5").unwrap();
         fs::remove_dir_all(&path).unwrap();
         git.remove_worktree(repo.path(), &path).unwrap();
         let listed = git.run(repo.path(), ["worktree", "list"]).unwrap();
-        assert!(!String::from_utf8(listed).unwrap().contains("wt"));
+        // Not a short name: the repository's folder is listed too, and what
+        // it is called is random.
+        let listed = String::from_utf8(listed).unwrap();
+        assert!(!listed.contains("thread-5"), "{listed}");
         git.delete_branch(repo.path(), "oneiric/thread-5").unwrap();
         git.remove_worktree(repo.path(), &path).unwrap();
         git.delete_branch(repo.path(), "oneiric/thread-5").unwrap();

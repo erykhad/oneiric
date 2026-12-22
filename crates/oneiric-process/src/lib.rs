@@ -7,7 +7,8 @@
 //!   it contains. Nothing is ever killed by name or by a PID learned
 //!   elsewhere.
 //! - A process this crate did not spawn can only be waited for
-//!   ([`wait_for_exit`]), never signalled.
+//!   ([`wait_for_exit`]) or, on Windows, watched for what it starts
+//!   ([`Programs`]), never signalled.
 //!
 //! - A long-lived process started with [`Spawn::daemon`] inherits none of
 //!   its starter's handles, so it cannot keep a caller's pipe open (a
@@ -45,10 +46,14 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
 
+#[cfg(windows)]
+mod programs;
 mod resolve;
 mod script;
 mod tree;
 
+#[cfg(windows)]
+pub use programs::Programs;
 pub use resolve::{ResolveError, resolve_program, resolve_program_in};
 pub use script::{Script, ScriptEnd, ScriptRun};
 pub use tree::{ProcessTree, Stopped};
@@ -505,7 +510,7 @@ mod windows {
         }
     }
 
-    fn os_error(err: co::ERROR) -> io::Error {
+    pub(crate) fn os_error(err: co::ERROR) -> io::Error {
         io::Error::from_raw_os_error(err.raw() as i32)
     }
 

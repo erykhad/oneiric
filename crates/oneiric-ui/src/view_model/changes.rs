@@ -445,6 +445,19 @@ impl ChangesModel {
         self.thread_id
     }
 
+    /// Whether the status lists the file at `path`, relative to the
+    /// thread's folder (which may be a folder of its repository).
+    pub fn lists(&self, path: &str) -> bool {
+        let Some(WireGitStatus::Repository(status)) = self.status() else {
+            return false;
+        };
+        status.files.iter().any(|file| {
+            file.path
+                .strip_suffix(path)
+                .is_some_and(|folder| folder.is_empty() || folder.ends_with('/'))
+        })
+    }
+
     /// The status last read for the thread shown.
     pub fn status(&self) -> Option<&WireGitStatus> {
         self.status.as_ref()

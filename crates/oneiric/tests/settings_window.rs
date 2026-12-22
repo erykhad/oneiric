@@ -23,7 +23,7 @@ use oneiric_ui::elements::selector;
 use oneiric_ui::theme::{self, ActiveColors as _};
 use oneiric_ui::view_model::ThemeId;
 use oneiric_ui::view_model::settings::card::CardList;
-use oneiric_ui::view_model::settings::{SectionId, SettingsChange, THEME_KEY};
+use oneiric_ui::view_model::settings::{ClientPreferences, SectionId, SettingsChange, THEME_KEY};
 use oneiric_ui::views::settings::{SettingsEvent, SettingsView};
 
 /// The level the settings window shows as selected, if any.
@@ -308,4 +308,75 @@ fn the_window_opens_on_claudes_setup(cx: &mut TestAppContext) {
     wait_for_app(cx, &app, "Claude's setup again", |app, cx| {
         headline(app, cx).as_deref() == Some("Not found")
     });
+}
+
+/// The sidebar lists a section's headings by its chevron alone, and one of
+/// them opens its page there. The shell is chosen in a menu, which brings up
+/// what goes with the choice.
+#[gpui::test]
+fn the_shell_is_chosen_under_the_terminals_headings(cx: &mut TestAppContext) {
+    let daemon = Daemon::start();
+    let (app, cx) = open_root(cx, &daemon);
+    wait_for_app(cx, &app, "the settings", |app, cx| {
+        shown_level(app, cx).is_some()
+    });
+    cx.simulate_keystrokes(OPEN_SETTINGS_KEY);
+    let mut settings = settings_window(cx, &app);
+    let shows = |settings: &mut VisualTestContext, selector: String| {
+        settings.run_until_parked();
+        settings.debug_bounds(leak(selector)).is_some()
+    };
+    let environment = || selector::settings_group("Environment");
+    let shell = || selector::settings_menu("terminal.shell");
+    let toggle = leak(selector::settings_section_toggle("terminal"));
+
+    assert!(!shows(&mut settings, environment()));
+    click(&mut settings, toggle);
+    assert!(shows(&mut settings, environment()));
+    assert!(!shows(&mut settings, shell()), "its page is not open yet");
+    click(&mut settings, toggle);
+    assert!(!shows(&mut settings, environment()));
+
+    click(&mut settings, toggle);
+    click(&mut settings, leak(environment()));
+    assert!(shows(&mut settings, shell()));
+    let program = || selector::settings_change("terminal.program");
+    assert!(!shows(&mut settings, program()));
+    click(&mut settings, leak(shell()));
+    settings.run_until_parked();
+    settings.simulate_keystrokes("down down enter");
+    wait_for_file(&daemon, "\"program\"");
+    wait_for_app(cx, &app, "the choice", |app, cx| {
+        let settings = app.settings().read(cx);
+        let page = settings.page(SectionId::Terminal, "", ClientPreferences::default());
+        page.rows.iter().any(|row| row.key == "terminal.program")
+    });
+    assert!(shows(&mut settings, program()));
+    let arguments = selector::settings_field("terminal.arguments");
+    assert!(!shows(&mut settings, arguments));
+}
+
+/// A heading of a page that is not open yet: the page opens there, and is
+/// drawn there without anything else happening.
+#[gpui::test]
+fn a_heading_far_down_another_page_is_scrolled_to(cx: &mut TestAppContext) {
+    let daemon = Daemon::start();
+    let (app, cx) = open_root(cx, &daemon);
+    wait_for_app(cx, &app, "the settings", |app, cx| {
+        shown_level(app, cx).is_some()
+    });
+    cx.simulate_keystrokes(OPEN_SETTINGS_KEY);
+    let mut settings = settings_window(cx, &app);
+    let toggle = selector::settings_section_toggle("terminal");
+    click(&mut settings, leak(toggle));
+    settings.run_until_parked();
+    click(
+        &mut settings,
+        leak(selector::settings_group("Advanced settings")),
+    );
+    settings.run_until_parked();
+    let field = leak(selector::settings_field("terminal.maxScrollHistoryLines"));
+    let height = settings.update(|window, _| window.viewport_size().height);
+    let at = settings.debug_bounds(field).unwrap();
+    assert!(at.bottom() < height, "{at:?} in {height:?}");
 }

@@ -5,9 +5,9 @@
 use std::collections::BTreeMap;
 
 use crate::{
-    ContextUse, CreatedBy, CurrentTurn, Event, GitRun, PendingApproval, PermissionMode, ProjectId,
-    ProjectRoot, QueuedMessage, StartFrom, ThreadId, ThreadStatus, Timestamp, TurnOutcome,
-    UserMessage,
+    ContextUse, CreatedBy, CurrentTurn, DecideError, Event, GitRun, PendingApproval,
+    PermissionMode, ProjectId, ProjectRoot, QueuedMessage, StartFrom, ThreadId, ThreadStatus,
+    Timestamp, TurnOutcome, UserMessage, WorkingFolder,
 };
 
 /// Projection of all projects and threads, rebuilt by folding events.
@@ -154,6 +154,22 @@ pub struct Thread {
     /// The turn about to start is a queued message's, which counted as
     /// written when it was queued.
     pub sending_queued: bool,
+    /// What it runs in a terminal, if that is its agent (ADR 0027): a
+    /// command, or nothing but the user's shell when it is empty. Such a
+    /// thread takes no messages and runs no turns.
+    pub terminal: Option<String>,
+}
+
+/// Where a thread's terminals open.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TerminalPlace {
+    /// The folder the thread works in.
+    pub folder: WorkingFolder,
+    /// Its project's folder, if it is in one: the same as `folder` unless
+    /// the thread has a worktree of its own.
+    pub project: Option<ProjectRoot>,
+    /// The thread's own command ([`Thread::terminal`]).
+    pub command: Option<String>,
 }
 
 impl Thread {
@@ -190,6 +206,12 @@ impl State {
     pub fn working_folder(&self, thread_id: ThreadId) -> Option<crate::WorkingFolder> {
         let thread = self.threads.get(&thread_id)?;
         Some(crate::decide::working_folder(self, thread))
+    }
+
+    /// Where thread `thread_id`'s terminals open, or why they cannot: it
+    /// does not exist, it is archived, or its worktree is not there.
+    pub fn terminal_place(&self, thread_id: ThreadId) -> Result<TerminalPlace, DecideError> {
+        crate::decide::terminal_place(self, thread_id)
     }
 
     /// The working folder of each thread the sidebar shows (neither it
@@ -288,6 +310,7 @@ impl State {
                         family,
                         unprompted: created_by.is_some(),
                         sending_queued: false,
+                        terminal: None,
                     },
                 );
                 // Where the next one works is the user's choice.
@@ -317,6 +340,11 @@ impl State {
                     {
                         project.new_threads_in_worktree = true;
                     }
+                }
+            }
+            Event::TerminalThreadStarted { thread_id, command } => {
+                if let Some(thread) = self.threads.get_mut(thread_id) {
+                    thread.terminal = Some(command.clone());
                 }
             }
             Event::WorktreeCreated { thread_id, path } => {

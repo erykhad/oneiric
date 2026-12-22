@@ -362,14 +362,17 @@ async fn run(args: Args, settings: oneiric_server::DaemonSettings) -> anyhow::Re
     // request, and what a worktree starts from.
     let github = oneiric_server::GithubServices::users_gh();
     // Threads' worktrees go in the state directory, outside every project,
-    // and so do the images users paste into messages.
+    // and so do the images users paste into messages and what threads'
+    // terminals showed.
     let kept = std::path::absolute(&state_dir).context("finding the state directory")?;
     let images = kept.join("images");
+    let terminals = oneiric_server::Terminals::new(&kept, settings.changes.clone());
     let executor = DaemonExecutor::new(
         Some(executor),
         kept.join("worktrees"),
         drafter.clone(),
         std::sync::Arc::clone(&github.gh),
+        terminals.clone(),
     );
     let engine = oneiric_engine::spawn(store, SystemClock, executor).context("starting engine")?;
     let listener = TcpListener::bind(args.listen)
@@ -411,10 +414,12 @@ async fn run(args: Args, settings: oneiric_server::DaemonSettings) -> anyhow::Re
         // query, while clients watch.
         github,
         streaming,
+        terminals.clone(),
         stop_signal(),
     )
     .await;
     tracing::info!("oneiricd stopping");
+    terminals.shut_down();
     // Running turns are interrupted and their claude stopped; what they
     // report in the grace period is committed (ADR 0009).
     engine.shutdown().await;

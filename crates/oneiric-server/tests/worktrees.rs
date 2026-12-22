@@ -152,6 +152,12 @@ async fn a_thread_in_a_worktree_runs_its_turns_there() {
     );
     assert_eq!(std::fs::read_to_string(path.join(".env")).unwrap(), "KEY=1");
 
+    // The row is idle with nothing queued between the message leaving the
+    // queue and its turn starting, too: the turn starts first.
+    until_row(&mut client, id, |row| {
+        row.status == WireThreadStatus::Running
+    })
+    .await;
     until_row(&mut client, id, |row| {
         row.status == WireThreadStatus::Idle && row.queue.is_empty()
     })
@@ -344,6 +350,11 @@ async fn the_setup_script_runs_in_the_new_worktree_before_the_first_turn() {
     assert!(saw.contains("KEY=1"), "{saw}");
     assert!(saw.contains(root.to_str().unwrap()), "{saw}");
 
+    // It starts first: the row is idle with nothing queued just before.
+    until_row(&mut client, id, |row| {
+        row.status == WireThreadStatus::Running
+    })
+    .await;
     until_row(&mut client, id, |row| {
         row.status == WireThreadStatus::Idle && row.queue.is_empty()
     })
@@ -507,6 +518,11 @@ async fn a_failed_setup_script_runs_again_on_retry_and_then_what_waited_runs() {
     assert_eq!(done.worktree.as_ref().unwrap().setup_failure, None);
     assert_eq!(ready_path(&done), path.to_str());
     assert!(path.join("fixed.txt").exists());
+    // It starts first: the row is idle with nothing queued just before.
+    until_row(&mut client, id, |row| {
+        row.status == WireThreadStatus::Running
+    })
+    .await;
     until_row(&mut client, id, |row| {
         row.status == WireThreadStatus::Idle && row.queue.is_empty()
     })

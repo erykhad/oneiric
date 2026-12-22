@@ -14,6 +14,7 @@
 
 use futures_util::{SinkExt, StreamExt};
 use oneiric_protocol::composer::{WireFoundFile, WirePlace, WireSlashCommand};
+use oneiric_protocol::terminal::{TerminalId, WireLocatedFile, WireOpenTerminal};
 use oneiric_protocol::{
     ClientMessage, PROTOCOL_VERSION, ServerMessage, ThreadId, WireCommand, WireMachine,
 };
@@ -88,6 +89,18 @@ pub enum Reply {
     /// The commit message drafted for a `draft_commit_message`: its first
     /// line and its body (empty if it has none). Nothing was committed.
     CommitMessageDraft { subject: String, body: String },
+    /// The terminal an `open_terminal` opened, or ran a script in again.
+    TerminalOpened(TerminalId),
+    /// The file an `edit_scripts` made sure of, on the daemon's machine.
+    ScriptsFile(String),
+    /// The file a `locate_file` found, if there is one.
+    FileLocated(Option<WireLocatedFile>),
+    /// The terminals a `close_terminals` was for are closed, or none is, if
+    /// any is `running` something.
+    TerminalsClosed {
+        terminal_ids: Vec<TerminalId>,
+        running: Vec<TerminalId>,
+    },
     /// What a pull request's detail can be set to, for a
     /// `read_pull_request_options`.
     PullRequestOptions(oneiric_protocol::pull_requests::WireDetailOptions),
@@ -524,6 +537,131 @@ impl<K> Client<K> {
             .await
     }
 
+    /// Follow thread `thread_id`'s terminals (`None`: stop following):
+    /// they arrive as [`ServerMessage::Terminals`], each with a
+    /// [`ServerMessage::TerminalScreen`], then
+    /// [`ServerMessage::TerminalOutput`] as they write.
+    pub async fn watch_terminals(
+        &mut self,
+        thread_id: Option<ThreadId>,
+    ) -> Result<(), ClientError> {
+        self.send(&ClientMessage::WatchTerminals { thread_id })
+            .await
+    }
+
+    /// Open a terminal of `size` (columns and rows) in thread `thread_id`,
+    /// in a tab of its own or `beside` another. Its reply arrives as
+    /// [`Incoming::Reply`] with `key`: [`Reply::TerminalOpened`], or why it
+    /// did not open.
+    pub async fn open_terminal(
+        &mut self,
+        thread_id: ThreadId,
+        what: WireOpenTerminal,
+        beside: Option<TerminalId>,
+        size: (u16, u16),
+        key: K,
+    ) -> Result<(), ClientError> {
+        self.request(key, |request_id| ClientMessage::OpenTerminal {
+            request_id,
+            thread_id,
+            what,
+            beside,
+            cols: size.0,
+            rows: size.1,
+        })
+        .await
+    }
+
+    /// Type `text` into a terminal.
+    pub async fn terminal_input(
+        &mut self,
+        terminal_id: TerminalId,
+        text: String,
+    ) -> Result<(), ClientError> {
+        self.send(&ClientMessage::TerminalInput { terminal_id, text })
+            .await
+    }
+
+    /// A terminal is shown at `size` (columns and rows) now.
+    pub async fn resize_terminal(
+        &mut self,
+        terminal_id: TerminalId,
+        size: (u16, u16),
+    ) -> Result<(), ClientError> {
+        self.send(&ClientMessage::ResizeTerminal {
+            terminal_id,
+            cols: size.0,
+            rows: size.1,
+        })
+        .await
+    }
+
+    /// Forget a terminal's scrollback, and clear its screen.
+    pub async fn clear_terminal(&mut self, terminal_id: TerminalId) -> Result<(), ClientError> {
+        self.send(&ClientMessage::ClearTerminal { terminal_id })
+            .await
+    }
+
+    /// Find the file `written` names in terminal `terminal_id` of thread
+    /// `thread_id`, or in the thread's folder. Its reply arrives as
+    /// [`Incoming::Reply`] with `key`: [`Reply::FileLocated`], or why it
+    /// was not looked for.
+    pub async fn locate_file(
+        &mut self,
+        thread_id: ThreadId,
+        terminal_id: Option<TerminalId>,
+        written: String,
+        key: K,
+    ) -> Result<(), ClientError> {
+        self.request(key, |request_id| ClientMessage::LocateFile {
+            request_id,
+            thread_id,
+            terminal_id,
+            written,
+        })
+        .await
+    }
+
+    /// Run what an ended terminal ran again.
+    pub async fn restart_terminal(&mut self, terminal_id: TerminalId) -> Result<(), ClientError> {
+        self.send(&ClientMessage::RestartTerminal { terminal_id })
+            .await
+    }
+
+    /// End terminals, and forget them; if `ask`, only if nothing runs in
+    /// any. Its reply arrives as [`Incoming::Reply`] with `key`:
+    /// [`Reply::TerminalsClosed`].
+    pub async fn close_terminals(
+        &mut self,
+        terminal_ids: Vec<TerminalId>,
+        ask: bool,
+        key: K,
+    ) -> Result<(), ClientError> {
+        self.request(key, |request_id| ClientMessage::CloseTerminals {
+            request_id,
+            terminal_ids,
+            ask,
+        })
+        .await
+    }
+
+    /// Read the scripts thread `thread_id` can run; they arrive as
+    /// [`ServerMessage::Scripts`].
+    pub async fn read_scripts(&mut self, thread_id: ThreadId) -> Result<(), ClientError> {
+        self.send(&ClientMessage::ReadScripts { thread_id }).await
+    }
+
+    /// Make sure the file thread `thread_id`'s scripts are in is there. Its
+    /// reply arrives as [`Incoming::Reply`] with `key`:
+    /// [`Reply::ScriptsFile`], or why there is none.
+    pub async fn edit_scripts(&mut self, thread_id: ThreadId, key: K) -> Result<(), ClientError> {
+        self.request(key, |request_id| ClientMessage::EditScripts {
+            request_id,
+            thread_id,
+        })
+        .await
+    }
+
     /// The keys of commands sent on this connection that got no reply, in
     /// the order they were sent: once the connection is lost, whether they
     /// were committed is not known here.
@@ -589,6 +727,29 @@ impl<K> Client<K> {
                 Reply::CommitMessageDraft {
                     subject: subject.clone(),
                     body: body.clone(),
+                },
+            ),
+            ServerMessage::TerminalOpened {
+                request_id,
+                terminal_id,
+            } => (request_id, Reply::TerminalOpened(terminal_id)),
+            ServerMessage::ScriptsFile {
+                request_id,
+                ref path,
+            } => (request_id, Reply::ScriptsFile(path.clone())),
+            ServerMessage::FileLocated {
+                request_id,
+                ref file,
+            } => (request_id, Reply::FileLocated(file.clone())),
+            ServerMessage::TerminalsClosed {
+                request_id,
+                ref terminal_ids,
+                ref running,
+            } => (
+                request_id,
+                Reply::TerminalsClosed {
+                    terminal_ids: terminal_ids.clone(),
+                    running: running.clone(),
                 },
             ),
             ServerMessage::PullRequestOptions {

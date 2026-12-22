@@ -521,6 +521,15 @@ mod tests {
                 "providers.claude.model",
                 "providers.claude.path",
                 "providers.claude.permissionMode",
+                "terminal.arguments",
+                "terminal.detectVenv",
+                "terminal.env",
+                "terminal.loadDotEnv",
+                "terminal.maxScrollHistoryLines",
+                "terminal.program",
+                "terminal.restore",
+                "terminal.shell",
+                "terminal.workingDirectory",
             ]
         );
         assert_eq!(

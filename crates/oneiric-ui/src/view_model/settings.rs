@@ -25,14 +25,19 @@
 //! or changes them, so each lives in one place. Each one's row, choices and
 //! reset are its [`ClientPreference`] variant's.
 
+use std::collections::HashSet;
+
 use oneiric_protocol::github::WireGithub;
 use oneiric_protocol::providers::WireProviderStatus;
 use oneiric_protocol::settings::{
     ClaudeSettings, GitSettings, LogLevel, SettingControl, SettingDefinition, SettingOverride,
-    SettingStatus, Settings, definitions,
+    SettingStatus, Settings, TerminalSettings, definitions,
 };
 use oneiric_protocol::usage::WireProvider;
 
+use super::terminal_preferences::{
+    CUSTOM_LINE_HEIGHT, PREFERENCES, PreferenceControl, PreferenceRow, TerminalPreferences,
+};
 use super::{CommandOutcome, ConnectionStatus, NOT_CONNECTED, SubmissionId, ThemeId, Tone};
 
 pub mod card;
@@ -64,6 +69,8 @@ pub enum SettingsChange {
     /// Apply this theme and keep it, a client preference; how keeping it
     /// went comes back through [`SettingsModel::theme_saved`].
     Theme(ThemeId),
+    /// Apply these preferences about terminals and keep them, as the theme.
+    Terminal(TerminalPreferences),
     /// Ask the daemon to check every provider's setup again; the result
     /// comes back as the providers' list ([`SettingsModel::show_providers`]).
     CheckProviders,
@@ -81,12 +88,13 @@ pub struct SettingWrite {
 }
 
 /// A page of the window, listed in its sidebar.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum SectionId {
     /// The window opens on it.
     #[default]
     Providers,
     SourceControl,
+    Terminal,
     Logging,
     Appearance,
 }
@@ -97,6 +105,7 @@ impl SectionId {
         match self {
             Self::Providers => "providers",
             Self::SourceControl => "source-control",
+            Self::Terminal => "terminal",
             Self::Logging => "logging",
             Self::Appearance => "appearance",
         }
@@ -112,7 +121,17 @@ pub struct SectionDef {
     /// Its rows' keys (settings' dotted keys, client preferences' keys), in
     /// the order it lists them.
     pub keys: &'static [&'static str],
+    /// The headings on its page, listed under it in the sidebar, each with
+    /// the key of the first row under it, or none where the page has it over
+    /// something else.
+    pub groups: &'static [(&'static str, Option<&'static str>)],
 }
+
+/// The headings over what the daemon found, not over a setting: the
+/// providers', and Source Control's two.
+pub const PROVIDERS_SETUP: &str = "Setup";
+pub const VERSION_CONTROL: &str = "Version control";
+pub const SOURCE_CONTROL_PROVIDERS: &str = "Source control providers";
 
 /// Every section, in sidebar order: the daemon's settings, then this app's
 /// client preferences (as the design canvas orders them). Every setting and
@@ -129,24 +148,74 @@ pub const SECTIONS: &[SectionDef] = &[
             "providers.claude.permissionMode",
             "providers.claude.autoResume",
         ],
+        groups: &[
+            (PROVIDERS_SETUP, None),
+            ("Defaults", Some("providers.claude.model")),
+            ("Usage limits", Some("providers.claude.autoResume")),
+        ],
     },
     SectionDef {
         id: SectionId::SourceControl,
         label: "Source Control",
         intro: "How threads use git, and where pull requests come from.",
         keys: &["git.setupScript", "git.confirmDefaultBranchCommit"],
+        groups: &[
+            ("Repositories", Some("git.setupScript")),
+            (VERSION_CONTROL, None),
+            (SOURCE_CONTROL_PROVIDERS, None),
+        ],
+    },
+    SectionDef {
+        id: SectionId::Terminal,
+        label: "Terminal",
+        intro: "The shells and scripts that run in your threads’ folders. How they run is \
+                oneiricd’s; how they look is this app’s, on this device.",
+        keys: &[
+            "terminal.shell",
+            "terminal.program",
+            "terminal.arguments",
+            "terminal.workingDirectory",
+            "terminal.env",
+            "terminal.loadDotEnv",
+            "terminal.detectVenv",
+            "terminal.fontSize",
+            "terminal.fontFamily",
+            "terminal.fontFallbacks",
+            "terminal.fontWeight",
+            "terminal.ligatures",
+            "terminal.lineHeight",
+            CUSTOM_LINE_HEIGHT,
+            "terminal.alternateScroll",
+            "terminal.optionAsMeta",
+            "terminal.copyOnSelect",
+            "terminal.keepSelectionOnCopy",
+            "terminal.links",
+            "terminal.bell",
+            "terminal.askBeforeClosing",
+            "terminal.agentCommands",
+            "terminal.maxScrollHistoryLines",
+            "terminal.restore",
+        ],
+        groups: &[
+            ("Environment", Some("terminal.shell")),
+            ("Font", Some("terminal.fontSize")),
+            ("Behavior settings", Some("terminal.alternateScroll")),
+            ("Advanced settings", Some("terminal.maxScrollHistoryLines")),
+        ],
     },
     SectionDef {
         id: SectionId::Logging,
         label: "Logging",
         intro: "How much oneiricd records about what it does.",
         keys: &["log.level"],
+        groups: &[("Daemon log", Some("log.level"))],
     },
     SectionDef {
         id: SectionId::Appearance,
         label: "Appearance",
         intro: "How this app looks on this device. Kept with this app, not in oneiricd’s settings.json.",
         keys: &[THEME_KEY],
+        groups: &[("Colors", Some(THEME_KEY))],
     },
 ];
 
@@ -155,9 +224,10 @@ pub const THEME_KEY: &str = "theme";
 
 /// The client preferences in effect. The model shows and changes them but
 /// does not hold them: the app does.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ClientPreferences {
     pub theme: ThemeId,
+    pub terminal: TerminalPreferences,
 }
 
 /// One client preference the window shows: its key, its row, and what
@@ -166,27 +236,31 @@ pub struct ClientPreferences {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClientPreference {
     Theme,
+    /// One about terminals.
+    Terminal(&'static PreferenceRow),
 }
 
 impl ClientPreference {
-    pub const ALL: [ClientPreference; 1] = [ClientPreference::Theme];
+    /// Every one.
+    pub fn all() -> impl Iterator<Item = ClientPreference> {
+        std::iter::once(Self::Theme).chain(PREFERENCES.iter().map(Self::Terminal))
+    }
 
     pub fn key(self) -> &'static str {
         match self {
             Self::Theme => THEME_KEY,
+            Self::Terminal(row) => row.key,
         }
     }
 
     /// The client preference at `key`, if it is one.
     pub fn at(key: &str) -> Option<Self> {
-        Self::ALL
-            .into_iter()
-            .find(|preference| preference.key() == key)
+        Self::all().find(|preference| preference.key() == key)
     }
 
     /// Its row, with `current` in effect. It can always be changed: it
     /// needs no daemon.
-    fn row(self, section: Option<&'static str>, current: ClientPreferences) -> Row {
+    fn row(self, section: Option<&'static str>, current: &ClientPreferences) -> Row {
         let (title, description, modified, control) = match self {
             Self::Theme => (
                 "Theme",
@@ -203,6 +277,12 @@ impl ClientPreference {
                         .collect(),
                 ),
             ),
+            Self::Terminal(row) => (
+                row.title,
+                row.description,
+                current.terminal.reset(row.key).is_some(),
+                terminal_control(row, &current.terminal),
+            ),
         };
         Row {
             key: self.key().to_owned(),
@@ -210,6 +290,8 @@ impl ClientPreference {
             description: description.to_owned(),
             scope: RowScope::ClientPreference,
             section,
+            group: None,
+            under: self.key() == CUSTOM_LINE_HEIGHT,
             modified,
             overridden: None,
             control,
@@ -220,8 +302,12 @@ impl ClientPreference {
 
     /// The change for choosing `value` (as its file spells it: a theme by
     /// its [`ThemeId::id`]); `None` if it is in effect or no such value.
-    fn choose(self, value: &str, current: ClientPreferences) -> Option<SettingsChange> {
+    fn choose(self, value: &str, current: &ClientPreferences) -> Option<SettingsChange> {
         match self {
+            Self::Terminal(row) => current
+                .terminal
+                .with(row.key, value.into())
+                .map(SettingsChange::Terminal),
             Self::Theme => ThemeId::from_id(value)
                 .filter(|theme| *theme != current.theme)
                 .map(SettingsChange::Theme),
@@ -229,16 +315,58 @@ impl ClientPreference {
     }
 
     /// The change back to its default; `None` if it is at its default.
-    fn reset(self, current: ClientPreferences) -> Option<SettingsChange> {
+    fn reset(self, current: &ClientPreferences) -> Option<SettingsChange> {
         match self {
+            Self::Terminal(row) => current
+                .terminal
+                .reset(row.key)
+                .map(SettingsChange::Terminal),
             Self::Theme => (current.theme != ThemeId::default())
                 .then(|| SettingsChange::Theme(ThemeId::default())),
         }
     }
 }
 
-/// What a theme that could not be kept is called in the page's notice.
+/// The control of the preference `row` is about, with what `current` holds.
+fn terminal_control(row: &PreferenceRow, current: &TerminalPreferences) -> RowControl {
+    let value = current.value(row.key);
+    let options = |choices: &[(&str, &str)]| -> Vec<ChoiceOption> {
+        choices
+            .iter()
+            .map(|(choice, label)| ChoiceOption {
+                value: (*choice).to_owned(),
+                label: (*label).to_owned(),
+                selected: value.as_ref().is_some_and(|value| value == choice),
+            })
+            .collect()
+    };
+    match row.control {
+        PreferenceControl::Choice(choices) => RowControl::Choice(options(choices)),
+        PreferenceControl::Menu(choices) => RowControl::Menu(options(choices)),
+        PreferenceControl::Switch => {
+            RowControl::Switch(value.as_ref().and_then(serde_json::Value::as_bool))
+        }
+        PreferenceControl::Number { min, max, unit } => RowControl::Number(NumberField {
+            value: value.as_ref().and_then(serde_json::Value::as_u64),
+            min,
+            max: Some(max),
+            unit: unit.to_owned(),
+        }),
+        PreferenceControl::Text { placeholder } => RowControl::Text(TextField {
+            value: value
+                .as_ref()
+                .and_then(|value| value.as_str())
+                .map(str::to_owned),
+            placeholder: placeholder.to_owned(),
+            code: false,
+        }),
+    }
+}
+
+/// What a client preference that could not be kept is called in the page's
+/// notice.
 const THEME_SUBJECT: &str = "Theme";
+const TERMINAL_SUBJECT: &str = "Terminal preference";
 
 /// Where a row's value applies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -289,14 +417,28 @@ pub struct ChoiceOption {
 }
 
 /// A section in the sidebar.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SectionItem {
     pub id: SectionId,
     pub label: &'static str,
     pub selected: bool,
     /// The daemon could not use a setting of this section.
     pub has_problem: bool,
+    /// The headings on its page, listed under it while it is expanded.
+    pub groups: Vec<GroupItem>,
+    /// Whether it lists them.
+    pub expanded: bool,
 }
+
+/// A heading of a section's page, in the sidebar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupItem {
+    pub label: &'static str,
+    pub selected: bool,
+}
+
+/// What the sidebar has selected: a section, or a heading on its page.
+pub type Place = (SectionId, Option<&'static str>);
 
 /// A row on the page: one setting or one client preference.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -308,6 +450,10 @@ pub struct Row {
     pub scope: RowScope,
     /// The section it belongs to, shown above it in search results.
     pub section: Option<&'static str>,
+    /// The heading over it, if it is the first under one.
+    pub group: Option<&'static str>,
+    /// It says more of the row before it, which it is drawn under.
+    pub under: bool,
     /// It is not at its default: the settings file sets it, or a client
     /// preference has another value (it can be reset).
     pub modified: bool,
@@ -338,7 +484,62 @@ pub enum RowControl {
     /// Nothing to choose from yet: what the setting holds, or why there
     /// is no choice.
     Note(String),
+    /// One of a few, in a menu.
+    Menu(Vec<ChoiceOption>),
+    Number(NumberField),
+    Text(TextField),
+    /// Names, each with a value; `None` until the daemon has sent them.
+    Variables(Option<Vec<(String, String)>>),
 }
+
+/// A number to type.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NumberField {
+    /// `None` until the daemon has sent its settings.
+    pub value: Option<u64>,
+    pub min: u64,
+    pub max: Option<u64>,
+    /// What it counts ("px"), if that needs saying.
+    pub unit: String,
+}
+
+impl NumberField {
+    /// The number `typed` is, brought within what it can be; `None` if it
+    /// is none.
+    pub fn read(&self, typed: &str) -> Option<u64> {
+        // As people write large ones: 10,000 or 10 000.
+        let digits: String = typed
+            .chars()
+            .filter(|c| !matches!(c, ',' | ' ' | '_' | '\u{a0}'))
+            .collect();
+        let number: u64 = digits.parse().ok()?;
+        Some(number.clamp(self.min, self.max.unwrap_or(u64::MAX)))
+    }
+}
+
+/// Words to type.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextField {
+    /// `None` until the daemon has sent its settings.
+    pub value: Option<String>,
+    /// What stands there while there are none.
+    pub placeholder: String,
+    /// They are read by a program, so shown in code type.
+    pub code: bool,
+}
+
+/// A variable oneiricd sets itself, and what to, for people.
+pub const OWN_VARIABLES: [(&str, &str); 3] = [
+    (
+        "ONEIRIC_WORKTREE",
+        "the folder the thread works in: its worktree, if it has one",
+    ),
+    ("ONEIRIC_ROOT", "the project’s folder"),
+    (
+        "ONEIRIC_PORT",
+        "the first of ten ports that are the thread’s",
+    ),
+];
 
 /// What the choice a row has means, said under it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -394,6 +595,9 @@ pub struct SettingsModel {
     status: ConnectionStatus,
     /// `None` until the daemon has sent its settings on this connection.
     shown: Option<Shown>,
+    /// The values it sent last, on this connection or an earlier one: rows
+    /// that go with one stay while there is none.
+    last: serde_json::Value,
     /// Every setting the schema defines.
     definitions: Vec<SettingDefinition>,
     /// The write sent and not yet answered.
@@ -416,6 +620,7 @@ impl Default for SettingsModel {
         Self {
             status: ConnectionStatus::Connecting,
             shown: None,
+            last: serde_json::Value::Null,
             definitions: definitions(),
             pending: None,
             notice: None,
@@ -425,6 +630,12 @@ impl Default for SettingsModel {
             next_submission: 1,
         }
     }
+}
+
+/// The value at dotted `key` in `values`.
+fn value_in<'a>(values: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+    key.split('.')
+        .try_fold(values, |node, name| node.as_object()?.get(name))
 }
 
 impl SettingsModel {
@@ -453,6 +664,7 @@ impl SettingsModel {
         problems: Vec<String>,
     ) {
         let values = serde_json::to_value(&settings).unwrap_or_default();
+        self.last.clone_from(&values);
         self.shown = Some(Shown {
             settings,
             values,
@@ -497,9 +709,19 @@ impl SettingsModel {
     /// How keeping the last theme chosen went: a failure is said on the
     /// Appearance page until a theme is kept.
     pub fn theme_saved(&mut self, result: Result<(), String>) {
+        self.kept(THEME_SUBJECT, result);
+    }
+
+    /// How keeping the last preference about terminals went, as
+    /// [`Self::theme_saved`].
+    pub fn terminal_saved(&mut self, result: Result<(), String>) {
+        self.kept(TERMINAL_SUBJECT, result);
+    }
+
+    fn kept(&mut self, what: &str, result: Result<(), String>) {
         self.theme_notice = result
             .err()
-            .map(|reason| format!("{THEME_SUBJECT} not saved: {reason}"));
+            .map(|reason| format!("{what} not saved: {reason}"));
     }
 
     /// The daemon's status of the setting at `key`, once it has sent one.
@@ -513,10 +735,7 @@ impl SettingsModel {
 
     /// The value of the setting at dotted `key`, once the daemon has sent it.
     fn value_of(&self, key: &str) -> Option<&serde_json::Value> {
-        key.split('.')
-            .try_fold(&self.shown.as_ref()?.values, |node, name| {
-                node.as_object()?.get(name)
-            })
+        value_in(&self.shown.as_ref()?.values, key)
     }
 
     fn definition(&self, key: &str) -> Option<&SettingDefinition> {
@@ -559,19 +778,39 @@ impl SettingsModel {
         }
     }
 
-    /// The sidebar's sections, `selected` one marked unless a search is on.
-    pub fn sections(&self, selected: SectionId, query: &str) -> Vec<SectionItem> {
+    /// The sidebar's sections, what is `selected` marked unless a search is
+    /// on, and those `expanded` with the headings on their pages. A search
+    /// expands every one, as Zed's does.
+    pub fn sections(
+        &self,
+        selected: Place,
+        expanded: &HashSet<SectionId>,
+        query: &str,
+    ) -> Vec<SectionItem> {
         let searching = !query.trim().is_empty();
+        let is = |place: Place| !searching && place == selected;
         SECTIONS
             .iter()
-            .map(|section| SectionItem {
-                id: section.id,
-                label: section.label,
-                selected: !searching && section.id == selected,
-                has_problem: section.keys.iter().any(|key| {
-                    self.status_of(key)
-                        .is_some_and(|status| !status.problems.is_empty())
-                }),
+            .map(|section| {
+                let id = section.id;
+                let opens = searching || expanded.contains(&id);
+                let groups = section.groups.iter().filter(|_| opens);
+                SectionItem {
+                    id,
+                    label: section.label,
+                    selected: is((id, None)),
+                    has_problem: section.keys.iter().any(|key| {
+                        self.status_of(key)
+                            .is_some_and(|status| !status.problems.is_empty())
+                    }),
+                    groups: groups
+                        .map(|(label, _)| GroupItem {
+                            label,
+                            selected: is((id, Some(label))),
+                        })
+                        .collect(),
+                    expanded: opens,
+                }
             })
             .collect()
     }
@@ -589,7 +828,15 @@ impl SettingsModel {
             let rows: Vec<Row> = section
                 .keys
                 .iter()
-                .filter_map(|key| self.row(key, None, current))
+                .filter_map(|key| {
+                    let group = section
+                        .groups
+                        .iter()
+                        .find(|(_, first)| *first == Some(*key));
+                    let mut row = self.row(key, None, &current)?;
+                    row.group = group.map(|(group, _)| *group);
+                    Some(row)
+                })
                 .collect();
             let mut page = self.page_of(section.label.to_owned(), section.intro.to_owned(), rows);
             match section.id {
@@ -602,17 +849,24 @@ impl SettingsModel {
                         &self.status,
                     ));
                 }
-                SectionId::Logging | SectionId::Appearance => {}
+                SectionId::Terminal | SectionId::Logging | SectionId::Appearance => {}
             }
             return page;
         }
         let rows: Vec<Row> = SECTIONS
             .iter()
             .flat_map(|section| section.keys.iter().map(move |key| (section, key)))
-            .filter_map(|(section, key)| self.row(key, Some(section.label), current))
+            .filter_map(|(section, key)| self.row(key, Some(section.label), &current))
             .filter(|row| {
+                // One stands for those that would show under it.
+                let under = self.definitions.iter().filter(|def| {
+                    let under = def.under.as_ref();
+                    under.is_some_and(|under| under.setting == row.key)
+                });
+                let texts = under.flat_map(|def| [&def.title, &def.description, &def.key]);
                 [&row.title, &row.description, &row.key]
-                    .iter()
+                    .into_iter()
+                    .chain(texts)
                     .any(|text| text.to_lowercase().contains(&query))
             })
             .collect();
@@ -667,24 +921,28 @@ impl SettingsModel {
         }
     }
 
-    /// The control of the row at `key`, with `current` client preferences
-    /// in effect; `None` for a key that is no row.
-    pub fn row_control(&self, key: &str, current: ClientPreferences) -> Option<RowControl> {
-        self.row(key, None, current).map(|row| row.control)
-    }
-
     /// The row at `key`, a client preference or a setting the schema
     /// defines; `None` for any other key.
     fn row(
         &self,
         key: &str,
         section: Option<&'static str>,
-        current: ClientPreferences,
+        current: &ClientPreferences,
     ) -> Option<Row> {
         if let Some(preference) = ClientPreference::at(key) {
+            if !current.terminal.applies(key) {
+                return None;
+            }
             return Some(preference.row(section, current));
         }
         let def = self.definition(key).cloned()?;
+        // One that means nothing now is not there.
+        if let Some(under) = &def.under {
+            let other = value_in(&self.last, &under.setting)?.as_str()?;
+            if !under.values.iter().any(|value| value == other) {
+                return None;
+            }
+        }
         let value = self.value_of(key).and_then(|value| value.as_str());
         let mut note = None;
         let control = match def.control {
@@ -704,7 +962,26 @@ impl SettingsModel {
                     .and_then(serde_json::Value::as_bool)
                     .filter(|_| self.shown.is_some()),
             ),
-            SettingControl::Plain => {
+            SettingControl::Number { max, unit } => RowControl::Number(NumberField {
+                value: self.value_of(key).and_then(serde_json::Value::as_u64),
+                min: 0,
+                max,
+                unit: unit.unwrap_or_default(),
+            }),
+            SettingControl::Words => RowControl::Text(TextField {
+                value: self
+                    .value_of(key)
+                    .and_then(serde_json::Value::as_array)
+                    .map(|words| {
+                        let words: Vec<&str> =
+                            words.iter().filter_map(serde_json::Value::as_str).collect();
+                        words.join(" ")
+                    }),
+                placeholder: "None".to_owned(),
+                code: true,
+            }),
+            SettingControl::Variables => RowControl::Variables(self.variables(key)),
+            SettingControl::Plain | SettingControl::Menu => {
                 note = def
                     .choices
                     .iter()
@@ -715,16 +992,19 @@ impl SettingsModel {
                             danger: choice.danger,
                         })
                     });
-                RowControl::Choice(
-                    def.choices
-                        .iter()
-                        .map(|choice| ChoiceOption {
-                            value: choice.value.clone(),
-                            label: choice.title.clone().unwrap_or_else(|| label(&choice.value)),
-                            selected: value == Some(choice.value.as_str()),
-                        })
-                        .collect(),
-                )
+                let options = def
+                    .choices
+                    .iter()
+                    .map(|choice| ChoiceOption {
+                        value: choice.value.clone(),
+                        label: choice.title.clone().unwrap_or_else(|| label(&choice.value)),
+                        selected: value == Some(choice.value.as_str()),
+                    })
+                    .collect();
+                match def.control {
+                    SettingControl::Menu => RowControl::Menu(options),
+                    _ => RowControl::Choice(options),
+                }
             }
         };
         let status = self.status_of(key);
@@ -734,6 +1014,8 @@ impl SettingsModel {
             description: def.description,
             scope: def.scope.into(),
             section,
+            group: None,
+            under: def.under.is_some(),
             modified: status.is_some_and(|status| status.set_in_file),
             overridden: status
                 .and_then(|status| status.overridden_by.as_ref())
@@ -809,7 +1091,7 @@ impl SettingsModel {
         current: ClientPreferences,
     ) -> Option<SettingsChange> {
         if let Some(preference) = ClientPreference::at(key) {
-            return preference.choose(value, current);
+            return preference.choose(value, &current);
         }
         // The provider's own pick is the model setting unset.
         let own_pick = self
@@ -847,12 +1129,84 @@ impl SettingsModel {
 
     /// The change for turning the switch at `key` to `on`; `None` if it
     /// is already so, or nothing can be sent now.
-    pub fn set_switch(&mut self, key: &str, on: bool) -> Option<SettingsChange> {
+    pub fn set_switch(
+        &mut self,
+        key: &str,
+        on: bool,
+        current: &ClientPreferences,
+    ) -> Option<SettingsChange> {
+        if ClientPreference::at(key).is_some() {
+            let changed = current.terminal.with(key, on.into());
+            return changed.map(SettingsChange::Terminal);
+        }
         if self.can_change() && self.value_of(key).and_then(serde_json::Value::as_bool) == Some(on)
         {
             return None;
         }
         self.write(key, Some(serde_json::Value::Bool(on)))
+    }
+
+    /// The change for what was typed into the field at `key`: words, or a
+    /// number, brought within what it can be. `None` if it is so already,
+    /// it is no number where one goes, or nothing can be sent now.
+    pub fn type_value(
+        &mut self,
+        key: &str,
+        typed: &str,
+        current: &ClientPreferences,
+    ) -> Option<SettingsChange> {
+        let row = self.row(key, None, current)?;
+        let value: serde_json::Value = match row.control {
+            RowControl::Number(field) => field.read(typed)?.into(),
+            RowControl::Text(_) if row.scope == RowScope::ClientPreference => typed.trim().into(),
+            RowControl::Text(_) => typed.split_whitespace().collect::<Vec<_>>().into(),
+            RowControl::Command(_) => return self.set_text(key, typed),
+            _ => return None,
+        };
+        if ClientPreference::at(key).is_some() {
+            let changed = current.terminal.with(key, value);
+            return changed.map(SettingsChange::Terminal);
+        }
+        if self.can_change() && self.value_of(key) == Some(&value) {
+            return None;
+        }
+        self.write(key, Some(value))
+    }
+
+    /// The names and values the setting at `key` holds, sorted by name.
+    fn variables(&self, key: &str) -> Option<Vec<(String, String)>> {
+        let variables = self.value_of(key)?.as_object()?;
+        let mut variables: Vec<(String, String)> = variables
+            .iter()
+            .map(|(name, value)| (name.clone(), value.as_str().unwrap_or_default().to_owned()))
+            .collect();
+        variables.sort();
+        Some(variables)
+    }
+
+    /// The change that gives the variable `name` of the setting at `key`
+    /// `value`, or takes it out (`None`); `None` if it is so already, the
+    /// name is none a variable can have, or nothing can be sent now.
+    pub fn set_variable(
+        &mut self,
+        key: &str,
+        name: &str,
+        value: Option<&str>,
+    ) -> Option<SettingsChange> {
+        let name = name.trim();
+        if name.is_empty() || name.contains(['=', '\0']) {
+            return None;
+        }
+        let before = self.value_of(key)?.as_object()?.clone();
+        let mut after = before.clone();
+        match value {
+            Some(value) => after.insert(name.to_owned(), value.into()),
+            None => after.remove(name),
+        };
+        if after == before {
+            return None;
+        }
+        self.write(key, Some(serde_json::Value::Object(after)))
     }
 
     /// The change that puts the row at `key` back to its default, with
@@ -861,7 +1215,7 @@ impl SettingsModel {
     /// sent now.
     pub fn reset(&mut self, key: &str, current: ClientPreferences) -> Option<SettingsChange> {
         if let Some(preference) = ClientPreference::at(key) {
-            return preference.reset(current);
+            return preference.reset(&current);
         }
         let set = self.status_of(key).is_some_and(|status| status.set_in_file);
         if !set && self.can_change() {
@@ -960,6 +1314,19 @@ impl SettingsModel {
         model
     }
 
+    /// [`Self::fixture`] at the default level, with `terminal` as the
+    /// settings about terminals; for the gallery and tests.
+    pub fn fixture_with_terminal(terminal: TerminalSettings) -> Self {
+        let mut model = Self::default();
+        model.set_status(ConnectionStatus::Connected);
+        let settings = Settings {
+            terminal,
+            ..Settings::default()
+        };
+        model.show(settings, "v1".into(), Vec::new(), Vec::new());
+        model
+    }
+
     /// [`Self::fixture`] at the default level, with Claude's path set to
     /// `path` (in the file, when given) and its setup as `status` has it;
     /// for the gallery and tests.
@@ -1041,16 +1408,14 @@ fn overridden(by: &SettingOverride) -> String {
 
 #[cfg(test)]
 mod tests {
+    use oneiric_protocol::settings::TerminalShell;
+
     use super::*;
 
     fn options(row: &Row) -> Vec<ChoiceOption> {
         match row.control.clone() {
             RowControl::Choice(options) => options,
-            RowControl::Theme(_)
-            | RowControl::Path(_)
-            | RowControl::Command(_)
-            | RowControl::Note(_)
-            | RowControl::Switch(_) => {
+            _ => {
                 panic!("{} is no choice", row.key)
             }
         }
@@ -1059,11 +1424,7 @@ mod tests {
     fn themes(row: &Row) -> Vec<ThemeOption> {
         match row.control.clone() {
             RowControl::Theme(options) => options,
-            RowControl::Choice(_)
-            | RowControl::Path(_)
-            | RowControl::Command(_)
-            | RowControl::Note(_)
-            | RowControl::Switch(_) => {
+            _ => {
                 panic!("{} is no theme", row.key)
             }
         }
@@ -1073,7 +1434,7 @@ mod tests {
     /// in the search box.
     fn logging(model: &SettingsModel, query: &str) -> SectionItem {
         model
-            .sections(SectionId::Logging, query)
+            .sections((SectionId::Logging, None), &HashSet::new(), query)
             .into_iter()
             .find(|section| section.id == SectionId::Logging)
             .unwrap()
@@ -1086,7 +1447,10 @@ mod tests {
 
     /// Client preferences with `theme` in effect.
     fn with_theme(theme: ThemeId) -> ClientPreferences {
-        ClientPreferences { theme }
+        ClientPreferences {
+            theme,
+            ..ClientPreferences::default()
+        }
     }
 
     fn appearance(model: &SettingsModel, theme: ThemeId) -> Row {
@@ -1100,6 +1464,7 @@ mod tests {
     fn write_of(change: SettingsChange) -> (SubmissionId, SettingWrite) {
         match change {
             SettingsChange::Write { id, write } => (id, write),
+            SettingsChange::Terminal(_) => panic!("a preference about terminals"),
             SettingsChange::Theme(theme) => panic!("a theme change: {theme:?}"),
             SettingsChange::CheckProviders => panic!("a check of the providers"),
         }
@@ -1141,7 +1506,7 @@ mod tests {
         let mut defined: Vec<String> = definitions()
             .into_iter()
             .map(|def| def.key)
-            .chain(ClientPreference::ALL.map(|preference| preference.key().to_owned()))
+            .chain(ClientPreference::all().map(|preference| preference.key().to_owned()))
             .collect();
         defined.sort();
         let mut sorted = listed.clone();
@@ -1657,7 +2022,7 @@ mod tests {
         let mut model = SettingsModel::fixture_with_provider(Some("D:/old/claude.exe"), None);
         let current = ClientPreferences::default();
         let Some(SettingsChange::Write { id, write }) =
-            model.choose(CLAUDE_PATH, "C:/new/claude.exe", current)
+            model.choose(CLAUDE_PATH, "C:/new/claude.exe", current.clone())
         else {
             panic!("expected a write");
         };
@@ -1665,7 +2030,8 @@ mod tests {
         assert_eq!(write.value, Some("C:/new/claude.exe".into()));
         assert_eq!(write.expected_version, "v1");
         model.write_outcome(id, CommandOutcome::Accepted);
-        let Some(SettingsChange::Write { write, .. }) = model.reset(CLAUDE_PATH, current) else {
+        let Some(SettingsChange::Write { write, .. }) = model.reset(CLAUDE_PATH, current.clone())
+        else {
             panic!("expected a reset");
         };
         assert_eq!(write.value, None);
@@ -1845,15 +2211,19 @@ mod tests {
         assert!(row.modified);
         // Before the daemon's settings arrive, nothing is known.
         let unknown = SettingsModel::default();
-        let row = unknown.row(CLAUDE_AUTO_RESUME, None, ClientPreferences::default());
+        let row = unknown.row(CLAUDE_AUTO_RESUME, None, &ClientPreferences::default());
         assert_eq!(row.unwrap().control, RowControl::Switch(None));
     }
 
     #[test]
     fn a_switch_writes_the_value_it_is_turned_to() {
         let mut model = with_claude(ClaudeSettings::default());
-        assert_eq!(model.set_switch(CLAUDE_AUTO_RESUME, true), None);
-        let Some(SettingsChange::Write { write, .. }) = model.set_switch(CLAUDE_AUTO_RESUME, false)
+        assert_eq!(
+            model.set_switch(CLAUDE_AUTO_RESUME, true, &ClientPreferences::default()),
+            None
+        );
+        let Some(SettingsChange::Write { write, .. }) =
+            model.set_switch(CLAUDE_AUTO_RESUME, false, &ClientPreferences::default())
         else {
             panic!("expected a write");
         };
@@ -1927,9 +2297,9 @@ mod tests {
     fn choosing_claudes_default_model_unsets_the_setting() {
         let current = ClientPreferences::default();
         let mut unset = with_claude(ClaudeSettings::default());
-        assert_eq!(unset.choose(CLAUDE_MODEL, "default", current), None);
+        assert_eq!(unset.choose(CLAUDE_MODEL, "default", current.clone()), None);
         let Some(SettingsChange::Write { write, .. }) =
-            unset.choose(CLAUDE_MODEL, "sonnet", current)
+            unset.choose(CLAUDE_MODEL, "sonnet", current.clone())
         else {
             panic!("expected a write");
         };
@@ -1969,5 +2339,190 @@ mod tests {
             row_at(&not_found, CLAUDE_MODEL).control,
             RowControl::Note("None to choose from: Claude was not found or not asked".into())
         );
+    }
+
+    #[test]
+    fn terminal_rows_are_the_daemons_settings_and_this_apps_preferences() {
+        let model = SettingsModel::fixture_with_terminal(TerminalSettings {
+            shell: TerminalShell::WithArguments,
+            arguments: vec!["--login".into(), "-i".into()],
+            ..Default::default()
+        });
+        let page = page(&model, SectionId::Terminal, "");
+        let row = |key: &str| page.rows.iter().find(|row| row.key == key).unwrap();
+        assert_eq!(
+            row("terminal.program").control,
+            RowControl::Path(PathValue::Unset)
+        );
+        assert!(row("terminal.program").under && !row("terminal.shell").under);
+        assert!(matches!(
+            &row("terminal.arguments").control,
+            RowControl::Text(field) if field.value.as_deref() == Some("--login -i")
+        ));
+        let RowControl::Number(scrollback) = &row("terminal.maxScrollHistoryLines").control else {
+            panic!("the scrollback is a number");
+        };
+        assert_eq!(
+            (scrollback.value, scrollback.unit.as_str()),
+            (Some(10_000), "lines")
+        );
+        assert_eq!(scrollback.read("20,000"), Some(20_000));
+        assert_eq!(scrollback.read("999999999"), Some(100_000));
+        assert_eq!(scrollback.read("many"), None);
+        assert_eq!(row("terminal.maxScrollHistoryLines").scope, RowScope::User);
+        assert_eq!(row("terminal.fontSize").scope, RowScope::ClientPreference);
+        let headings: Vec<&str> = page.rows.iter().filter_map(|row| row.group).collect();
+        assert_eq!(
+            headings,
+            [
+                "Environment",
+                "Font",
+                "Behavior settings",
+                "Advanced settings"
+            ]
+        );
+        // A row that says nothing now is not there.
+        assert!(
+            !page
+                .rows
+                .iter()
+                .any(|row| row.key == "terminal.customLineHeight")
+        );
+    }
+
+    /// As Zed's: the program shows once one is to be chosen, its arguments
+    /// once they are to be given.
+    #[test]
+    fn a_shells_own_rows_show_under_it_as_it_is_chosen() {
+        let under = |shell| {
+            let model = SettingsModel::fixture_with_terminal(TerminalSettings {
+                shell,
+                ..Default::default()
+            });
+            let page = page(&model, SectionId::Terminal, "");
+            let under = page.rows.iter().filter(|row| row.under);
+            under.map(|row| row.title.clone()).collect::<Vec<_>>()
+        };
+        assert!(under(TerminalShell::System).is_empty());
+        assert_eq!(under(TerminalShell::Program), ["Program"]);
+        assert_eq!(
+            under(TerminalShell::WithArguments),
+            ["Program", "Arguments"]
+        );
+        let model = SettingsModel::fixture_with_terminal(Default::default());
+        let page = page(&model, SectionId::Terminal, "");
+        let RowControl::Menu(options) = &page.rows[0].control else {
+            panic!("the shell is chosen in a menu");
+        };
+        let labels: Vec<&str> = options.iter().map(|option| &*option.label).collect();
+        assert_eq!(labels, ["System", "Program", "With arguments"]);
+        assert!(options[0].selected);
+    }
+
+    /// Found though it does not show, by the row it would show under; and
+    /// one that shows stays while the daemon is gone, as every other does.
+    #[test]
+    fn a_shells_own_rows_are_found_and_do_not_come_and_go() {
+        let model = SettingsModel::fixture_with_terminal(Default::default());
+        let found = page(&model, SectionId::Terminal, "arguments");
+        assert!(found.rows.iter().any(|row| row.key == "terminal.shell"));
+        let mut model = SettingsModel::fixture_with_terminal(TerminalSettings {
+            shell: TerminalShell::Program,
+            ..Default::default()
+        });
+        model.set_status(ConnectionStatus::Disconnected(String::new()));
+        let page = page(&model, SectionId::Terminal, "");
+        let program = page.rows.iter().find(|row| row.key == "terminal.program");
+        assert!(program.is_some_and(|row| !row.enabled));
+    }
+
+    #[test]
+    fn a_section_lists_its_headings_while_it_is_expanded() {
+        let model = SettingsModel::fixture_with_terminal(Default::default());
+        let font = (SectionId::Terminal, Some("Font"));
+        let listed = |expanded: &[SectionId], query| {
+            let expanded = expanded.iter().copied().collect();
+            let sections = model.sections(font, &expanded, query);
+            sections
+                .into_iter()
+                .find(|item| item.id == SectionId::Terminal)
+                .unwrap()
+        };
+        let closed = listed(&[], "");
+        assert_eq!((closed.expanded, closed.groups.len()), (false, 0));
+        let open = listed(&[SectionId::Terminal], "");
+        assert!(open.expanded && !open.selected);
+        let selected = open.groups.iter().filter(|group| group.selected);
+        assert_eq!(
+            selected.map(|group| group.label).collect::<Vec<_>>(),
+            ["Font"]
+        );
+        let searched = listed(&[], "size");
+        assert_eq!((searched.expanded, searched.groups.len()), (true, 4));
+        // Every section has some, each over a setting of its own if any.
+        for section in SECTIONS {
+            assert!(!section.groups.is_empty(), "{}", section.label);
+            let mut over = section.groups.iter().filter_map(|(_, key)| *key);
+            assert!(over.all(|key| section.keys.contains(&key)));
+        }
+    }
+
+    #[test]
+    fn what_is_typed_becomes_the_settings_own_kind_of_value() {
+        let current = ClientPreferences::default();
+        let mut model = SettingsModel::fixture_with_terminal(TerminalSettings {
+            shell: TerminalShell::WithArguments,
+            ..Default::default()
+        });
+        assert_eq!(
+            model.type_value("terminal.maxScrollHistoryLines", "10000", &current),
+            None
+        );
+        assert_eq!(
+            model.type_value("terminal.maxScrollHistoryLines", "x", &current),
+            None
+        );
+        let (_, write) = write_of(
+            model
+                .type_value("terminal.arguments", " -l  -i ", &current)
+                .unwrap(),
+        );
+        assert_eq!(write.value, Some(serde_json::json!(["-l", "-i"])));
+        let changed = model.type_value("terminal.fontSize", "300", &current);
+        let Some(SettingsChange::Terminal(changed)) = changed else {
+            panic!("a preference of this app");
+        };
+        assert_eq!(changed.font_size, 72);
+        let changed = model.set_switch("terminal.ligatures", true, &current);
+        assert!(matches!(changed, Some(SettingsChange::Terminal(t)) if t.ligatures));
+        let changed = model.choose("terminal.bell", "system", current);
+        assert!(matches!(changed, Some(SettingsChange::Terminal(_))));
+    }
+
+    #[test]
+    fn a_variable_is_set_and_taken_out_with_the_rest_kept() {
+        let settings = || TerminalSettings {
+            env: [("A".to_owned(), "1".to_owned())].into(),
+            ..Default::default()
+        };
+        let key = "terminal.env";
+        let written = |name: &str, value: Option<&str>| {
+            let change =
+                SettingsModel::fixture_with_terminal(settings()).set_variable(key, name, value)?;
+            write_of(change).1.value
+        };
+        assert_eq!(
+            written("B", Some("2")),
+            Some(serde_json::json!({ "A": "1", "B": "2" }))
+        );
+        assert_eq!(written("A", None), Some(serde_json::json!({})));
+        for (name, value) in [
+            ("A", Some("1")),
+            ("B", None),
+            (" ", Some("x")),
+            ("A=B", Some("x")),
+        ] {
+            assert_eq!(written(name, value), None, "{name:?}");
+        }
     }
 }

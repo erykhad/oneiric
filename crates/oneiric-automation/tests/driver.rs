@@ -160,6 +160,7 @@ async fn a_fresh_frame_lists_what_was_painted(cx: &mut TestAppContext) {
             (selector::ARCHIVED_BUTTON, Role::Button),
             (selector::ADD_PROJECT_FOOTER_BUTTON, Role::Button),
             (selector::COMPOSER_INPUT, Role::MultilineTextInput),
+            (selector::DRAFT_RUNS, Role::Button),
             (selector::ATTACH_BUTTON, Role::Button),
             (selector::MENTION_BUTTON, Role::Button),
             (selector::COMMANDS_BUTTON, Role::Button),
@@ -205,6 +206,7 @@ async fn a_fresh_frame_shows_changes_made_since_the_last_paint(cx: &mut TestAppC
                 permission_mode: None,
                 worktree: None,
                 git: None,
+                terminal: None,
                 seed: None,
             };
             view.upsert_thread(&thread, window, cx);

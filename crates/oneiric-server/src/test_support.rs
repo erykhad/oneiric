@@ -211,11 +211,19 @@ pub struct TestDaemon {
     commands: Arc<dyn CommandLister>,
     /// Where the images clients paste are kept.
     images: tempfile::TempDir,
+    /// Threads' terminals: new ones after a restart, which find what the
+    /// last ones kept.
+    terminals: crate::Terminals,
     /// The settings for Claude its executor follows, once it has one.
     claude_config: Option<oneiric_provider_claude::ConfigFeed>,
     /// What reads GitHub; kept across restarts.
     github: crate::GithubServices,
     effects: Effects,
+}
+
+/// Terminals that keep what they show next to `config`'s settings.
+fn terminals(config: &tempfile::TempDir, settings: &Watched) -> crate::Terminals {
+    crate::Terminals::new(&config.path().join("state"), settings.subscribe())
 }
 
 struct Running {
@@ -300,6 +308,7 @@ impl TestDaemon {
                 now_ms: || FIXED_NOW_MS,
             },
         );
+        let terminals = terminals(&config, &settings);
         let mut daemon = Self {
             addr,
             running: Running::idle(),
@@ -315,6 +324,7 @@ impl TestDaemon {
             drafter: Arc::new(NoClaude),
             commands: Arc::new(NoClaude),
             images: tempfile::tempdir().expect("temporary directory"),
+            terminals,
             claude_config: None,
             github: github_services(FakeGh::not_installed()),
             effects: Effects::default(),
@@ -330,8 +340,10 @@ impl TestDaemon {
                 daemon.worktrees.path().to_owned(),
                 daemon.drafter.clone(),
                 Arc::clone(&daemon.github.gh),
+                daemon.terminals.clone(),
             ),
             Arc::clone(&daemon.effects),
+            daemon.terminals.clone(),
         );
         daemon
     }
@@ -469,6 +481,8 @@ impl TestDaemon {
 
     async fn run_again(&mut self, store: Store) {
         self.running.stop().await;
+        self.terminals.shut_down();
+        self.terminals = terminals(&self.config, &self.settings);
         let listener = TcpListener::bind(self.addr).await.expect("bind again");
         self.running = Running::serve(
             listener,
@@ -481,8 +495,10 @@ impl TestDaemon {
                 self.worktrees.path().to_owned(),
                 self.drafter.clone(),
                 Arc::clone(&self.github.gh),
+                self.terminals.clone(),
             ),
             Arc::clone(&self.effects),
+            self.terminals.clone(),
         );
     }
 }
@@ -497,6 +513,10 @@ impl Running {
         }
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each is a service of its own the daemon starts"
+    )]
     fn serve(
         listener: TcpListener,
         store: Store,
@@ -505,6 +525,7 @@ impl Running {
         github: crate::GithubServices,
         executor: crate::DaemonExecutor,
         effects: Effects,
+        terminals: crate::Terminals,
     ) -> Self {
         let clock = FixedClock(Timestamp::from_millis(FIXED_NOW_MS));
         let streaming = executor.streaming();
@@ -517,7 +538,7 @@ impl Running {
                 let _ = stopped.await;
             };
             let _ = crate::serve_until(
-                listener, served, settings, claude, github, streaming, shutdown,
+                listener, served, settings, claude, github, streaming, terminals, shutdown,
             )
             .await;
         });
@@ -552,5 +573,6 @@ fn github_services(gh: FakeGh) -> crate::GithubServices {
 impl Drop for TestDaemon {
     fn drop(&mut self) {
         self.running.task.abort();
+        self.terminals.shut_down();
     }
 }

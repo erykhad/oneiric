@@ -31,7 +31,10 @@ whoami.workspace = true
 oneiric-git.workspace = true
 oneiric-github.workspace = true
 oneiric-process.workspace = true
+oneiric-pty.workspace = true
 base64.workspace = true
+jsonc-parser.workspace = true
+serde.workspace = true
 dirs.workspace = true
 
 [features]
@@ -50,7 +53,6 @@ oneiric-server = { workspace = true, features = ["test-support"] }
 oneiric-client.workspace = true
 oneiric-store = { workspace = true, features = ["test-support"] }
 oneiric-core.workspace = true
-oneiric-process.workspace = true
 oneiric-update = { workspace = true, features = ["test-support"] }
 semver.workspace = true
 tempfile.workspace = true
