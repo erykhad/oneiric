@@ -30,6 +30,9 @@
 //! (`requires_user_interaction`) is denied at once with
 //! [`QUESTIONS_NOT_BUILT`] and reported as [`RunEvent::ToolDenied`].
 //!
+//! A request a subagent makes says so ([`ToolApproval::asked_by`]). One
+//! task is stopped alone with [`Run::stop_task`].
+//!
 //! What is worked out from `claude`'s messages lives in a [`Tracker`],
 //! which does no IO, so recordings can drive it line by line.
 
@@ -1122,6 +1125,22 @@ impl Run {
             .map(|_| ())
     }
 
+    /// Ask `claude` to stop its task `task_id` alone (`stop_task`): a
+    /// subagent, in the background or the foreground, or a background
+    /// command; its turn and its other tasks go on. The task ends as
+    /// `claude` then reports it ([`PieceKind::TaskEnded`], stopped), with
+    /// an approval it waited for withdrawn first; keep reading
+    /// [`Run::next_event`] for it. `claude` may go on by itself afterwards,
+    /// as after any background subagent's end.
+    ///
+    /// [`PieceKind::TaskEnded`]: crate::PieceKind::TaskEnded
+    pub async fn stop_task(&self, task_id: &str) -> Result<(), ControlError> {
+        self.session
+            .request(json!({"subtype": "stop_task", "task_id": task_id}))
+            .await
+            .map(|_| ())
+    }
+
     /// Whether the turn waits for a usage limit to reset (Claude's own
     /// wait, with auto-resume on).
     pub fn waiting_for_usage_limit(&self) -> bool {
@@ -1222,6 +1241,7 @@ mod tests {
     use super::*;
     use crate::message;
     use crate::replay::{self, Report, Step};
+    use crate::{PieceKind, TaskOutcome};
 
     const VERSION: &str = "2.1.352";
 
@@ -2509,6 +2529,140 @@ mod tests {
         run.interrupt().await.unwrap();
         let events = until_idle(&mut run).await;
         assert_eq!(ended(&events)[0].outcome, Outcome::Interrupted);
+        run.shutdown().await;
+    }
+
+    /// Run a recording that stops a task, stopping `task` once `when` says
+    /// so, as its host did; how `claude` answered, the events until idle,
+    /// and what the run wrote.
+    async fn stopping(
+        name: &str,
+        task: &str,
+        when: fn(&RunEvent) -> bool,
+    ) -> (Result<(), ControlError>, Vec<RunEvent>, Vec<Value>) {
+        let (transport, player) = replay::play_leniently(replay::load(VERSION, name, 0));
+        let mut run = Run::begin(Session::over(transport), PermissionMode::Default)
+            .await
+            .unwrap();
+        run.send("go").unwrap();
+        let mut events = Vec::new();
+        while let Some(event) = run.next_event().await {
+            let now = when(&event);
+            events.push(event);
+            if now {
+                break;
+            }
+        }
+        let stopped = run.stop_task(task).await;
+        events.extend(until_idle(&mut run).await);
+        run.shutdown().await;
+        (stopped, events, player.await.unwrap())
+    }
+
+    fn starts_a_task(event: &RunEvent) -> bool {
+        matches!(event, RunEvent::Transcript(piece)
+            if matches!(piece.kind, PieceKind::TaskStarted { .. }))
+    }
+
+    /// How the tasks in `events` ended, and where.
+    fn task_ends(events: &[RunEvent]) -> Vec<(usize, TaskOutcome)> {
+        events
+            .iter()
+            .enumerate()
+            .filter_map(|(at, event)| match event {
+                RunEvent::Transcript(piece) => match &piece.kind {
+                    PieceKind::TaskEnded { status, .. } => Some((at, *status)),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Any task stops alone, and its turn completes as it would have. A
+    /// background subagent stopped after the turn's `result` has `claude`
+    /// go on by itself ("noted") before it reports idle, so that is still
+    /// the same turn.
+    #[tokio::test]
+    async fn a_run_stops_one_task_and_its_turn_goes_on() {
+        for (name, task, reply) in [
+            ("stop-subagent", "00000000000000002", "done\n\nThe"),
+            ("stop-subagent-idle", "00000000000000002", "noted"),
+            (
+                "stop-subagent-foreground",
+                "00000000000000002",
+                "The subagent",
+            ),
+            ("stop-subagent-asking", "00000000000000002", "noted"),
+            ("stop-background-command", "by1css0cc", "noted"),
+        ] {
+            let when = if name == "stop-subagent-asking" {
+                |event: &RunEvent| matches!(event, RunEvent::ApprovalRequested(_))
+            } else {
+                starts_a_task
+            };
+            let (stopped, events, written) = stopping(name, task, when).await;
+            assert_eq!(stopped, Ok(()), "{name}");
+            let asked: Vec<_> = written
+                .iter()
+                .filter(|line| line["request"]["subtype"] == "stop_task")
+                .map(|line| line["request"].clone())
+                .collect();
+            assert_eq!(
+                asked,
+                [json!({"subtype": "stop_task", "task_id": task})],
+                "{name}"
+            );
+            let task_ends = task_ends(&events);
+            let [(task_end, TaskOutcome::Stopped)] = task_ends[..] else {
+                panic!("{name}: {task_ends:?}")
+            };
+            let ends = ended(&events);
+            assert_eq!(ends.len(), 1, "{name}");
+            assert_eq!(ends[0].outcome, Outcome::Completed, "{name}");
+            let said = ends[0].reply.as_deref().unwrap();
+            assert!(said.starts_with(reply), "{name}: {said}");
+            // What it waited for is withdrawn before it ends.
+            let withdrawn: Vec<_> = events
+                .iter()
+                .enumerate()
+                .filter(|(_, event)| matches!(event, RunEvent::ApprovalWithdrawn { .. }))
+                .map(|(at, _)| at < task_end)
+                .collect();
+            let expected: &[bool] = if name == "stop-subagent-asking" {
+                &[true]
+            } else {
+                &[]
+            };
+            assert_eq!(withdrawn, expected, "{name}");
+        }
+    }
+
+    /// Refused while its subagent waits for an approval, the task still
+    /// waits for the answer and ends as it would have.
+    #[tokio::test]
+    async fn a_task_claude_refuses_to_stop_goes_on() {
+        let steps = replay::load(VERSION, "subagent-approval-background", 0);
+        let (transport, _player) = replay::play_leniently(steps);
+        let mut run = Run::begin(Session::over(transport), PermissionMode::Default)
+            .await
+            .unwrap();
+        run.send("go").unwrap();
+        let asked = loop {
+            if let RunEvent::ApprovalRequested(approval) = run.next_event().await.unwrap() {
+                break approval;
+            }
+        };
+        let stopped = run.stop_task("00000000000000002").await;
+        assert!(
+            matches!(&stopped, Err(ControlError::Refused { subtype, .. }) if subtype == "stop_task"),
+            "{stopped:?}"
+        );
+        let answered = run.answer(&asked.request_id, ApprovalAnswer::Allow).await;
+        assert_eq!(answered, Ok(true));
+        let events = until_idle(&mut run).await;
+        let ends: Vec<_> = task_ends(&events).iter().map(|(_, how)| *how).collect();
+        assert_eq!(ends, [TaskOutcome::Completed]);
         run.shutdown().await;
     }
 

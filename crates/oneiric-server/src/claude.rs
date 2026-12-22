@@ -28,6 +28,11 @@
 //! `claude` to interrupt it (once `claude` has begun it), and the turn
 //! ends as `claude` reports it (its pending approvals cancelled with it).
 //!
+//! [`Effect::StopTask`] is routed the same way too: `claude` is asked to
+//! stop that one task, which ends as `claude` reports it, while the turn
+//! goes on. With no process running there is no task to stop, and one
+//! `claude` refuses to stop is logged and stays as it is.
+//!
 //! Auto-resume after a usage limit is Claude's own wait (ADR 0012): a
 //! thread's `claude` starts with `autoContinueAtUsageLimit` as the
 //! thread's choice says, else the user's setting, and is told again
@@ -121,6 +126,8 @@ enum Inbox {
     },
     /// Interrupt turn number `turn`, if it is the one running.
     Stop { turn: u64 },
+    /// Stop this task alone.
+    StopTask(String),
     /// The thread was deleted: stop the process, reporting nothing more.
     End,
     /// The thread's choice of auto-resume is now this (`None`: the
@@ -270,10 +277,14 @@ impl Executor for ClaudeExecutor {
                 Box::pin(async { None })
             }
             Effect::StopTurn { thread_id, turn } => self.stop_turn(*thread_id, *turn),
-            // Nothing asks for it yet, and a process cannot be asked: the
-            // task runs on, and the turn is left alone.
             Effect::StopTask { thread_id, task_id } => {
-                tracing::warn!(thread = %thread_id, %task_id, "stopping one task is not supported yet");
+                // To the process that runs it; with none, no task runs.
+                if let Some(SlotState::Live(inbox)) =
+                    self.inner.lock().get(thread_id).map(|slot| &slot.state)
+                {
+                    // Gone already, its tasks went with it.
+                    let _ = inbox.send(Inbox::StopTask(task_id.clone()));
+                }
                 Box::pin(async { None })
             }
             Effect::EndRun { thread_id } => self.end_run(*thread_id),
@@ -316,7 +327,11 @@ impl ClaudeExecutor {
                 }
                 // A turn was sent, so a turn comes back.
                 Err(mpsc::error::SendError(
-                    Inbox::Answer { .. } | Inbox::Stop { .. } | Inbox::End | Inbox::AutoResume(_),
+                    Inbox::Answer { .. }
+                    | Inbox::Stop { .. }
+                    | Inbox::StopTask(_)
+                    | Inbox::End
+                    | Inbox::AutoResume(_),
                 )) => {
                     return Box::pin(async { None });
                 }
@@ -618,6 +633,7 @@ impl Owner {
                             return self.end_current(TurnOutcome::Interrupted);
                         }
                         Some(Inbox::Stop { turn }) => self.stop_turn(&mut run, turn).await,
+                        Some(Inbox::StopTask(task_id)) => self.stop_task(&run, &task_id).await,
                         Some(Inbox::End) => {
                             tracing::info!(thread = %self.thread_id, "thread deleted; stopping claude");
                             self.inner.forget(self.thread_id, self.process);
@@ -754,6 +770,24 @@ impl Owner {
             }
             Err(_) => {
                 tracing::warn!(thread = %self.thread_id, "claude did not answer the interrupt")
+            }
+        }
+    }
+
+    /// Ask `claude` to stop task `task_id` alone, waiting at most
+    /// [`TURN_END_GRACE`] for it to take the request. Nothing is recorded
+    /// here: the task ends when `claude` says so, and one it refuses to
+    /// stop (it has just ended, say) stays as it is.
+    async fn stop_task(&self, run: &Run, task_id: &str) {
+        match tokio::time::timeout(TURN_END_GRACE, run.stop_task(task_id)).await {
+            Ok(Ok(())) => {
+                tracing::info!(thread = %self.thread_id, %task_id, "claude stopped the task")
+            }
+            Ok(Err(err)) => {
+                tracing::warn!(thread = %self.thread_id, %task_id, %err, "claude did not stop the task");
+            }
+            Err(_) => {
+                tracing::warn!(thread = %self.thread_id, %task_id, "claude did not answer the request to stop the task");
             }
         }
     }
@@ -1168,6 +1202,7 @@ fn request_kind(kind: AskKind) -> RequestKind {
 
 #[cfg(test)]
 mod tests {
+    use oneiric_core::{ApprovalOutcome, Entry, Task, TaskKind, TaskState, TaskStatus, ToolStatus};
     use oneiric_engine::{Change, EngineHandle};
     use oneiric_provider_claude::TurnUsage as ClaudeUsage;
     use oneiric_provider_claude::testing::{FakeClaude, Recorded};
@@ -1302,6 +1337,230 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), stopped)
             .await
             .unwrap();
+        engine.shutdown().await;
+    }
+
+    /// [`ClaudeExecutor`], keeping the context the engine gave its last
+    /// effect, so a test can run an effect no command asks for yet.
+    #[derive(Clone)]
+    struct Kept {
+        claude: ClaudeExecutor,
+        ctx: Arc<Mutex<Option<EffectContext>>>,
+    }
+
+    impl Executor for Kept {
+        fn run(&self, effect: &Effect, ctx: EffectContext) -> EffectFuture {
+            *self.ctx.lock().unwrap() = Some(ctx.clone());
+            self.claude.run(effect, ctx)
+        }
+    }
+
+    impl Kept {
+        async fn stop_task(&self, task_id: &str) -> Option<Command> {
+            let ctx = self.ctx.lock().unwrap().clone().unwrap();
+            let effect = Effect::StopTask {
+                thread_id: ThreadId::new(1),
+                task_id: task_id.into(),
+            };
+            self.claude.run(&effect, ctx).await
+        }
+    }
+
+    /// An engine whose thread 1 runs a turn on `recorded`.
+    async fn running(recorded: Recorded) -> (EngineHandle, Kept) {
+        let executor = Kept {
+            claude: ClaudeExecutor::new(FakeClaude::playing([recorded])),
+            ctx: Arc::default(),
+        };
+        let engine = oneiric_engine::spawn(
+            Store::open_in_memory().unwrap(),
+            FixedClock(Timestamp::from_millis(1)),
+            executor.clone(),
+        )
+        .unwrap();
+        let create = Command::CreateThread {
+            issue: None,
+            model: None,
+            title: "t".into(),
+            project_id: None,
+        };
+        engine.execute(create).await.unwrap();
+        let send = Command::SendMessage {
+            thread_id: ThreadId::new(1),
+            text: "go".into(),
+        };
+        engine.execute(send).await.unwrap();
+        (engine, executor)
+    }
+
+    /// Wait (up to 10 s) until thread 1 has one task, in `state`.
+    async fn until_task(engine: &EngineHandle, state: TaskState) -> Task {
+        let wait = async {
+            loop {
+                let mut tasks = engine.tasks(ThreadId::new(1)).await.unwrap().tasks;
+                assert!(tasks.len() <= 1, "{tasks:?}");
+                match tasks.pop() {
+                    Some(task) if task.state == state => return task,
+                    _ => tokio::time::sleep(Duration::from_millis(10)).await,
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), wait)
+            .await
+            .unwrap_or_else(|_| panic!("the task never was {state:?}"))
+    }
+
+    /// How the tool calls of `task`'s subagent stand, opened anew; it has
+    /// shown nothing after them.
+    async fn calls_in(engine: &EngineHandle, task: &Task) -> Vec<Option<ToolStatus>> {
+        let page = engine
+            .subagent(ThreadId::new(1), task.task_id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(page.entries.last(), Some(Entry::Tool { .. })),
+            "{page:?}"
+        );
+        page.entries
+            .iter()
+            .filter_map(|entry| match entry {
+                Entry::Tool { status, .. } => Some(*status),
+                _ => None,
+            })
+            .collect()
+    }
+
+    async fn thread_1(engine: &EngineHandle) -> oneiric_core::Thread {
+        let (_, mut stream) = engine.open_stream(Some(0), None).await.unwrap();
+        loop {
+            match stream.next().await.unwrap().unwrap() {
+                Change::Snapshot { mut threads, .. } => return threads.remove(0),
+                Change::ThreadUpserted { thread, .. } => return *thread,
+                _ => {}
+            }
+        }
+    }
+
+    /// Wait (up to 10 s) until thread 1 has a request to answer; its id.
+    async fn until_asked(engine: &EngineHandle) -> String {
+        let wait = async {
+            loop {
+                let turn = thread_1(engine).await.turn;
+                match turn.and_then(|turn| turn.approvals.first().cloned()) {
+                    Some(approval) => return approval.request.request_id,
+                    None => tokio::time::sleep(Duration::from_millis(10)).await,
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), wait)
+            .await
+            .unwrap()
+    }
+
+    /// Each kind of task stops alone: it ends as `claude` says, stopped,
+    /// and the thread's one turn completes.
+    #[tokio::test]
+    async fn stopping_a_task_ends_it_alone() {
+        for name in [
+            "stop-subagent",
+            "stop-subagent-idle",
+            "stop-subagent-foreground",
+            "stop-background-command",
+        ] {
+            let (engine, executor) = running(Recorded::new("2.1.352", name, 0)).await;
+            let task = until_task(&engine, TaskState::Running).await;
+            assert_eq!(executor.stop_task(&task.task_id).await, None, "{name}");
+            until_ended(&engine, 1).await;
+            until_task(&engine, TaskState::Ended(TaskStatus::Stopped)).await;
+            let thread = thread_1(&engine).await;
+            assert_eq!(
+                (thread.turns, thread.last_outcome),
+                (1, Some(TurnOutcome::Completed)),
+                "{name}"
+            );
+            if task.kind == TaskKind::Subagent {
+                assert_eq!(calls_in(&engine, &task).await, [Some(ToolStatus::Stopped)]);
+            }
+            engine.shutdown().await;
+        }
+    }
+
+    /// A subagent stopped while its approval waits: `claude` withdraws the
+    /// request, so nobody is asked any more, and then goes on by itself
+    /// before it reports idle, which is still the thread's one turn.
+    #[tokio::test]
+    async fn stopping_a_subagent_that_asks_cancels_what_it_asked() {
+        let recorded = Recorded::new("2.1.352", "stop-subagent-asking", 0);
+        let (engine, executor) = running(recorded).await;
+        until_asked(&engine).await;
+        let task = until_task(&engine, TaskState::Running).await;
+        executor.stop_task(&task.task_id).await;
+        until_task(&engine, TaskState::Ended(TaskStatus::Stopped)).await;
+        until_ended(&engine, 1).await;
+        assert_eq!(calls_in(&engine, &task).await, [Some(ToolStatus::Stopped)]);
+
+        let page = engine.transcript(ThreadId::new(1), None).await.unwrap();
+        let [turn] = &page.turns[..] else {
+            panic!("{page:?}")
+        };
+        let answers: Vec<_> = turn
+            .entries
+            .iter()
+            .filter_map(|entry| match entry {
+                Entry::Approval { outcome, .. } => Some(outcome.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(answers, [Some(ApprovalOutcome::Cancelled)]);
+        assert_eq!(
+            turn.entries.last(),
+            Some(&Entry::Text {
+                text: "noted".into()
+            })
+        );
+        engine.shutdown().await;
+    }
+
+    /// One `claude` refuses to stop is left as it is: what it asked still
+    /// waits, and once answered it ends as it would have, with the turn.
+    #[tokio::test]
+    async fn a_task_claude_refuses_to_stop_stays_as_it_is() {
+        // It stops no task, so the fake refuses to.
+        let recorded = Recorded::new("2.1.352", "subagent-approval-background", 0);
+        let (engine, executor) = running(recorded).await;
+        let request_id = until_asked(&engine).await;
+        let task = until_task(&engine, TaskState::Running).await;
+        executor.stop_task(&task.task_id).await;
+        // Handled after the stop, as what reaches the process is in order.
+        let allow = Command::ResolveApproval {
+            thread_id: ThreadId::new(1),
+            request_id,
+            decision: ApprovalDecision::Allow,
+        };
+        engine.execute(allow).await.unwrap();
+        until_ended(&engine, 1).await;
+        until_task(&engine, TaskState::Ended(TaskStatus::Completed)).await;
+        assert_eq!(
+            thread_1(&engine).await.last_outcome,
+            Some(TurnOutcome::Completed)
+        );
+        engine.shutdown().await;
+    }
+
+    /// With no process running for the thread there is no task to stop,
+    /// and none is started for it.
+    #[tokio::test]
+    async fn stopping_a_task_without_a_process_does_nothing() {
+        let (engine, executor) = running(Recorded::new("2.1.352", "plain-turn", 0)).await;
+        until_ended(&engine, 1).await;
+        let without = Kept {
+            claude: ClaudeExecutor::new(FakeClaude::playing([])),
+            ctx: Arc::clone(&executor.ctx),
+        };
+        assert_eq!(without.stop_task("a1").await, None);
+        assert!(without.claude.inner.lock().is_empty());
+        assert_eq!(thread_1(&engine).await.turns, 1);
         engine.shutdown().await;
     }
 

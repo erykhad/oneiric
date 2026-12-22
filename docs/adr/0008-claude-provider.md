@@ -238,3 +238,29 @@ worktree. Zed falls back to the home folder when a thread has no project
   `permission_suggestions` oneiric can word as one grant offers it, and
   the answer sends Claude its suggestions unchanged as
   `updatedPermissions`; accepting edits becomes the thread's own mode.
+- Stopping one task (2026-12-22): a subagent, in the background or the
+  foreground, or a background command is stopped alone with the
+  `stop_task` control request (`Run::stop_task`), routed to the thread's
+  process by `Effect::StopTask` as a stop is. The recordings
+  (`stop-subagent`, `-idle`, `-foreground`, `-asking`,
+  `stop-background-command`) show the same for each: `task_updated`
+  (`killed`), `task_notification` (`stopped`), then the success answer.
+  The task ends when Claude says so, not when it is asked: a refusal is
+  logged and the task stays as it is, and with no process there is no task
+  to stop. An approval the subagent waited for is withdrawn by Claude first
+  (`control_cancel_request`). The turn goes on. After a background
+  subagent stopped once the turn's `result` was in, Claude goes on by
+  itself, without reporting idle in between, so that is still the same
+  turn here; after a background command it does not go on. No recording
+  stops a workflow.
+- `perTaskStopAffordance` is not sent. It is how a host tells Claude that
+  it offers a stop per task (`sdk.d.ts` 0.3.352; no recording has it), and
+  Claude then leaves background subagents running when the turn is
+  interrupted. Stop on a thread stops everything it runs, as the user
+  decided, and `stop_task` works without it.
+- A background subagent can ask for an approval after the turn's `result`
+  (`subagent-approval-background`). Claude goes from `running` to
+  `requires_action` without reporting idle, so the turn still runs, as it
+  does for any background subagent, and the request waits in it like any
+  other. That is one more reason a turn ends at idle and not at its
+  `result`.

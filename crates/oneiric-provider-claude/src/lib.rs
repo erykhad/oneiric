@@ -28,7 +28,7 @@
 //!   `claude` writes into [`RunEvent`]s, the adapter's canonical events.
 //!   It holds each tool approval `claude` asks for, with the subagent
 //!   that asks ([`Asker`]), until [`Run::answer`] gives the user's answer;
-//!   it reports what each turn shows: its
+//!   it stops one task alone ([`Run::stop_task`]); and it reports what each turn shows: its
 //!   finished pieces ([`TranscriptPiece`]) and what streams meanwhile
 //!   ([`Streaming`]). A [`Launcher`] starts one: the user's own
 //!   `claude` ([`UsersClaude`]), or, behind `test-support`, a fake that
