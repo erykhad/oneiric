@@ -82,6 +82,14 @@ pub enum Effect {
     /// it (interrupted). If no process runs for the thread, nothing can be
     /// running the turn: it ends interrupted.
     StopTurn { thread_id: ThreadId, turn: u64 },
+    /// Stop the thread's task `task_id` alone: its turn, its queue and its
+    /// other tasks go on. The executor hands it to the effect that owns
+    /// the thread's provider process, and the task ends as the provider
+    /// reports it. With no process running, no task is either.
+    StopTask {
+        thread_id: ThreadId,
+        task_id: String,
+    },
     /// Give the thread's provider process the user's answer to its
     /// approval `request_id`, asked during turn `turn`. The executor routes
     /// it to the process that asked (as it routes a later turn's
@@ -197,10 +205,12 @@ impl Effect {
                 text: issue.named(),
             },
             // The daemon stopped before the request reached the process,
-            // so the process went with it, as above.
-            Self::StopTurn { thread_id, .. } => Command::EndInterruptedTurn {
-                thread_id: *thread_id,
-            },
+            // so the process went with it, as above, and a task with it.
+            Self::StopTurn { thread_id, .. } | Self::StopTask { thread_id, .. } => {
+                Command::EndInterruptedTurn {
+                    thread_id: *thread_id,
+                }
+            }
             // The process went with the daemon; the thread is gone, so
             // this is refused and changes nothing.
             Self::EndRun { thread_id } => Command::EndInterruptedTurn {
@@ -293,6 +303,11 @@ mod tests {
             turn: 1,
         };
         assert_eq!(stop.interrupted(), run.interrupted());
+        let stop_task = Effect::StopTask {
+            thread_id: ThreadId::new(2),
+            task_id: "k1".into(),
+        };
+        assert_eq!(stop_task.interrupted(), run.interrupted());
         let end = Effect::EndRun {
             thread_id: ThreadId::new(2),
         };

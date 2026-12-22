@@ -199,6 +199,12 @@ pub mod selector {
         format!("conversation-toggle-{turn}-{index}")
     }
 
+    /// The conversation row of the call that started subagent `task_id`,
+    /// which opens it in the subagents pane.
+    pub fn conversation_subagent(task_id: &str) -> String {
+        format!("conversation-subagent-{task_id}")
+    }
+
     /// A question's card, its options by number, and its buttons; a
     /// plan's card and its buttons; each by the request it answers.
     pub fn ask_card(request_id: &str) -> String {
@@ -250,6 +256,17 @@ pub mod selector {
     /// The open subagent's back button, and its conversation.
     pub const SUBAGENT_BACK: &str = "subagent-back";
     pub const SUBAGENT_CONVERSATION: &str = "subagent-conversation";
+
+    /// A running task's Stop button, on its row in the pane and in the
+    /// open subagent's header.
+    pub fn stop_task(task_id: &str) -> String {
+        format!("stop-task-{task_id}")
+    }
+
+    /// Which subagent asks an approval, by the request.
+    pub fn asker(request_id: &str) -> String {
+        format!("asker-{request_id}")
+    }
 
     /// The status bar's button that shows the Pull requests panel; the
     /// panel's list (virtualized), its refresh button; the open pull

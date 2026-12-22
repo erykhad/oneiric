@@ -26,8 +26,9 @@
 //!   folder ([`RunOptions`], resuming its provider session), set to the
 //!   supervised permission mode, taking user messages and turning what
 //!   `claude` writes into [`RunEvent`]s, the adapter's canonical events.
-//!   It holds each tool approval `claude` asks for until [`Run::answer`]
-//!   gives the user's answer, and reports what each turn shows: its
+//!   It holds each tool approval `claude` asks for, with the subagent
+//!   that asks ([`Asker`]), until [`Run::answer`] gives the user's answer;
+//!   it stops one task alone ([`Run::stop_task`]); and it reports what each turn shows: its
 //!   finished pieces ([`TranscriptPiece`]) and what streams meanwhile
 //!   ([`Streaming`]). A [`Launcher`] starts one: the user's own
 //!   `claude` ([`UsersClaude`]), or, behind `test-support`, a fake that
@@ -48,6 +49,7 @@
 //! files, never modifies the binary, and kills only the process tree it
 //! started (ADR 0008).
 
+mod asker;
 mod binary;
 mod commands;
 mod config;
@@ -69,6 +71,7 @@ mod transcript;
 mod transport;
 mod usage;
 
+pub use asker::Asker;
 pub use binary::{
     Claude, FindError, FoundBy, NEWEST_TESTED, OLDEST_TESTED, VersionError, VersionStatus,
 };
@@ -112,7 +115,7 @@ pub use status::{
     StatusSource, check_claude, monitor_status, platform_label,
 };
 pub use transcript::{
-    Change, Hunk, OUTPUT_LIMIT, PieceKind, Streaming, TaskOutcome, TestCounts, ToolEnd, ToolKind,
-    ToolOutcome, ToolUse, TranscriptPiece,
+    Change, Hunk, OUTPUT_LIMIT, PieceKind, Streaming, TaskKind, TaskOutcome, TestCounts, ToolEnd,
+    ToolKind, ToolOutcome, ToolUse, TranscriptPiece,
 };
 pub use usage::{PlanUsage, PlanWindow, WindowStatus};

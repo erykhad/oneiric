@@ -7,11 +7,12 @@ use gpui::{
     Window, div, prelude::FluentBuilder as _, px,
 };
 
-use super::{ActionButton, ClickHandler};
+use super::{ActionButton, Asker, ClickHandler};
 use crate::elements::{Accessible as _, Tag, selector};
 use crate::theme::{
     ActiveColors as _, Color, ControlSize, HEADING_WEIGHT, Radius, StyledTypography as _, TextSize,
 };
+use crate::view_model::asker::AskerLine;
 use crate::view_model::{AlwaysButton, ApprovalCard, Tone};
 
 /// What the card's buttons say, and its state.
@@ -28,16 +29,20 @@ const ASK_HEIGHT: Pixels = px(34.);
 const ANSWER_HEIGHT: Pixels = px(36.);
 const INSET: Pixels = px(12.);
 const BUTTONS_INSET: Pixels = px(6.);
+/// Over the line that says which subagent asks.
+const ASKER_TOP: Pixels = px(8.);
 
 /// One tool call waiting for the user: the tool and what it acts on, in
 /// monospace, with "Needs approval" in the warning tone; under a rule,
 /// what the agent says it does and the Deny button, the button that
 /// allows it always when the agent offers that (its rule named, its
-/// tooltip saying what it does), and Allow. While an answer is on its
-/// way, the buttons wait.
+/// tooltip saying what it does), and Allow. A subagent's says so over what
+/// it asks, which opens the subagent. While an answer is on its way, the
+/// buttons wait.
 #[derive(IntoElement)]
 pub struct Approval {
     card: ApprovalCard,
+    on_asker: Option<ClickHandler>,
     on_allow: Option<ClickHandler>,
     on_always: Option<ClickHandler>,
     on_deny: Option<ClickHandler>,
@@ -47,10 +52,20 @@ impl Approval {
     pub fn new(card: ApprovalCard) -> Self {
         Self {
             card,
+            on_asker: None,
             on_allow: None,
             on_always: None,
             on_deny: None,
         }
+    }
+
+    /// What a click on the line that says who asks does.
+    pub fn on_asker(
+        mut self,
+        handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_asker = Some(Box::new(handler));
+        self
     }
 
     pub fn on_always(
@@ -176,7 +191,26 @@ impl RenderOnce for Approval {
             .child(deny)
             .children(always)
             .child(allow);
-        let label = format!("{} wants to run {}", card.tool, card.subject);
+        let label = match &card.asker {
+            Some(asker) => format!(
+                "{} wants to run {}. {}",
+                card.tool,
+                card.subject,
+                asker.label()
+            ),
+            None => format!("{} wants to run {}", card.tool, card.subject),
+        };
+        let asker = card.asker.map(|line| {
+            let asker = Asker::new(selector::asker(&card.request_id), line);
+            div()
+                .pt(ASKER_TOP)
+                .px(INSET)
+                .flex()
+                .child(match self.on_asker {
+                    Some(open) => asker.on_open(open),
+                    None => asker,
+                })
+        });
         div()
             .flex_none()
             .flex()
@@ -184,6 +218,7 @@ impl RenderOnce for Approval {
             .rounded(Radius::Block.px())
             .border_1()
             .border_color(colors.border_variant)
+            .children(asker)
             .child(ask)
             .child(div().h(px(1.)).bg(colors.border_variant))
             .child(answer)
@@ -200,6 +235,7 @@ pub fn preview(_window: &mut Window, cx: &mut App) -> AnyElement {
     let card =
         |id: &str, tool: &str, subject: &str, detail: Option<&str>, answering| ApprovalCard {
             request_id: id.into(),
+            asker: None,
             tool: tool.into(),
             subject: subject.into(),
             detail: detail.map(Into::into),
@@ -212,6 +248,14 @@ pub fn preview(_window: &mut Window, cx: &mut App) -> AnyElement {
             label,
             rule: rule.map(Into::into),
             tooltip: tooltip.into(),
+        }),
+        ..card
+    };
+    let asked = |card: ApprovalCard, name: &str, about: Option<&str>, opens| ApprovalCard {
+        asker: Some(AskerLine {
+            name: name.into(),
+            about: about.map(Into::into),
+            opens,
         }),
         ..card
     };
@@ -277,6 +321,39 @@ pub fn preview(_window: &mut Window, cx: &mut App) -> AnyElement {
             ),
         ),
         (
+            "A subagent asks: the line opens it",
+            asked(
+                card(
+                    "g",
+                    "Bash",
+                    "rg --files src/server/routes",
+                    Some("List the route files"),
+                    false,
+                ),
+                "Explore subagent",
+                Some("Audit routes/reports"),
+                Some("reports".to_owned()),
+            ),
+        ),
+        (
+            "A workflow's agent asks",
+            asked(
+                card("h", "Write", "hello.txt", None, false),
+                "blue",
+                Some("red-blue workflow"),
+                None,
+            ),
+        ),
+        (
+            "A subagent nothing more is known of asks",
+            asked(
+                card("i", "Bash", "ls", Some("List the folder"), false),
+                "A subagent",
+                None,
+                None,
+            ),
+        ),
+        (
             "Answered: the buttons wait",
             card(
                 "d",
@@ -292,7 +369,8 @@ pub fn preview(_window: &mut Window, cx: &mut App) -> AnyElement {
     let mut sheet = div()
         .size_full()
         .flex()
-        .flex_col()
+        .flex_wrap()
+        .content_start()
         .gap_6()
         .p_5()
         .bg(background)
@@ -300,7 +378,7 @@ pub fn preview(_window: &mut Window, cx: &mut App) -> AnyElement {
     for (name, card) in cases {
         sheet = sheet.child(
             div()
-                .w(px(640.))
+                .w(px(600.))
                 .flex()
                 .flex_col()
                 .gap_2()
@@ -310,7 +388,7 @@ pub fn preview(_window: &mut Window, cx: &mut App) -> AnyElement {
                         .font_weight(HEADING_WEIGHT)
                         .child(name),
                 )
-                .child(Approval::new(card)),
+                .child(Approval::new(card).on_asker(|_, _, _| {})),
         );
     }
     sheet.into_any_element()

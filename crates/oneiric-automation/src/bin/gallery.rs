@@ -25,7 +25,7 @@
 //!             conversation-streaming-text, conversation-edits, conversation-done,
 //!             composer-mentions, composer-commands,
 //!             conversation-background-running, conversation-tools,
-//!             conversation-approval, conversation-denied, conversation-queue,
+//!             conversation-agents, conversation-approval, conversation-denied, conversation-queue,
 //!             conversation-limit-wait, conversation-limited, conversation-error,
 //!             conversation-retried, conversation-interrupted, conversation-background,
 //!             conversation-offline, conversation-ask-single, conversation-ask-multi,
@@ -33,6 +33,7 @@
 //!             conversation-plan-approved, conversation-plan-feedback, conversation-always-edit,
 //!             conversation-always-allowed, conversation-jump,
 //!             subagents-list, subagent-open, subagent-running, subagents-empty,
+//!             subagent-row-stop, subagent-row-stopping, subagent-stopping, approval-subagent,
 //!             changes-list, changes-tree, changes-base, changes-clean, changes-not-a-repository, changes-many,
 //!             changes-git-running, changes-git-failed,
 //!             history-commits, history-empty, history-many,
@@ -48,7 +49,10 @@
 //! (`WorkspaceModel::fixture_conversation`), `conversation-jump` the
 //! history scrolled up to its top, with "Jump to latest"; the `subagents-*` and
 //! `subagent-*` components are its subagents pane, as boards 22 to 24
-//! draw it (`WorkspaceModel::fixture_subagents`); the `changes-*` ones its
+//! draw it (`WorkspaceModel::fixture_subagents`), `subagent-row-stop` with
+//! the pointer over a running one's row, and `approval-subagent` what one
+//! asks for;
+//! the `changes-*` ones its
 //! review pane's Changes tab over a git status
 //! (`WorkspaceModel::fixture_changes`); the `history-*` ones its History
 //! tab over the thread's commits (`WorkspaceModel::fixture_history`); the
@@ -68,10 +72,11 @@
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Bounds, Context, TitlebarOptions, Window, WindowBounds, WindowOptions, px,
-    size,
+    AnyElement, App, Bounds, Context, Entity, TitlebarOptions, Window, WindowBounds, WindowOptions,
+    px, size,
 };
 use gpui_component::Root;
+use oneiric_automation::driver;
 use oneiric_protocol::settings::{LogLevel, SettingOverride};
 use oneiric_protocol::start::{WireIssueRef, WireStartKind, WireStartPoint};
 use oneiric_protocol::usage::WireUsageStatus;
@@ -80,6 +85,7 @@ use oneiric_protocol::{
     WireSetupStepState, WireThread, WireThreadStatus, WireWorktreeSetup, WireWorktreeStatus,
 };
 use oneiric_ui::clock::unix_now_ms;
+use oneiric_ui::elements::{frame_root, selector};
 use oneiric_ui::view_model::settings::{
     ClientPreferences, SETTINGS_CHANGED, SectionId, SettingsChange, SettingsModel,
 };
@@ -114,7 +120,7 @@ const COMPONENTS: &str = "workspace, workspace-empty, first-run, project-without
                           conversation-empty, conversation-history, conversation-streaming, \
                           conversation-streaming-text, conversation-edits, conversation-done, \
                           composer-mentions, composer-commands, conversation-background-running, \
-                          conversation-tools, conversation-approval, \
+                          conversation-tools, conversation-agents, conversation-approval, \
                           conversation-denied, conversation-queue, conversation-limit-wait, \
                           conversation-limited, conversation-error, conversation-retried, \
                           conversation-interrupted, \
@@ -123,6 +129,7 @@ const COMPONENTS: &str = "workspace, workspace-empty, first-run, project-without
                           conversation-plan-approved, conversation-plan-feedback, \
                           conversation-always-edit, conversation-always-allowed, conversation-jump, \
                           subagents-list, subagent-open, subagent-running, subagents-empty, \
+                          subagent-row-stop, subagent-row-stopping, subagent-stopping, approval-subagent, \
                           changes-list, changes-tree, changes-base, changes-clean, changes-not-a-repository, changes-many, \
                           changes-git-running, changes-git-failed, \
                           history-commits, history-empty, history-many, \
@@ -210,6 +217,9 @@ enum Component {
     Suggesting(Box<WorkspaceModel>, &'static str),
     /// The workspace over a model, its conversation scrolled to the top.
     ScrolledUp(Box<WorkspaceModel>),
+    /// The workspace over a model, the pointer over the element with a
+    /// selector, so what its row shows on hover does.
+    Pointing(Box<WorkspaceModel>, String),
     /// The settings window over a model, with text in its search box, on
     /// a section (`None`: the one it opens on).
     Settings(Box<SettingsModel>, &'static str, Option<SectionId>),
@@ -280,6 +290,8 @@ fn component(name: &str) -> Option<Component> {
         )),
         "conversation-jump" => WorkspaceModel::fixture_conversation("conversation-history")
             .map(|model| Component::ScrolledUp(Box::new(model))),
+        "subagent-row-stop" => WorkspaceModel::fixture_subagents("subagents-list")
+            .map(|model| Component::Pointing(Box::new(model), selector::subagent("reports"))),
         "draft-checkout" | "draft-worktree" | "draft-issues" | "draft-bases" | "draft-no-git" => {
             draft(name).map(|(model, list)| Component::Draft(Box::new(model), list))
         }
@@ -300,6 +312,15 @@ fn component(name: &str) -> Option<Component> {
             Target::Thread(ThreadId::new(3)),
         )),
         _ => fixture(name).map(|(model, text)| Component::Workspace(Box::new(model), text)),
+    }
+}
+
+/// The window root around a workspace whose elements the driver finds.
+struct Tracked(Entity<WorkspaceView>);
+
+impl Render for Tracked {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        frame_root(cx).size_full().child(self.0.clone())
     }
 }
 
@@ -1018,6 +1039,7 @@ fn main() {
                 | Component::Deleting(..)
                 | Component::Palette(..)
                 | Component::Draft(..)
+                | Component::Pointing(..)
                 | Component::Suggesting(..)
                 | Component::ScrolledUp(..) => size(px(1200.0), px(720.0)),
                 // Tall enough for its settings and both lists.
@@ -1050,7 +1072,22 @@ fn main() {
                             | Component::Suggesting(..)
                     );
                     if let Some(path) = out {
-                        if settle {
+                        if let Component::Pointing(_, selector) = &component {
+                            let selector = selector.clone();
+                            let handle = window.window_handle();
+                            window
+                                .spawn(cx, async move |cx| {
+                                    cx.background_executor().timer(DIALOG_SETTLE).await;
+                                    if let Err(err) = point_at(&selector, handle, cx).await {
+                                        exit_with(&err);
+                                    }
+                                    let _ = cx.update(|window, _| {
+                                        schedule_capture(window, path);
+                                        window.refresh();
+                                    });
+                                })
+                                .detach();
+                        } else if settle {
                             window
                                 .spawn(cx, async move |cx| {
                                     cx.background_executor().timer(DIALOG_SETTLE).await;
@@ -1083,6 +1120,13 @@ fn main() {
                                 }
                                 view
                             });
+                            cx.new(|cx| Root::new(view, window, cx))
+                        }
+                        Component::Pointing(model, _) => {
+                            // Before the first frame, so it records it.
+                            oneiric_automation::registry::install();
+                            let view = cx.new(|cx| WorkspaceView::new(*model, window, cx));
+                            let view = cx.new(|_| Tracked(view));
                             cx.new(|cx| Root::new(view, window, cx))
                         }
                         Component::ScrolledUp(model) => {
@@ -1183,6 +1227,17 @@ fn main() {
             .detach_and_log_err(cx);
             cx.activate(true);
         });
+}
+
+/// Move the pointer to the element with `selector`.
+async fn point_at(
+    selector: &str,
+    window: gpui::AnyWindowHandle,
+    cx: &mut gpui::AsyncApp,
+) -> Result<(), String> {
+    let frame = driver::fresh_frame(window, cx).await?;
+    let (_, gesture) = driver::hover(&frame, selector)?;
+    driver::perform(gesture, window, cx).await
 }
 
 /// How long a dialog takes to slide in, and then some.

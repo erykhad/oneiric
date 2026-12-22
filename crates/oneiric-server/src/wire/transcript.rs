@@ -3,8 +3,8 @@
 //! thread's tasks as [`WireTask`]s, and a subagent's conversation.
 
 use oneiric_core::{
-    ApprovalOutcome, Entry, Task, TaskState, TaskStatus, ToolKind, ToolStatus, TurnEnding,
-    TurnOutcome, TurnTranscript,
+    ApprovalOutcome, Entry, Task, TaskKind, TaskState, TaskStatus, ToolKind, ToolStatus,
+    TurnEnding, TurnOutcome, TurnTranscript,
 };
 use oneiric_engine::{
     SubagentPage, TaskChange, TaskList, TranscriptChange, TranscriptPage, TurnHeader,
@@ -89,7 +89,7 @@ pub(crate) fn task_change(change: &TaskChange) -> ServerMessage {
         } => ServerMessage::TaskChanged {
             thread_id: super::thread_id_to_wire(*thread_id),
             seq: *seq,
-            task: self::task(task),
+            task: Box::new(self::task(task)),
         },
         TaskChange::Entry {
             thread_id,
@@ -125,13 +125,19 @@ fn task(task: &Task) -> WireTask {
     });
     WireTask {
         task_id: task.task_id.clone(),
-        kind: if task.agent {
-            WireTaskKind::Subagent
-        } else {
-            WireTaskKind::Command
+        kind: match &task.kind {
+            TaskKind::Subagent => WireTaskKind::Subagent,
+            TaskKind::Command => WireTaskKind::Command,
+            TaskKind::Workflow { .. } => WireTaskKind::Workflow,
         },
+        workflow_name: match &task.kind {
+            TaskKind::Workflow { name } => name.clone(),
+            TaskKind::Subagent | TaskKind::Command => None,
+        },
+        tool_call: task.tool_id.clone(),
         description: task.description.clone(),
         agent_type: task.agent_type.clone(),
+        model: task.model.as_deref().map(super::composer::model_label),
         background: task.background,
         turn: task.turn,
         status,
@@ -284,6 +290,7 @@ fn entry(entry: &Entry) -> WireEntry {
             tool: request.tool.clone(),
             subject: request.subject.clone(),
             tool_call: request.tool_call.clone(),
+            asked_by: request.asked_by.as_ref().map(super::asker),
             request: super::request_kind(&request.kind),
             outcome: outcome.as_ref().map(|outcome| match outcome {
                 ApprovalOutcome::Allowed => WireApprovalOutcome::Allowed,
@@ -337,6 +344,75 @@ mod tests {
             usage: None,
         };
         self::ending(&ending, stop_requested).outcome
+    }
+
+    /// The entry says which subagent asked, as the row does.
+    #[test]
+    fn an_approval_says_which_subagent_asked() {
+        let asked_by = oneiric_core::Asker {
+            agent_id: "a1".into(),
+            agent_type: Some("general-purpose".into()),
+            description: Some("Audit routes".into()),
+            workflow: Some("red-blue".into()),
+        };
+        let request = oneiric_core::ApprovalRequest {
+            request_id: "r1".into(),
+            tool: "Write".into(),
+            subject: "hello.txt".into(),
+            description: None,
+            tool_call: None,
+            asked_by: Some(asked_by),
+            kind: oneiric_core::RequestKind::Tool,
+            always: None,
+        };
+        let sent = entry(&Entry::Approval {
+            request,
+            outcome: None,
+        });
+        let json = r#"{"kind":"approval","request_id":"r1","tool":"Write","subject":"hello.txt","asked_by":{"agent_id":"a1","agent_type":"general-purpose","description":"Audit routes","workflow":"red-blue"}}"#;
+        assert_eq!(serde_json::to_string(&sent).unwrap(), json);
+    }
+
+    /// A task keeps its kind on the wire, with a workflow's name and a
+    /// subagent's model.
+    #[test]
+    fn a_task_says_what_it_is() {
+        let sent = |kind: TaskKind, model: Option<&str>| {
+            let task = self::task(&Task {
+                task_id: "k1".into(),
+                tool_id: None,
+                turn: 1,
+                description: "Run".into(),
+                kind,
+                background: true,
+                agent_type: None,
+                model: model.map(str::to_owned),
+                prompt: None,
+                started_at: None,
+                state: TaskState::Running,
+                ended_at: None,
+                duration_ms: None,
+                tokens: None,
+                tool_uses: 0,
+                last_tool: None,
+            });
+            (task.kind, task.workflow_name, task.model)
+        };
+        assert_eq!(
+            sent(TaskKind::Subagent, Some("claude-haiku-5-5")),
+            (WireTaskKind::Subagent, None, Some("Haiku 5.5".into()))
+        );
+        assert_eq!(
+            sent(TaskKind::Command, None),
+            (WireTaskKind::Command, None, None)
+        );
+        let workflow = TaskKind::Workflow {
+            name: Some("red-blue".into()),
+        };
+        assert_eq!(
+            sent(workflow, None),
+            (WireTaskKind::Workflow, Some("red-blue".into()), None)
+        );
     }
 
     #[test]

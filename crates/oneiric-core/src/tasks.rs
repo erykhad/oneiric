@@ -1,5 +1,5 @@
-//! A thread's tasks (ADR 0011): the subagents and background commands
-//! its turns started, each with how it stands, folded from the thread's
+//! A thread's tasks (ADR 0011): the subagents, background commands and
+//! workflows its turns started, each with how it stands, folded from the thread's
 //! events for a client's subagents pane.
 //!
 //! A task's start and end are transcript items (`TaskStarted`,
@@ -10,7 +10,7 @@
 //! after a restart, or a turn that failed or that the daemon interrupted)
 //! is [`TaskState::Lost`], until an end for it comes after all.
 
-use crate::{Event, ItemKind, TaskStatus, Timestamp, ToolKind, TurnOutcome};
+use crate::{Event, ItemKind, TaskKind, TaskStatus, Timestamp, ToolKind, TurnOutcome};
 
 /// One task a thread's turn started.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,12 +24,14 @@ pub struct Task {
     pub turn: u64,
     /// What it does, in the provider's words.
     pub description: String,
-    /// A subagent (`true`) or a command.
-    pub agent: bool,
+    pub kind: TaskKind,
     /// It runs in the background: its turn may end before it does.
     pub background: bool,
     /// A subagent's type (`general-purpose`).
     pub agent_type: Option<String>,
+    /// The model a subagent runs, as the provider names it, once one of
+    /// its pieces said.
+    pub model: Option<String>,
     /// What the subagent was asked.
     pub prompt: Option<String>,
     pub started_at: Option<Timestamp>,
@@ -107,9 +109,10 @@ impl ThreadTasks {
                         tool_id: started.tool_id.clone(),
                         turn: *turn,
                         description: started.description.clone(),
-                        agent: started.agent,
+                        kind: started.kind.clone(),
                         background: started.background,
                         agent_type: started.agent_type.clone(),
+                        model: None,
                         prompt: started.prompt.clone(),
                         started_at: started.started_at,
                         state: TaskState::Running,
@@ -132,7 +135,7 @@ impl ThreadTasks {
                     task.tokens = ended.tokens;
                     vec![index]
                 }
-                (Some(parent), ItemKind::ToolCall(call)) => {
+                (Some(parent), kind) => {
                     let Some(index) = self
                         .tasks
                         .iter()
@@ -141,13 +144,21 @@ impl ThreadTasks {
                         return Vec::new();
                     };
                     let task = &mut self.tasks[index];
-                    task.tool_uses = task.tool_uses.saturating_add(1);
-                    task.last_tool = Some(ToolUse {
-                        tool: call.tool.clone(),
-                        kind: call.kind,
-                        target: call.target.clone(),
-                    });
-                    vec![index]
+                    let mut changed = false;
+                    if item.model.is_some() && item.model != task.model {
+                        task.model.clone_from(&item.model);
+                        changed = true;
+                    }
+                    if let ItemKind::ToolCall(call) = kind {
+                        task.tool_uses = task.tool_uses.saturating_add(1);
+                        task.last_tool = Some(ToolUse {
+                            tool: call.tool.clone(),
+                            kind: call.kind,
+                            target: call.target.clone(),
+                        });
+                        changed = true;
+                    }
+                    if changed { vec![index] } else { Vec::new() }
                 }
                 _ => Vec::new(),
             },
@@ -195,7 +206,7 @@ impl ThreadTasks {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{TaskEnded, TaskStarted, ThreadId, ToolCall, TranscriptItem};
+    use crate::{TaskEnded, TaskKind, TaskStarted, ThreadId, ToolCall, TranscriptItem};
 
     const THREAD: ThreadId = ThreadId::new(1);
 
@@ -205,6 +216,7 @@ mod tests {
             turn,
             item: TranscriptItem {
                 parent: parent.map(str::to_owned),
+                model: None,
                 kind,
             },
         }
@@ -218,7 +230,11 @@ mod tests {
                 task_id: task_id.into(),
                 tool_id: Some(tool_id.into()),
                 description: "Audit routes/export".into(),
-                agent,
+                kind: if agent {
+                    TaskKind::Subagent
+                } else {
+                    TaskKind::Command
+                },
                 background,
                 agent_type: agent.then(|| "general-purpose".into()),
                 prompt: None,
@@ -267,6 +283,59 @@ mod tests {
             usage: None,
             ended_at: Timestamp::from_millis(20_000),
         }
+    }
+
+    /// Any of a subagent's pieces may be the first to say its model, and
+    /// one that says nothing new changes nothing.
+    #[test]
+    fn a_subagents_model_is_the_one_its_pieces_name() {
+        let said = |model: Option<&str>| Event::TranscriptRecorded {
+            thread_id: THREAD,
+            turn: 1,
+            item: TranscriptItem {
+                parent: Some("t1".into()),
+                model: model.map(str::to_owned),
+                kind: ItemKind::Text { text: "2".into() },
+            },
+        };
+        let mut tasks = ThreadTasks::default();
+        tasks.apply(&started("k1", "t1", true, false));
+        assert!(tasks.apply(&said(None)).is_empty());
+        assert_eq!(tasks.get("k1").unwrap().model, None);
+        assert_eq!(tasks.apply(&said(Some("claude-haiku-5-5"))), [0]);
+        assert!(tasks.apply(&said(Some("claude-haiku-5-5"))).is_empty());
+        assert!(tasks.apply(&said(None)).is_empty());
+        let task = tasks.get("k1").unwrap();
+        assert_eq!(task.model.as_deref(), Some("claude-haiku-5-5"));
+        assert_eq!(task.tool_uses, 0);
+    }
+
+    #[test]
+    fn a_workflow_is_a_task_of_its_own_kind() {
+        let kind = TaskKind::Workflow {
+            name: Some("red-blue".into()),
+        };
+        let mut tasks = ThreadTasks::default();
+        tasks.apply(&recorded(
+            1,
+            None,
+            ItemKind::TaskStarted(TaskStarted {
+                task_id: "w1".into(),
+                tool_id: Some("t1".into()),
+                description: "Run two agents".into(),
+                kind: kind.clone(),
+                background: true,
+                agent_type: None,
+                prompt: None,
+                started_at: None,
+            }),
+        ));
+        assert_eq!(tasks.get("w1").unwrap().kind, kind);
+        assert_eq!(tasks.apply(&ended("w1", TaskStatus::Completed)), [0]);
+        assert_eq!(
+            tasks.get("w1").unwrap().state,
+            TaskState::Ended(TaskStatus::Completed)
+        );
     }
 
     #[test]

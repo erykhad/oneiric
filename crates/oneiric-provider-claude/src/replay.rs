@@ -286,11 +286,18 @@ fn same_kind(line: &Value, expected: &Value) -> bool {
 }
 
 /// Answer a request of the session's that the recording does not have
-/// (`set_permission_mode`, an interrupt after the end): a success.
+/// (`set_permission_mode`, an interrupt after the end): a success, but
+/// for `stop_task`, which is refused, since the recording's task goes on.
 fn answer_unrecorded(claude: &Transport, line: &Value) {
     if line["type"] == "control_request" {
-        let answer = serde_json::json!({"type": "control_response", "response": {
-            "subtype": "success", "request_id": line["request_id"], "response": {}}});
+        let request_id = &line["request_id"];
+        let response = if line["request"]["subtype"] == "stop_task" {
+            serde_json::json!({"subtype": "error", "request_id": request_id,
+                               "error": "the recording stops no task"})
+        } else {
+            serde_json::json!({"subtype": "success", "request_id": request_id, "response": {}})
+        };
+        let answer = serde_json::json!({"type": "control_response", "response": response});
         let _ = claude.outgoing.send(answer.to_string());
     }
 }

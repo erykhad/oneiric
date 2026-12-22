@@ -24,6 +24,7 @@ pub use workspace::{
 };
 pub use workspace::{CommitBoxState, CommitDraft, GitClick, GitGuard, GuardAnswer};
 
+pub mod asker;
 pub mod auto_resume;
 pub mod cards;
 pub mod changes;

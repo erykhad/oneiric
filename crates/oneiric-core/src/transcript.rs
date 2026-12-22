@@ -20,13 +20,21 @@ pub struct TranscriptItem {
     /// The tool call (a subagent) this belongs to, or `None` for the
     /// thread's own conversation.
     pub parent: Option<String>,
+    /// The model that wrote it, as the provider names it, if it is a
+    /// subagent's and the provider says: a task's start does not name one,
+    /// so the first piece that does tells the task's ([`crate::Task`]).
+    pub model: Option<String>,
     pub kind: ItemKind,
 }
 
 impl TranscriptItem {
     /// A piece of the thread's own conversation.
     pub fn main(kind: ItemKind) -> Self {
-        Self { parent: None, kind }
+        Self {
+            parent: None,
+            model: None,
+            kind,
+        }
     }
 
     /// The item as committed at `now`: a tool call, and a task's start or
@@ -65,7 +73,7 @@ pub enum ItemKind {
     ToolCall(ToolCall),
     /// A tool call's result.
     ToolResult(ToolResult),
-    /// A task (a subagent, or a command) started; it may run on after
+    /// A task (a subagent, a command or a workflow) started; it may run on after
     /// the turn, in the background.
     TaskStarted(TaskStarted),
     /// A task ended.
@@ -192,8 +200,7 @@ pub struct TaskStarted {
     pub tool_id: Option<String>,
     /// What it does, in the provider's words.
     pub description: String,
-    /// A subagent (`true`) or a command.
-    pub agent: bool,
+    pub kind: TaskKind,
     /// It runs in the background: the turn may end before it does.
     pub background: bool,
     /// A subagent's type (`general-purpose`), if the provider says.
@@ -203,6 +210,18 @@ pub struct TaskStarted {
     /// When it was committed: stamped by `decide`, so the executor leaves
     /// it out. `None` in logs from before tasks were timed.
     pub started_at: Option<Timestamp>,
+}
+
+/// What a task is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TaskKind {
+    /// A subagent: it has a conversation of its own.
+    Subagent,
+    /// A command.
+    Command,
+    /// A script that starts agents of its own (Claude's workflows), by
+    /// its name, if it has one. Its agents are no tasks of the thread's.
+    Workflow { name: Option<String> },
 }
 
 /// A task that ended.
@@ -839,6 +858,7 @@ mod tests {
     #[test]
     fn an_approval_and_its_answer_are_one_entry() {
         let request = ApprovalRequest {
+            asked_by: None,
             request_id: "r1".into(),
             tool: "Bash".into(),
             subject: "pnpm add ioredis".into(),
@@ -904,7 +924,7 @@ mod tests {
             task_id: "k1".into(),
             tool_id: Some("t1".into()),
             description: "Count project files".into(),
-            agent: true,
+            kind: TaskKind::Subagent,
             background: true,
             agent_type: None,
             prompt: None,
@@ -998,7 +1018,7 @@ mod tests {
                     task_id: "k2".into(),
                     tool_id: None,
                     description: "Count".into(),
-                    agent: true,
+                    kind: TaskKind::Subagent,
                     background: false,
                     agent_type: None,
                     prompt: None,
@@ -1028,6 +1048,7 @@ mod tests {
                 thread_id: THREAD,
                 turn: 1,
                 item: TranscriptItem {
+                    model: None,
                     parent: Some("t1".into()),
                     kind: ItemKind::Text {
                         text: "inner".into(),
@@ -1043,6 +1064,7 @@ mod tests {
             thread_id: THREAD,
             turn,
             item: TranscriptItem {
+                model: None,
                 parent: Some("t1".into()),
                 kind,
             },

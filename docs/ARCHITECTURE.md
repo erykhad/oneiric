@@ -325,6 +325,13 @@ stopping after it went idle), nothing can be running the turn, so the
 effect's result ends it interrupted. Approvals still pending when it ends are
 cancelled with it, as at any turn's end.
 
+**Stopping one task.** A client's `stop_task` commits `Effect::StopTask` and no
+event. It is routed the same way, and the owner sends `claude` `stop_task` for that task alone. Nothing is recorded
+for the request: the task ends when `claude` reports it stopped, an
+approval it waited for is withdrawn first, and the turn and the other tasks
+go on. A refusal is logged and the task stays as it is; with no process for
+the thread there is no task to stop.
+
 **The queue** (after Zed's agent panel, `acp_thread::MessageQueue`). A
 message sent while a turn runs is committed as `MessageQueued` and waits in
 the thread's queue, which is core state built from the log (so it survives
@@ -380,8 +387,12 @@ anything until its plan is approved (see "Questions and plans" below):
 1. The adapter reports `RunEvent::ApprovalRequested` with what a person
    is shown: the tool (`display_name`), its subject (the input's
    `command`, `file_path`, `notebook_path`, `path`, `url`, `query` or
-   `pattern`, else the input as JSON) and Claude's `description`. The
-   `Run` keeps the request's input and does not answer.
+   `pattern`, else the input as JSON) and Claude's `description`, and,
+   when a subagent asks, which (`asked_by`: its type and task, or a
+   workflow's agent's label and the workflow's name; an id alone when
+   Claude has not said who that is). The `Run` keeps the request's input
+   and does not answer. A background subagent can ask after the turn's
+   first `result`; the turn still runs then, so nothing differs.
 2. The executor reports `RequestApproval`; `decide` commits
    `ApprovalRequested`, the request joins the turn's pending approvals,
    and the row says `status: needs_approval` and lists them in
@@ -548,12 +559,13 @@ conversation (`docs/adr/0011-transcripts.md`):
    `before`. `oneiric-server`'s `wire::transcript` is the one mapping:
    an interrupted turn says whether the user stopped it, and a failure's
    first line comes apart from the lines under it (`claude`'s stderr).
-6. A thread's tasks (its subagents and background commands) are folded
+6. A thread's tasks (its subagents, background commands and workflows) are folded
    per thread (`oneiric_core::ThreadTasks`): each with its state, worked
    out by the daemon (running; ended; or lost, shown as stopped, once its
    `claude` cannot be running: after a failed turn, one the daemon
-   interrupted, or a restart), how many tool calls its subagent made and
-   its latest one. `decide` stamps a task's start and end with the time.
+   interrupted, or a restart), the tool call that started it, how many
+   tool calls its subagent made and its latest one, and the model its
+   subagent's pieces name. `decide` stamps a task's start and end with the time.
    The engine indexes every thread's tasks with the projection, with the
    `seq` each started at (`EngineHandle::tasks`), and reads a subagent's
    conversation forwards from there (`EngineHandle::subagent`,
@@ -681,13 +693,26 @@ clean, and a line saying why when there is no repository. The subagents pane
 (`view_model::subagents::SubagentsModel`, `views::subagents`) lists the
 selected thread's tasks as the daemon sends them with its transcript:
 running first, in the order they started (a subagent with its type, what
-it is doing and how long it has run; a background command with how long),
-then the finished ones, the latest first (how each ended, its tool uses or
-"background", how long it took). A subagent's row opens it: a back
-chevron and its title, a line saying how it went (status, type, time,
+it is doing and how long it has run; a background command with how long; a
+workflow with its name), then the finished ones, the latest first (how each ended, its tool uses or
+"background", how long it took, or the day it ended if that is an earlier
+one: "Yesterday"). A running task's row has a Stop button (`stop_task`),
+shown while the row is pointed at or the button has focus, which Tab gives
+it; so has an opened subagent's header. A task being stopped says
+"Stopping…" until it has ended, or for 10 s
+(`WorkspaceModel::submit_stop_task`, `stop_task_over`), as nothing says that
+Claude refused. A subagent's row opens it: a back
+chevron and its title, a line saying how it went (status, type, model, time,
 tool uses, tokens), then what Claude asked it and its conversation, laid
 out by the same rows as the thread's in a second `list`, ending
-"Reported to Claude" once it completed. `AppView` has the connection
+"Reported to Claude · 14:22" once it completed. The conversation's row of
+the call that started a task (the task's `tool_call`) says how the task
+stands too (`subagents::CallTasks`): how long it has run, or "2 tool uses ·
+18s", "background · running 14s" for a subagent its call put in the
+background, or "background · 4m 03s" for a command. Such a row has no output to
+open: a subagent's opens it in the pane instead, showing the pane if it is
+hidden (`WorkspaceModel::open_subagent`), and is highlighted while the
+pane shows that subagent. `AppView` has the connection
 follow the open subagent (`watch_subagent`, sent again after every
 reconnect, and stopped when it closes or another thread is selected). A
 background command does not open: it shows its status only. With no tasks
@@ -741,7 +766,10 @@ it always when the agent offers that ("Always allow `pnpm add`", with
 Claude's rule in code type, or "Allow all edits"; its tooltip says what
 it does and where Claude keeps the rule), and Allow) stands in the
 conversation where the call was made, or over the composer while that row
-is not in view;
+is not in view; one a subagent asks for starts with a line that says which
+(`view_model::asker`, `components::Asker`: "Explore subagent · Audit
+routes/reports", "blue · red-blue workflow", or "A subagent") and opens it
+in the subagents pane if it is one of the thread's tasks;
 `WorkspaceModel::approvals` words them from the row's `approvals` and
 `submit_approval` sends `resolve_approval`. A card's buttons wait while
 its answer is on its way, and the card goes when the row no longer lists

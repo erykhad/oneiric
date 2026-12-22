@@ -6,9 +6,10 @@
 //! of the protocol.
 
 use oneiric_core::{
-    AlwaysAllow, Answer, ApprovalDecision, Command, Event, GitAction, GitRun, GitRunState, GitStep,
-    IssueRef, PermissionMode, Project, ProjectId, RequestKind, SetupFailure, SetupStepKind,
-    SetupStepState, StartFrom, Thread, ThreadId, ThreadStatus, Worktree, WorktreeState,
+    AlwaysAllow, Answer, ApprovalDecision, Asker, Command, Event, GitAction, GitRun, GitRunState,
+    GitStep, IssueRef, PermissionMode, Project, ProjectId, RequestKind, SetupFailure,
+    SetupStepKind, SetupStepState, StartFrom, Thread, ThreadId, ThreadStatus, Worktree,
+    WorktreeState,
 };
 use oneiric_engine::{Change, CommittedEvent};
 use oneiric_protocol::git::{WireGitAction, WireGitRun, WireGitRunState, WireGitStep};
@@ -20,7 +21,7 @@ use oneiric_protocol::start::{WireIssueRef, WireStartFrom};
 use oneiric_protocol::usage::{WireProvider, WireUsage, WireUsageStatus, WireUsageWindow};
 use oneiric_protocol::{
     self as protocol, ServerMessage, WireAlwaysAllow, WireAnswer, WireApproval,
-    WireApprovalDecision, WireCommand, WireContextUse, WireMachine, WirePermissionMode,
+    WireApprovalDecision, WireAsker, WireCommand, WireContextUse, WireMachine, WirePermissionMode,
     WireProject, WireQuestion, WireQuestionOption, WireQueuedMessage, WireRequestKind,
     WireSetupStep, WireSetupStepKind, WireSetupStepState, WireThread, WireThreadStatus,
     WireWorktree, WireWorktreeStatus,
@@ -139,6 +140,10 @@ pub(crate) fn command(command: WireCommand, settings: &Loaded) -> Command {
         WireCommand::StopTurn { thread_id } => Command::StopTurn {
             thread_id: thread_id_from_wire(thread_id),
         },
+        WireCommand::StopTask { thread_id, task_id } => Command::StopTask {
+            thread_id: thread_id_from_wire(thread_id),
+            task_id,
+        },
         WireCommand::EditQueuedMessage {
             thread_id,
             message_id,
@@ -253,6 +258,7 @@ pub(crate) fn thread(thread: &Thread) -> WireThread {
                 description: pending.request.description.clone(),
                 tool_call: pending.request.tool_call.clone(),
                 kind: request_kind(&pending.request.kind),
+                asked_by: pending.request.asked_by.as_ref().map(asker),
                 always: pending.request.always.as_ref().map(wire_always),
                 requested_at_ms: pending.requested_at.as_millis(),
             })
@@ -435,6 +441,16 @@ fn worktree_setup(worktree: &Worktree, thread: &Thread) -> Option<protocol::Wire
         can_retry: thread.can_retry_setup(),
         can_skip: worktree.can_skip(),
     })
+}
+
+/// The subagent a request comes from, as clients show it.
+pub(crate) fn asker(asker: &Asker) -> WireAsker {
+    WireAsker {
+        agent_id: asker.agent_id.clone(),
+        agent_type: asker.agent_type.clone(),
+        description: asker.description.clone(),
+        workflow: asker.workflow.clone(),
+    }
 }
 
 /// What "always allow" grants, as clients show it.
@@ -932,6 +948,12 @@ mod tests {
                 waiting: None,
                 approvals: vec![oneiric_core::PendingApproval {
                     request: oneiric_core::ApprovalRequest {
+                        asked_by: Some(oneiric_core::Asker {
+                            agent_id: "a1".into(),
+                            agent_type: Some("general-purpose".into()),
+                            description: None,
+                            workflow: None,
+                        }),
                         request_id: "r1".into(),
                         tool: "Edit".into(),
                         subject: "src/lib.rs".into(),
@@ -971,6 +993,12 @@ mod tests {
         assert_eq!(
             row.approvals,
             [WireApproval {
+                asked_by: Some(WireAsker {
+                    agent_id: "a1".into(),
+                    agent_type: Some("general-purpose".into()),
+                    description: None,
+                    workflow: None,
+                }),
                 request_id: "r1".into(),
                 tool: "Edit".into(),
                 subject: "src/lib.rs".into(),
@@ -1010,6 +1038,20 @@ mod tests {
             Command::SendMessage {
                 thread_id: ThreadId::new(4),
                 message: " hi ".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn stopping_a_task_names_it_and_its_thread() {
+        assert_eq!(
+            to_domain(WireCommand::StopTask {
+                thread_id: protocol::ThreadId::new(4),
+                task_id: "a1".into(),
+            }),
+            Command::StopTask {
+                thread_id: ThreadId::new(4),
+                task_id: "a1".into(),
             }
         );
     }

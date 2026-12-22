@@ -4,11 +4,12 @@
 //! A task's type, prompt and times, and what it used, came later (the
 //! subagents pane): optional fields, absent in what earlier builds wrote,
 //! and ignored by those builds, so they need no schema bump. So did when a
-//! tool call ran, and what its result says besides its output.
+//! tool call ran, and what its result says besides its output. A workflow's
+//! name and a subagent's model came with schema 20, as optional fields too.
 
 use oneiric_core::{
-    DiffHunk, FileChange, ItemKind, TaskEnded, TaskStarted, TaskStatus, TestRun, Timestamp,
-    ToolCall, ToolKind, ToolResult, ToolStatus, TranscriptItem,
+    DiffHunk, FileChange, ItemKind, TaskEnded, TaskKind, TaskStarted, TaskStatus, TestRun,
+    Timestamp, ToolCall, ToolKind, ToolResult, ToolStatus, TranscriptItem,
 };
 use serde::{Deserialize, Serialize};
 
@@ -18,6 +19,9 @@ pub(super) struct StoredItem {
     /// conversation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     parent: Option<String>,
+    /// The model that wrote a subagent's piece (schema 19).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
     #[serde(flatten)]
     kind: StoredKind,
 }
@@ -62,7 +66,11 @@ enum StoredKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tool_id: Option<String>,
         description: String,
+        /// A subagent; if not, a command, unless it has a `workflow`.
         agent: bool,
+        /// It is a workflow (schema 19).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workflow: Option<StoredWorkflow>,
         background: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         agent_type: Option<String>,
@@ -85,6 +93,12 @@ enum StoredKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ended_at: Option<u64>,
     },
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct StoredWorkflow {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -183,7 +197,11 @@ impl From<&TranscriptItem> for StoredItem {
                 task_id: started.task_id.clone(),
                 tool_id: started.tool_id.clone(),
                 description: started.description.clone(),
-                agent: started.agent,
+                agent: started.kind == TaskKind::Subagent,
+                workflow: match &started.kind {
+                    TaskKind::Workflow { name } => Some(StoredWorkflow { name: name.clone() }),
+                    TaskKind::Subagent | TaskKind::Command => None,
+                },
                 background: started.background,
                 agent_type: started.agent_type.clone(),
                 prompt: started.prompt.clone(),
@@ -200,6 +218,7 @@ impl From<&TranscriptItem> for StoredItem {
         };
         Self {
             parent: item.parent.clone(),
+            model: item.model.clone(),
             kind,
         }
     }
@@ -262,6 +281,7 @@ impl From<StoredItem> for TranscriptItem {
                 tool_id,
                 description,
                 agent,
+                workflow,
                 background,
                 agent_type,
                 prompt,
@@ -270,7 +290,11 @@ impl From<StoredItem> for TranscriptItem {
                 task_id,
                 tool_id,
                 description,
-                agent,
+                kind: match workflow {
+                    Some(StoredWorkflow { name }) => TaskKind::Workflow { name },
+                    None if agent => TaskKind::Subagent,
+                    None => TaskKind::Command,
+                },
                 background,
                 agent_type,
                 prompt,
@@ -294,6 +318,7 @@ impl From<StoredItem> for TranscriptItem {
         };
         Self {
             parent: stored.parent,
+            model: stored.model,
             kind,
         }
     }

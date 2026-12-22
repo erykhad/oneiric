@@ -11,15 +11,16 @@ use std::collections::{HashMap, HashSet};
 
 use oneiric_protocol::git::{WireGitAction, WireGitRun, WireGitRunState, WireGitStep};
 use oneiric_protocol::transcript::{
-    TranscriptChange, WireApprovalOutcome, WireEntry, WireFileChange, WireStreaming, WireTask,
-    WireTaskKind, WireTaskStatus, WireToolCall, WireToolKind, WireToolStatus, WireTurn,
-    WireTurnOutcome,
+    TranscriptChange, WireApprovalOutcome, WireEntry, WireFileChange, WireStreaming,
+    WireTaskStatus, WireToolCall, WireToolKind, WireToolStatus, WireTurn, WireTurnOutcome,
 };
 use oneiric_protocol::{ThreadId, WireAnswer, WireQuestion, WireRequestKind};
 
 use super::Tone;
+use super::asker::AskerLine;
 use super::cards::{AnsweredCard, AskCard, AskProgress, PlanCard, PlanState};
 use super::composer::{self, Chip};
+use super::subagents::CallTasks;
 use super::usage::format_duration;
 use super::workspace::ApprovalCard;
 
@@ -30,6 +31,9 @@ pub enum Row {
     LoadingEarlier,
     /// The user's message, and what they attached to it.
     User { text: String, chips: Vec<Chip> },
+    /// Which subagent asks what the card under it does, request
+    /// `request_id`'s.
+    Asker { request_id: String, line: AskerLine },
     /// What the thread's agent asked a subagent, over its conversation.
     Asked { text: String },
     /// The agent's line over what it showed in a turn: how long it took,
@@ -38,6 +42,8 @@ pub enum Row {
         meta: String,
         tone: Option<Tone>,
         working: bool,
+        /// The model it runs, after the rest, on a subagent's.
+        model: Option<String>,
     },
     /// A block of the agent's reply (Markdown).
     Text { text: String },
@@ -321,8 +327,8 @@ pub struct TurnActions {
 
 /// What the conversation's buttons act on: which turns offer Retry, as
 /// the thread's row lists them, which of those this window has asked to
-/// retry, and which requests it has sent an answer to (their buttons
-/// wait).
+/// retry, which requests it has sent an answer to (their buttons wait),
+/// and the tasks its calls started (a subagent's row opens it).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Actions<'a> {
     pub retry_turns: &'a [u64],
@@ -330,9 +336,8 @@ pub struct Actions<'a> {
     pub answering: &'a [String],
     /// The cards of the tool calls waiting for an answer.
     pub approvals: &'a [ApprovalCard],
-    /// The thread's subagents and background commands, for how long one
-    /// ran.
-    pub tasks: &'a [WireTask],
+    /// The thread's tasks, which the calls that started them show.
+    pub tasks: CallTasks<'a>,
     /// Whether the last turn's changes can be asked to become a pull
     /// request.
     pub open_pull_request: bool,
@@ -350,7 +355,7 @@ impl Actions<'_> {
         retrying: &[],
         answering: &[],
         approvals: &[],
-        tasks: &[],
+        tasks: CallTasks::NONE,
         open_pull_request: false,
         repository: false,
         git_running: false,
@@ -400,12 +405,25 @@ pub struct ToolRow {
     /// It has output or a change to open.
     pub opens: bool,
     pub open: bool,
+    /// The subagent it started: the row opens it in the subagents pane,
+    /// in place of its output.
+    pub subagent: Option<SubagentLink>,
+}
+
+/// The subagent a tool row opens in the subagents pane.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubagentLink {
+    pub task_id: String,
+    /// The pane shows it now: the row is highlighted.
+    pub shown: bool,
 }
 
 /// How a tool row's call stands, for its icon and tone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolState {
     Running,
+    /// A command running in the background.
+    RunningInBackground,
     Done,
     Failed,
     /// Not allowed (by the user, or a rule).
@@ -417,7 +435,7 @@ impl ToolState {
     /// The verb's tone: running and failed calls are coloured.
     pub fn tone(self) -> Option<Tone> {
         match self {
-            ToolState::Running => Some(Tone::Accent),
+            ToolState::Running | ToolState::RunningInBackground => Some(Tone::Accent),
             ToolState::Failed => Some(Tone::Error),
             ToolState::Done | ToolState::Denied | ToolState::Stopped => None,
         }
@@ -708,10 +726,12 @@ impl TranscriptModel {
         rows
     }
 
-    /// How this window lays entries out: what it opened or closed.
-    fn layout(&self) -> Layout<'_> {
+    /// How this window lays entries out: what it opened or closed, and
+    /// how the tasks its calls started stand.
+    fn layout<'a>(&'a self, actions: &Actions<'a>) -> Layout<'a> {
         Layout {
             toggled: &self.toggled,
+            tasks: actions.tasks,
             utc_offset_ms: self.utc_offset_ms,
         }
     }
@@ -744,7 +764,7 @@ impl TranscriptModel {
                     turn: number,
                     index: 0,
                 };
-                self.layout()
+                self.layout(retries)
                     .entry_rows(key, first, false, true, now_ms, rows);
                 skip = 1;
             }
@@ -758,6 +778,7 @@ impl TranscriptModel {
                 meta: self.ended_meta(started, ending.ended_at_ms, ending.model.as_deref(), now_ms),
                 tone: None,
                 working: false,
+                model: None,
             },
             None => match waiting {
                 // A usage limit's wait counts down to its reset instead.
@@ -769,11 +790,13 @@ impl TranscriptModel {
                     },
                     tone: Some(tone),
                     working: false,
+                    model: None,
                 },
                 None => Row::AgentHeader {
                     meta: format!("Working · {}", elapsed(now_ms.saturating_sub(started))),
                     tone: Some(Tone::Accent),
                     working: true,
+                    model: None,
                 },
             },
         };
@@ -850,6 +873,21 @@ impl TranscriptModel {
                 turn: number,
                 index: u32::try_from(index).unwrap_or(u32::MAX),
             };
+            // A subagent's question or plan says whose it is while it waits.
+            if let WireEntry::Approval {
+                request_id,
+                asked_by: Some(asker),
+                request: WireRequestKind::Question { .. } | WireRequestKind::Plan { .. },
+                outcome: None,
+                ..
+            } = entry
+                && running
+            {
+                rows.push(Row::Asker {
+                    request_id: request_id.clone(),
+                    line: retries.tasks.asker(asker),
+                });
+            }
             match entry {
                 WireEntry::Tool(call)
                     if asked_calls.contains(&call.id.as_str())
@@ -908,7 +946,7 @@ impl TranscriptModel {
                         card: PlanCard {
                             request_id: request_id.clone(),
                             plan: plan.clone(),
-                            open: pending || self.layout().open(key, false),
+                            open: pending || self.layout(retries).open(key, false),
                             state,
                             waiting: retries.answering(request_id),
                         },
@@ -918,7 +956,7 @@ impl TranscriptModel {
                 _ => {}
             }
             let first = rows.len();
-            self.layout().entry_rows(
+            self.layout(retries).entry_rows(
                 key,
                 entry,
                 running,
@@ -927,14 +965,10 @@ impl TranscriptModel {
                 rows,
             );
             if let WireEntry::Tool(call) = entry
+                && denied.contains(&call.id.as_str())
                 && let Some(Row::Tool(row)) = rows.get_mut(first)
             {
-                if denied.contains(&call.id.as_str()) {
-                    row.meta = Some(("by you".to_owned(), None));
-                }
-                if let Some(ran) = background_meta(call, number, retries.tasks, now_ms) {
-                    row.meta = Some(ran);
-                }
+                row.meta = Some(("by you".to_owned(), None));
             }
             if let WireEntry::Tool(call) = entry
                 && allowed_always.contains(&call.id.as_str())
@@ -961,11 +995,11 @@ impl TranscriptModel {
         }
         if let Some(ending) = &turn.header.ending {
             let after = rows.split_off(end.unwrap_or(rows.len()));
-            let at = self.layout().clock(ending.ended_at_ms);
+            let at = self.layout(retries).clock(ending.ended_at_ms);
             ending_rows(
                 &ending.outcome,
                 &at,
-                &self.layout(),
+                &self.layout(retries),
                 now_ms,
                 retries.button(number),
                 rows,
@@ -981,7 +1015,7 @@ impl TranscriptModel {
     /// answered and how long it took ("14:18 – 14:24 · Opus 5.5 · 6m 12s"),
     /// after its day unless that is today.
     fn ended_meta(&self, started: u64, ended: u64, model: Option<&str>, now_ms: u64) -> String {
-        let layout = self.layout();
+        let layout = self.layout(&Actions::NONE);
         let day = local_day(started, self.utc_offset_ms);
         let today = local_day(now_ms, self.utc_offset_ms);
         let (from, to) = (layout.clock(started), layout.clock(ended));
@@ -1030,48 +1064,11 @@ fn turn_actions(turn: &WireTurn, actions: &Actions) -> Option<TurnActions> {
     })
 }
 
-/// How long the background task `call` started has run, or ran.
-fn background_meta(
-    call: &WireToolCall,
-    turn: u64,
-    tasks: &[WireTask],
-    now_ms: u64,
-) -> Option<(String, Option<Tone>)> {
-    if !call.background {
-        return None;
-    }
-    // Its task is the one of that turn that does what the call says.
-    let task = tasks.iter().find(|task| {
-        task.background
-            && task.turn == turn
-            && task.kind == WireTaskKind::Subagent
-            && task.description == call.target
-    })?;
-    let ran = task.duration_ms.map(elapsed);
-    Some(match task.status {
-        None => (
-            format!(
-                "background · running {}",
-                elapsed(now_ms.saturating_sub(task.started_at_ms?))
-            ),
-            Some(Tone::Accent),
-        ),
-        Some(status) => {
-            let (word, tone) = match status {
-                WireTaskStatus::Completed => ("finished", None),
-                WireTaskStatus::Stopped => ("stopped", None),
-                WireTaskStatus::Failed => ("failed", Some(Tone::Error)),
-            };
-            let ran = ran.map_or_else(String::new, |ran| format!(" in {ran}"));
-            (format!("background · {word}{ran}"), tone)
-        }
-    })
-}
-
 /// Lays entries out as rows: a turn's, or a subagent's. What is open
 /// starts as each kind of entry has it, unless the user toggled it.
 pub(super) struct Layout<'a> {
     pub(super) toggled: &'a HashSet<Key>,
+    pub(super) tasks: CallTasks<'a>,
     /// How far local time is ahead of UTC, for the times said.
     pub(super) utc_offset_ms: i64,
 }
@@ -1123,6 +1120,7 @@ impl Layout<'_> {
                 meta: Some((first_line(reason), None)),
                 opens: false,
                 open: false,
+                subagent: None,
             })),
             WireEntry::UsageLimitWait { resets_at_ms, over } => {
                 if !*over && running {
@@ -1284,6 +1282,7 @@ impl Layout<'_> {
             meta: (!meta.is_empty()).then(|| (meta.join(" · "), None)),
             opens: failed.is_some(),
             open,
+            subagent: None,
         }));
         if let Some(message) = failed.filter(|_| open) {
             rows.push(Row::Output {
@@ -1294,6 +1293,10 @@ impl Layout<'_> {
         }
     }
 
+    /// A tool call's row, and what is open under it. A call that started a
+    /// task says how the task stands, and has no output to open: a
+    /// subagent's row opens its conversation instead, and a background
+    /// command's output only says that it started.
     fn tool_rows(
         &self,
         key: Key,
@@ -1311,23 +1314,26 @@ impl Layout<'_> {
             Some(WireToolStatus::Denied) => ToolState::Denied,
             Some(WireToolStatus::Stopped) => ToolState::Stopped,
         };
+        let task = self.tasks.started_by(call, state, now_ms);
+        let state = task.as_ref().map_or(state, |task| task.state);
         let verb = match state {
             ToolState::Denied => "Denied".to_owned(),
             ToolState::Stopped => "Stopped".to_owned(),
-            ToolState::Running => running_verb(call),
+            ToolState::Running | ToolState::RunningInBackground => running_verb(call),
             ToolState::Done | ToolState::Failed => done_verb(call),
         };
         let change = call.change.as_ref().filter(|_| state != ToolState::Denied);
-        let opens = call.output.is_some() || change.is_some();
+        let opens = task.is_none() && (call.output.is_some() || change.is_some());
         let open = opens && self.open(key, state == ToolState::Failed);
+        let (task_meta, subagent) = task.map_or((None, None), |task| (task.meta, task.subagent));
         let detail = call.detail.clone();
-        let meta = match state {
+        let own_meta = match state {
             ToolState::Failed => Some((
                 detail.unwrap_or_else(|| "failed".to_owned()),
                 Some(Tone::Error),
             )),
             _ if call.background => Some(("background".to_owned(), None)),
-            ToolState::Running => call
+            ToolState::Running | ToolState::RunningInBackground => call
                 .started_at_ms
                 .map(|at| (elapsed(now_ms.saturating_sub(at)), Some(Tone::Accent))),
             // Its turn ended before its result came.
@@ -1341,6 +1347,7 @@ impl Layout<'_> {
             }),
             ToolState::Denied | ToolState::Stopped => None,
         };
+        let meta = task_meta.or(own_meta);
         rows.push(Row::Tool(ToolRow {
             key,
             state,
@@ -1351,6 +1358,7 @@ impl Layout<'_> {
             meta,
             opens,
             open,
+            subagent,
         }));
         if !open {
             return;
@@ -1414,6 +1422,24 @@ pub fn day_label(day: i64, today: i64) -> String {
         format!("{weekday} {date} {month}")
     } else {
         format!("{weekday} {date} {month} {year}")
+    }
+}
+
+/// When something at `ms` happened, as the design's markers say it: the
+/// local time of day ("14:22"), after its day if that is not today
+/// ("Yesterday 14:22").
+pub(super) fn time_label(ms: u64, now_ms: u64, offset_ms: i64) -> String {
+    let day = local_day(ms, offset_ms);
+    let today = local_day(now_ms, offset_ms);
+    let local = i64::try_from(ms)
+        .unwrap_or(i64::MAX)
+        .saturating_add(offset_ms);
+    let minutes = local.rem_euclid(86_400_000) / 60_000;
+    let time = format!("{:02}:{:02}", minutes / 60, minutes % 60);
+    if day == today {
+        time
+    } else {
+        format!("{} {time}", day_label(day, today))
     }
 }
 
@@ -1639,6 +1665,39 @@ mod tests {
         WireTurn { header, entries }
     }
 
+    /// A subagent's question says whose it is, until it is answered.
+    #[test]
+    fn a_waiting_question_says_which_subagent_asks() {
+        let asked = |outcome| WireEntry::Approval {
+            request_id: "q".into(),
+            tool: "AskUserQuestion".into(),
+            subject: String::new(),
+            tool_call: None,
+            asked_by: Some(oneiric_protocol::WireAsker {
+                agent_id: "a1".into(),
+                agent_type: Some("Explore".into()),
+                description: None,
+                workflow: None,
+            }),
+            request: WireRequestKind::Plan { plan: "1.".into() },
+            outcome,
+        };
+        let rows = |outcome| {
+            shown(
+                vec![turn(header(1, Some("go"), None), vec![asked(outcome)])],
+                None,
+            )
+            .rows(34_000, None, &Actions::NONE)
+        };
+        let waiting = rows(None);
+        assert!(matches!(
+            &waiting[2..],
+            [Row::Asker { line, .. }, Row::Plan { .. }] if line.name == "Explore subagent"
+        ));
+        let answered = rows(Some(WireApprovalOutcome::Denied));
+        assert!(matches!(&answered[2..], [Row::Plan { .. }]));
+    }
+
     #[test]
     fn a_finished_turn_is_its_message_header_and_entries() {
         let model = shown(
@@ -1661,7 +1720,8 @@ mod tests {
                     // At UTC, ten seconds after the epoch.
                     meta: "00:00 – 00:01 · 1m 48s".into(),
                     tone: None,
-                    working: false
+                    working: false,
+                    model: None,
                 },
                 Row::Text {
                     text: "Done.".into()
@@ -1889,6 +1949,7 @@ mod tests {
     #[test]
     fn a_call_allowed_always_says_so_on_its_row() {
         let approval = |id: &str, call: &str, outcome| WireEntry::Approval {
+            asked_by: None,
             request_id: id.into(),
             tool: "Bash".into(),
             subject: "pnpm add ioredis".into(),
@@ -2107,6 +2168,7 @@ mod tests {
     #[test]
     fn a_call_that_waits_for_an_answer_is_its_card_in_the_conversation() {
         let waiting = WireEntry::Approval {
+            asked_by: None,
             request_id: "r1".into(),
             tool: "Bash".into(),
             subject: "cargo test".into(),
@@ -2129,6 +2191,7 @@ mod tests {
             always: None,
             answering: false,
             keys: true,
+            asker: None,
         };
         let rows = model.rows(
             0,
@@ -2190,7 +2253,8 @@ mod tests {
             Row::AgentHeader {
                 meta: "Working · 24s".into(),
                 tone: Some(Tone::Accent),
-                working: true
+                working: true,
+                model: None,
             }
         );
         assert_eq!(
@@ -2202,7 +2266,8 @@ mod tests {
             Row::AgentHeader {
                 meta: "Needs approval · 24s".into(),
                 tone: Some(Tone::Warning),
-                working: false
+                working: false,
+                model: None,
             }
         );
     }
@@ -2634,6 +2699,19 @@ mod tests {
         assert_eq!(day_label(today - 5, today), "Mon 14 Dec");
         assert_eq!(day_label(today - 365, today), "Fri 19 Dec 2025");
         assert_eq!(civil(0), (1970, 1, 1));
+    }
+
+    #[test]
+    fn a_time_is_the_local_time_of_day_after_its_day_unless_today() {
+        // 2026-12-19 14:00 UTC.
+        let now = 1_797_688_800_000;
+        assert_eq!(time_label(now, now, 0), "14:00");
+        assert_eq!(time_label(now, now, 5_400_000), "15:30");
+        assert_eq!(time_label(now - 86_400_000, now, 0), "Yesterday 14:00");
+        // Nine in the morning, ten hours behind, is still the day before.
+        let morning = now - 5 * 3_600_000;
+        assert_eq!(time_label(morning, now, 0), "09:00");
+        assert_eq!(time_label(morning, now, -10 * 3_600_000), "Yesterday 23:00");
     }
 
     #[test]

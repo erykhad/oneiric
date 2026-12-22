@@ -49,8 +49,23 @@ inherited `CLAUDE*` variable removed except `CLAUDE_CONFIG_DIR` and
 `CLAUDE_CODE_GIT_BASH_PATH`. `--setting-sources project` (the sample project
 has no settings) and the empty strict MCP config keep the user's own
 settings, hooks, plugins, skills and MCP servers out. Each process gets
-`initialize` (no hooks) first; the scenarios are in
+`initialize` (no hooks; `host-tool`'s also names the server it serves)
+first; the scenarios are in
 `crates/oneiric-automation/src/claude_record/scenarios.rs`.
+
+### Subagents, workflows and host tools
+
+| Scenario | What it records |
+|---|---|
+| `subagent-approval` | A foreground subagent's Write, allowed. Its `can_use_tool` has `agent_id`, which is the `task_id` of the subagent's task events and the `agent_id` of its messages; the parent's Agent call is `tool_use_id` on `task_started`, not in the request. |
+| `subagent-approval-background` | The same from a background subagent: it asks after the turn's `result`, with no turn running, and the session goes from `running` (never `idle`) to `requires_action`. |
+| `stop-subagent` | `stop_task` on a background subagent while its turn runs a command of its own: `task_updated` (`killed`), `task_notification` (`stopped`), then the success reply; the turn goes on to its own end. |
+| `stop-subagent-idle` | The same after the turn ended: `claude` then takes a turn by itself (`result.origin.kind` `task-notification`). |
+| `stop-subagent-foreground` | `stop_task` on the subagent the turn waits for: the Agent call ends as an error, `[Request interrupted by user for tool use]`, and the turn goes on. |
+| `stop-subagent-asking` | `stop_task` on a background subagent whose `can_use_tool` was not answered: `control_cancel_request` withdraws it first. |
+| `stop-background-command` | `stop_task` on a background command after its turn ended: it is `stopped` like a subagent, but no turn follows. |
+| `workflow` | `--settings {"enableWorkflows":true}` (a Pro plan has workflows off): a dynamic workflow of two agents. The Workflow call asks first. The run is one background task, `task_type` `local_workflow` with `workflow_name`; its agents have no task events or messages of their own, only entries in `task_progress`'s `workflow_progress` (not in `sdk.d.ts`). One of them asks to Write: that `agent_id` is its entry's `agentId`, not a `task_id`. |
+| `host-tool` | One MCP tool the recorder serves itself: `sdkMcpServers` in `initialize`, then the handshake, `tools/list` and `tools/call` as `mcp_message` requests from `claude`, the first of them before it answers `initialize`. In the `default` mode the call raises a `can_use_tool` (with `mcp_server` `{name, source: "sdk"}`) before `tools/call`. |
 
 ### Plan usage and usage limits
 
@@ -69,7 +84,8 @@ saying so, if the limit did not show (no wait, or a turn that succeeded);
 its file is still written, ending with a note.
 
 `2.1.352/` was recorded on Windows 11 with Claude Code 2.1.352 on a
-Claude Pro login, on 2026-12-18. The model's text and some choices differ
+Claude Pro login, on 2026-12-18 and, from `subagent-approval` to
+`host-tool` above, on 2026-12-22. The model's text and some choices differ
 from run to run (the Agent tool ran its subagent in the background in two of
 three unprompted runs, hence `subagent` asks for the foreground and
 `subagent-background` for the background).
@@ -92,17 +108,20 @@ local part; each also in lower and upper case and folded to ASCII, so
 (`<hidden>`, repeatable), the account's email and organization
 (`<account>`), the login's `credential_expires_at` (a fixed date), the
 account's usage in `rate_limit_event`, in `api_retry`'s `usage_limit` and
-in a `get_usage` response (`utilization` and `utilization_precise` 0;
+in a `get_usage` response (`utilization`, `utilization_precise` and
+`surpassedThreshold` 0;
 `resetsAt`, `resets_at` and `overageResetsAt` a fixed time, 946684800 as
 a number or `2000-01-01T00:00:00.000Z` as an ISO time; the extra usage's
 `monthly_limit` and `used_credits` 0; a `get_usage` response's
 `behaviors`, a scan of local transcripts naming the user's skills,
 plugins and MCP servers, `null`); IANA time zone names such as
 `Europe/Warsaw`, which a usage-limit message can give the reset time in
-(`<timezone>`); and by shape, numbered per file in order of
+(`<timezone>`); what is left of the sample project's folder name where the
+CLI cut a text short inside it (`sample-project`); and by shape, numbered per file in order of
 first appearance so they still match where they recur, UUIDs (session ids,
 message uuids, request ids: `00000000-0000-0000-0000-00000000000N`),
-`toolu_`/`msg_`/`req_` ids, hex tokens of 12 or more characters, and email
+`toolu_`/`msg_`/`req_` ids, workflow run ids
+(`wf_00000001-000`), hex tokens of 12 or more characters, and email
 addresses other than public ones such as `noreply@anthropic.com`
 (`user@example.com`).
 
@@ -130,7 +149,7 @@ the file is not written and the error names the line and the placeholder.
 `crates/oneiric-automation/tests/claude_fixtures.rs` checks every committed
 file again, on each line and on each streamed block's joined text, with
 generic rules that do not depend on who recorded it: no email address but a
-public one, UUID, id, hex token, named user folder, `DESKTOP-`/`LAPTOP-`
+public one, UUID, id, workflow run id, hex token, named user folder, `DESKTOP-`/`LAPTOP-`
 host name, Windows SID, `sk-ant-` key, JWT, non-loopback IPv4 address,
 IANA time zone name or recording temp folder survives; each streamed tool input matches the input
 reported whole; every delta type is one scrubbed as a block or
@@ -141,7 +160,7 @@ the recorder, before it writes.
 ## Re-recording
 
 ```
-just record-claude                 # every scenario but the usage-limit ones
+just record-claude                 # every scenario but those only recorded when named
 just record-claude plain-turn fork # only these
 just record-claude get-usage       # plan usage, no model tokens
 just record-claude usage-limit-wait usage-limit-resume usage-limit-stop usage-limit-turn-off  # only while limited
