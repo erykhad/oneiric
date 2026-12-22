@@ -747,12 +747,15 @@ mod tests {
     fn removing_what_is_already_gone_succeeds() {
         let (repo, git) = repo();
         let elsewhere = tempfile::tempdir().unwrap();
-        let path = elsewhere.path().join("wt");
+        let path = elsewhere.path().join("thread-5");
         add_worktree(&git, repo.path(), &path, "oneiric/thread-5").unwrap();
         fs::remove_dir_all(&path).unwrap();
         git.remove_worktree(repo.path(), &path).unwrap();
         let listed = git.run(repo.path(), ["worktree", "list"]).unwrap();
-        assert!(!String::from_utf8(listed).unwrap().contains("wt"));
+        // Not a short name: the repository's folder is listed too, and what
+        // it is called is random.
+        let listed = String::from_utf8(listed).unwrap();
+        assert!(!listed.contains("thread-5"), "{listed}");
         git.delete_branch(repo.path(), "oneiric/thread-5").unwrap();
         git.remove_worktree(repo.path(), &path).unwrap();
         git.delete_branch(repo.path(), "oneiric/thread-5").unwrap();
