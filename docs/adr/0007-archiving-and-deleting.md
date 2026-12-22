@@ -72,6 +72,10 @@ other agent apps do it:
   Moving the threads to no project (Orca's "forget") was rejected: a
   thread is the daemon's record of a conversation in that folder, not
   something found again by scanning it.
+- (Added 2026-12-22, ADR 0024.) Deleting a thread deletes its reviews the
+  same way: in the same commit, named by the command, refused if one was
+  not shown. Archiving a thread leaves its reviews, and their findings in
+  its queue, as they are.
 - Delete marks first and cleans up after. The `ThreadDeleted` commit is
   what the user sees (the row goes at once); what has to be undone
   outside the log runs afterwards as effects of that commit, as ADR 0003

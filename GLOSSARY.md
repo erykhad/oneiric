@@ -7,17 +7,29 @@
   known by its absolute root path; one project per folder.
 - **Thread**: one conversation with a coding agent, with its own history. It
   belongs to one project or to none.
+- **Child thread**: a thread started for another, its **parent**, which it
+  names from its creation. Today only a review is one (ADR 0024).
+- **Review**: a child thread that reads what its parent changed (a change
+  source) with a fresh context, in the parent's folder and permission mode,
+  and reports once. Told not to edit, not kept from it. Running, reported,
+  failed, stopped or usage-limited.
+- **Findings**: the reply of a review's first turn that completes with one,
+  put on its parent by the commit that ends that turn: as its next turn, or
+  in its queue.
+- **Brief**: what a review is asked, written by the daemon: what the user
+  asked the parent for, the change as two git objects, and how to report.
 - **Archived**: a project or thread hidden until it is unarchived; nothing
   else about it changes. An archived project hides its threads with it.
   Archiving a thread (or its project) hides it at once and clears its
-  queue; a running turn goes on (**finishing**, as the archive says) and
-  the thread is fully archived when it ends, unless the turn needs an
-  approval nobody can see: then it is stopped.
+  queue of what the user sent (reviews' findings stay); a running turn
+  goes on (**finishing**, as the archive says) and the thread is fully
+  archived when it ends, unless the turn needs an approval nobody can see:
+  then it is stopped.
 - **Archive**: the desktop sidebar's list of what is archived, shown in
   place of the projects while the clock in its footer is on.
 - **Deleted**: a project or thread that is gone for good: no client shows
   it and its id is never used again. Deleting a project deletes its threads;
-  its folder stays. A deleted thread's transcript stays in the event log,
+  its folder stays. Deleting a thread deletes its reviews. A deleted thread's transcript stays in the event log,
   where no client can reach it, until ADR 0007's purge exists (decided,
   ADR 0011).
 - **Turn**: one prompt to a provider and everything it produces until it
@@ -57,6 +69,8 @@
   shows it, or a subagent's row in the conversation opens it there: the
   selected thread's tasks, running first, and a subagent opened to its
   conversation.
+- **Origin (message's)**: who a message is from: the user, the daemon (a
+  brief) or a review (its findings).
 - **Turn outcome**: how a turn ended: completed, interrupted (the user
   stopped it, or the daemon stopped or died while it ran), usage-limited (a plan's limit stopped it)
   or failed (the provider reported an error, could not start, or exited).
@@ -67,7 +81,8 @@
 - **Queue**: a thread's messages sent while a turn ran, waiting to be
   sent: the first goes when a turn completes. Kept by the daemon, in the
   log. **Paused**: a queue that waits for the user, after a turn that did
-  not complete or a stop; sending a message resumes it.
+  not complete or a stop; sending a message resumes it. A review's findings
+  join it when the thread cannot take them now, and never resume it.
 - **Send now (steering)**: sending a queued message at once: the running
   turn is stopped, and that message goes as soon as it has ended.
 - **Thread status**: what a thread is doing, from its current turn: idle,
@@ -97,6 +112,7 @@
   one provider session at a time; it is not the thread.
 - **Working folder**: the folder a thread's provider runs in: its project's
   root, its own worktree, or the user's home folder for a thread in no project.
+  A review's is its parent's.
 - **Worktree (thread's)**: a git worktree of a thread's project, made by
   the daemon outside the repository when the thread asks for one (ADR
   0014), on a branch of its own (`oneiric/thread-<id>`, or named after an
@@ -155,7 +171,7 @@
   base ("Since main"), one commit, or one turn.
 - **Turn snapshot**: the thread's working tree as a git tree, taken at a
   turn's start and end and kept under the thread's own ref; a turn's
-  changes are the difference between them.
+  changes are the difference between them. A review's turns have none.
 - **Staging**: what the Changes tab's checkboxes do, as Zed's: put a
   file's change in git's index, or take it out, for the next commit.
   Observed, not recorded; refused while a turn or git action runs.
@@ -208,7 +224,7 @@
   it has. **Thread's own mode**: the mode a thread keeps once the user
   approves a plan in a mode or always allows edits; every later start of
   its provider sets it instead of the setting's, and its composer shows
-  it.
+  it. A review keeps its parent's, as it was when the review started.
 - **Tested range**: from the oldest to the newest provider version an adapter
   has golden transcripts for. Below it the provider is refused; above it, it
   runs with a warning.
@@ -281,8 +297,8 @@
   provider plays back.
 - **Workspace**: the desktop window's three panes (`WorkspaceView` over
   `WorkspaceModel`): the sidebar of projects and threads, the centre, and
-  the right pane, which shows one panel at a time (the review, or the
-  subagents).
+  the right pane, which shows one panel at a time (the changes panel, with
+  Changes and History, or the subagents).
 - **Group**: a project's threads in the sidebar, or the threads in no
   project; it collapses as one.
 - **Draft**: a new thread being written in the centre pane for a group,
