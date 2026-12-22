@@ -53,15 +53,19 @@
   far as it has got; sent to watching clients and never kept, since the
   finished piece replaces it.
 - **Task**: work an agent runs apart from its turn's own steps: a subagent,
-  or a command run in the background. A background task can end after its
-  turn, and the provider may go on with what it found in a turn of its
-  own. The daemon works out how each stands: running, ended (completed,
+  a workflow, or a command run in the background. A background task can end
+  after its turn, and the provider may go on with what it found in a turn
+  of its own. One can be stopped alone (`Effect::StopTask`): it ends once
+  the provider says so, and the turn goes on. The daemon works out how each stands: running, ended (completed,
   stopped, failed), or **lost** when its provider process cannot be
   running any more (shown as stopped).
 - **Subagent**: an agent the thread's agent starts to do part of a turn
   (Claude's Agent tool), in the foreground or the background. Its own
   replies and tool calls are its **conversation**, kept apart from the
   thread's (ADR 0011).
+- **Workflow (Claude's)**: a task that runs a script which starts agents of
+  its own, in the background, with a name. Its agents are no tasks and have
+  no conversation here; one that asks for an approval is named by its label.
 - **Background task**: a task that runs in the background, so its turn
   may end first; here mostly a **background command** (Bash with
   `run_in_background`), which shows only its status.
@@ -199,6 +203,9 @@
   and what the provider says it does; the desktop shows each as a card
   over the composer. A request's kind says which answer it takes
   (`RequestKind`): allow or deny, answers, or a plan's approval.
+- **Asker**: the subagent an approval comes from, or a workflow's agent
+  (`Asker`), named when the provider said who it is; one it did not say is
+  only "a subagent". The thread's own agent asking has none.
 - **Question (request)**: a pending request with the provider's
   questions (Claude's `AskUserQuestion`), each with options (one to
   choose, or several to tick) and room for an answer in the user's own

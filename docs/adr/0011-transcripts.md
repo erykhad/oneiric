@@ -194,3 +194,43 @@ already never changes); tasks in the thread's row (every client would get
 every thread's tasks in its snapshot); finding a subagent's items by
 reading the thread backwards (an old subagent in a long thread would read
 everything after it).
+
+## Workflows, who asks, and a subagent's model (2026-12-22)
+
+What the 2.1.352 recordings of 2026-12-22 show, and what is made of it:
+
+- **A workflow is a task of its own kind** (`TaskKind::Workflow`): its
+  `task_started` has `task_type` `local_workflow` and `workflow_name`, and
+  no `is_backgrounded`, so it had been dropped as a foreground command's
+  is. It counts as a background task unless Claude says otherwise. It
+  shows its name, how it stands, how long it ran and its closing summary;
+  its `prompt` is its script, which is not kept as one. Its agents have no
+  task events and no messages, so they are not listed and it has no
+  conversation. oneiric never turns workflows on (`enableWorkflows`): they
+  are the user's own Claude's.
+- **An approval says which subagent asks** (`ApprovalRequest::asked_by`).
+  Claude's `can_use_tool` has only an `agent_id`; the adapter resolves it
+  as it is asked (`Askers`), and the name is kept with the request, so rows
+  and old transcripts need no lookup. A subagent's `agent_id` is its
+  `task_id`: its type and description come from `task_started`. A
+  workflow's agent's is an `agentId` in the workflow's
+  `task_progress.workflow_progress`: its `label` and the workflow's name.
+  That field is in no published type, so it is read leniently: an entry of
+  another shape names nobody, and nothing else depends on it. An id nothing
+  named is kept alone: a subagent asks, and which one is never guessed.
+  With no `agent_id` the thread's own agent asks, and nothing is added.
+- **A subagent's model** is on its own messages (`message.model`), never on
+  its `task_started`, so each piece of them carries it
+  (`TranscriptItem::model`) and the first tells the task's. The thread's
+  own pieces do not, nor does `<synthetic>`, which Claude puts on what it
+  writes itself.
+- **A stopped subagent's last call ends with it.** Claude sends that
+  call's result after the task's end (`stop_kind` `user-rejected`), but a
+  subagent's conversation is read up to its task's end, where the call
+  would seem to run for ever. The adapter reports it stopped just before
+  the end, and does not report it again. The Agent call of a stopped
+  foreground subagent (`non_execution_kind` `interrupted`) is stopped too,
+  not failed.
+- **A stopped task has no summary**: the one Claude sends is the task's own
+  description, which would show as what its subagent reported. It gives no
+  token count either, and a duration for a command only.

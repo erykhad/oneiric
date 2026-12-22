@@ -9,7 +9,8 @@ use oneiric_core::{
     ToolKind, ToolStatus, TranscriptItem,
 };
 use oneiric_provider_claude::{
-    PieceKind, Streaming, TaskOutcome, ToolKind as ClaudeTool, ToolOutcome, TranscriptPiece,
+    PieceKind, Streaming, TaskKind as ClaudeTask, TaskOutcome, ToolKind as ClaudeTool, ToolOutcome,
+    TranscriptPiece,
 };
 use tokio::sync::broadcast;
 
@@ -90,7 +91,7 @@ pub(crate) fn item(piece: TranscriptPiece, thinking_ms: Option<u64>) -> Transcri
             task_id,
             tool_id,
             description,
-            agent,
+            kind,
             background,
             agent_type,
             prompt,
@@ -98,10 +99,10 @@ pub(crate) fn item(piece: TranscriptPiece, thinking_ms: Option<u64>) -> Transcri
             task_id,
             tool_id,
             description,
-            kind: if agent {
-                TaskKind::Subagent
-            } else {
-                TaskKind::Command
+            kind: match kind {
+                ClaudeTask::Subagent => TaskKind::Subagent,
+                ClaudeTask::Command => TaskKind::Command,
+                ClaudeTask::Workflow { name } => TaskKind::Workflow { name },
             },
             background,
             agent_type,
@@ -130,7 +131,7 @@ pub(crate) fn item(piece: TranscriptPiece, thinking_ms: Option<u64>) -> Transcri
     };
     TranscriptItem {
         parent: piece.parent,
-        model: None,
+        model: piece.model,
         kind,
     }
 }
