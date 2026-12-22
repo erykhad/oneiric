@@ -525,6 +525,7 @@ impl State {
                         waiting: None,
                         stopping: false,
                         approvals: Vec::new(),
+                        plan_sent_back: false,
                     });
                 }
             }
@@ -567,9 +568,11 @@ impl State {
                 thread_id,
                 turn,
                 request_id,
-                ..
+                outcome,
             } => {
                 if let Some(current) = self.current_turn_mut(*thread_id, *turn) {
+                    current.plan_sent_back |=
+                        matches!(outcome, crate::ApprovalOutcome::PlanSentBack { .. });
                     current
                         .approvals
                         .retain(|pending| pending.request.request_id != *request_id);

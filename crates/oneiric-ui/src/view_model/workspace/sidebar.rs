@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet};
 use oneiric_protocol::github::WirePullRequest;
 use oneiric_protocol::{ThreadId, WireThreadStatus, WireWorktree, WireWorktreeStatus};
 
-use super::{Group, ProjectRow, Selection, Target, ThreadRow, group_name};
+use super::{Group, ProjectRow, Selection, Target, ThreadRow, group_name, runs_turn};
 use crate::view_model::reviews;
 use crate::view_model::usage::format_duration;
 use crate::view_model::{AgentKind, Tone, age};
@@ -182,28 +182,36 @@ pub(super) struct Shown<'a> {
     pub pull_requests: &'a HashMap<ThreadId, WirePullRequest>,
 }
 
+/// Whether the review `review` of `parent` is at work while `parent` is
+/// archived: what it needs would be out of sight on its parent's row.
+pub(super) fn works_alone(review: &ThreadRow, parent: &ThreadRow) -> bool {
+    parent.archived && !review.archived && runs_turn(review.status)
+}
+
 /// The threads the sidebar lists: `threads` without the reviews (ADR
 /// 0024), whose rows are in their parents' subagents panes, and what the
 /// first review of each parent that needs the user asks for, to show on
 /// the parent's row. An archived review keeps a row in the archive, the
-/// one place it can be taken out of.
+/// one place it can be taken out of, and one at work for an archived
+/// thread has a row of its own ([`works_alone`]).
 fn listed(threads: &[ThreadRow], now_ms: u64) -> (Vec<&ThreadRow>, HashMap<ThreadId, RowStatus>) {
-    let parents: HashSet<ThreadId> = threads.iter().map(|thread| thread.id).collect();
+    let parents: HashMap<ThreadId, &ThreadRow> =
+        threads.iter().map(|thread| (thread.id, thread)).collect();
     let mut asking = HashMap::new();
     let mut listed = Vec::with_capacity(threads.len());
     for thread in threads {
         let parent = reviews::of(thread)
             .map(|(parent, ..)| parent)
-            .filter(|parent| parents.contains(parent));
+            .and_then(|parent| parents.get(&parent).copied());
         let Some(parent) = parent else {
             listed.push(thread);
             continue;
         };
-        if thread.archived {
+        if thread.archived || works_alone(thread, parent) {
             listed.push(thread);
         }
         if let Some(needs) = RowStatus::needs_user(thread, now_ms) {
-            asking.entry(parent).or_insert(RowStatus {
+            asking.entry(parent.id).or_insert(RowStatus {
                 label: format!("Review {}", needs.label.to_lowercase()),
                 tone: needs.tone,
             });

@@ -70,15 +70,24 @@ How others do it (researched with the user, 2026-12-21):
   fails, is stopped or ends with no text reports nothing and does not wake
   the parent; retried or written to, it reports when a turn completes. It
   reports once.
-- **The first completed turn is the report, so the brief says to finish
-  first**: anything left running in the background would end in a later
-  turn, which reports nothing.
+- **The first completed turn is the report, and its last message is what
+  goes.** A turn goes on while a subagent it started in the background runs,
+  so a remark when that ends would take the place of findings written before
+  it: the brief says to finish everything first, and to repeat the findings
+  in anything written after them. Rejected: sending the turn's first message,
+  which is often only "waiting for my subagents".
+- **A review's plan is sent back at once.** In plan mode a reviewer may end in
+  a plan to accept. Nothing would reach the parent while it waited, and
+  accepting it would have the review edit the parent's folder and report
+  that. So the daemon answers it, once a turn, by asking for the findings as
+  text; a second plan in the same turn waits for the user, so a reviewer that
+  insists cannot go on forever.
 - **Findings are a message with an origin, not the user's.** Messages say
   who they are from (`origin`: the user, a brief, a review). Findings wake an
   idle thread; they join the queue of one at work; and they never resume a
   paused queue, so a thread the user stopped, or one that failed or hit a
   limit, keeps them until the user goes on. An archived thread keeps them
-  too. They can be sent now or removed, not edited.
+  too, and sends none until it is back. They can be sent now or removed, not edited.
 - **The parent decides what to do with them.** Claude reads findings after
   words of the daemon's that say whose they are, that they approve nothing
   on the user's behalf, and to check each against the code, fix what is
@@ -113,8 +122,10 @@ How others do it (researched with the user, 2026-12-21):
 - **A review has no row in the sidebar.** Its parent's is highlighted while
   the review is shown, and says "Review needs approval" (or "needs answer")
   when one waits for the user, over what the parent does but not over what
-  the parent itself needs. Search finds reviews. An archived review is out of
-  the pane and has a row in the archive, or nothing could bring it back.
+  the parent itself needs. While its parent is archived, a review at work has
+  a row of its own, or what it asks would be out of sight. Search finds
+  reviews. An archived review is out of the pane and has a row in the archive,
+  or nothing could bring it back.
 - **A review leads back to its parent** with a chevron before its title, as an
   opened subagent's header has it. Its Changes tab lists the files, but
   stages nothing and has no git foot. It has no Pull requests panel (ADR

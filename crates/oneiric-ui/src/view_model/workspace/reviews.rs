@@ -6,6 +6,7 @@
 use oneiric_protocol::git::{WireGitRunState, WireGitStatus};
 use oneiric_protocol::{ThreadId, WireCommand, WireWorktreeStatus};
 
+use super::sidebar::works_alone;
 use super::submissions::Pending;
 use super::{RightPanel, Selection, ThreadRow, WorkspaceModel, runs_turn};
 use crate::view_model::SubmissionId;
@@ -41,9 +42,15 @@ impl WorkspaceModel {
     }
 
     /// What the sidebar shows as selected: a review has no row there, so
-    /// its parent's stands for it.
+    /// its parent's stands for it, unless it works for an archived one.
     pub(super) fn sidebar_selection(&self) -> Selection {
-        self.review_parent()
+        let parent = self.review_parent();
+        let own_row = self
+            .selected_row()
+            .zip(parent.and_then(|parent| self.thread(parent)))
+            .is_some_and(|(review, parent)| works_alone(review, parent));
+        parent
+            .filter(|_| !own_row)
             .map_or(self.selection, Selection::Thread)
     }
 
@@ -565,6 +572,47 @@ mod tests {
         assert!(in_sidebar(&model, REVIEW));
         model.open_thread(REVIEW);
         assert_eq!(model.selected_thread(), Some(REVIEW));
+    }
+
+    /// Archiving a thread leaves its review running. It would be out of
+    /// sight in the archive, waiting for an answer nobody knows it needs:
+    /// while it is at work it has a row of its own, selected when it is
+    /// shown. Done, it is found through its parent again.
+    #[test]
+    fn a_review_at_work_for_an_archived_thread_has_its_own_row() {
+        let mut model = parent_with_changes();
+        model.upsert_thread(&asks(WireRequestKind::Tool));
+        assert!(!in_sidebar(&model, REVIEW));
+        model.upsert_thread(&WireThread {
+            archived_at_ms: Some(NOW),
+            ..parent_row()
+        });
+        assert!(!in_sidebar(&model, PARENT));
+        assert_eq!(
+            row_status(&model, REVIEW).unwrap().label,
+            "Needs approval",
+            "the row speaks for itself"
+        );
+        model.select_thread(REVIEW);
+        let selected = |model: &WorkspaceModel| {
+            model.entries().iter().any(|entry| {
+                matches!(
+                    entry,
+                    SidebarEntry::Thread {
+                        id: REVIEW,
+                        selected: true,
+                        ..
+                    }
+                )
+            })
+        };
+        assert!(selected(&model));
+
+        model.upsert_thread(&review_row(
+            WireReviewState::Reported,
+            WireThreadStatus::Idle,
+        ));
+        assert!(!in_sidebar(&model, REVIEW));
     }
 
     /// A review works in its parent's folder, whose pull requests are not

@@ -755,7 +755,9 @@ fn decide_command(
             };
             let thread = existing_thread(state, *thread_id)?;
             if !hidden(state, thread) {
-                return Ok(vec![asked].into());
+                let mut decision = Decision::from(vec![asked]);
+                decision.extend(review::send_plan_back(thread, current, request));
+                return Ok(decision);
             }
             // Nobody can see an archived thread to answer it: the request
             // is cancelled (claude is told no) and the turn stopped.
@@ -975,6 +977,11 @@ fn send_queued_now(
     if thread.queue.iter().any(|message| message.sending) {
         return Err(DecideError::AlreadySending(thread_id));
     }
+    // Findings that waited when it was archived wait on: a turn that ends
+    // hidden sends nothing, so those after the one sent would be stuck.
+    if hidden(state, thread) {
+        return Err(DecideError::Archiving(thread_id));
+    }
     let Some(current) = &thread.turn else {
         if preparing(thread) {
             return Err(DecideError::WorktreeNotReady(thread_id));
@@ -992,11 +999,6 @@ fn send_queued_now(
             ctx,
         ));
     };
-    // Its turn ends hidden, which sends nothing: findings that waited
-    // when it was archived wait on.
-    if hidden(state, thread) {
-        return Err(DecideError::Archiving(thread_id));
-    }
     let mut events = vec![Event::QueuedMessageSteered {
         thread_id,
         message_id,

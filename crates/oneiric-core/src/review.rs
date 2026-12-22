@@ -11,9 +11,17 @@ use crate::decide::{
     worktree_failed,
 };
 use crate::{
-    ChangesSource, DecideContext, DecideError, Decision, Event, MessageOrigin, State, Thread,
-    ThreadId, Timestamp, TurnOutcome, WorkingFolder,
+    ApprovalDecision, ApprovalRequest, ChangesSource, CurrentTurn, DecideContext, DecideError,
+    Decision, Effect, Event, MessageOrigin, ProjectRoot, RequestKind, State, Thread, ThreadId,
+    Timestamp, TurnOutcome, WorkingFolder,
 };
+
+/// What a review that ends in a plan is told: there is no plan to accept.
+/// The provider puts words of its own before it that say the user spoke,
+/// so it says who does.
+pub(crate) const NO_PLAN: &str = "oneiric answers this, not the user: this is a review, so there \
+     is no plan to accept and nothing to edit. Do not submit a plan again. Reply with all your \
+     findings as plain text and stop.";
 
 /// The thread another was started for. Fixed when that one is created.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -103,12 +111,48 @@ pub(crate) fn children(state: &State, thread_id: ThreadId) -> impl Iterator<Item
     })
 }
 
+/// The answer to a plan the review `thread` asks to accept in its running
+/// turn `current` (in plan mode a reviewer may end in one): it goes back
+/// at once, with what is wanted instead. Accepting it would have the
+/// review edit its parent's folder and report that. Once a turn: a
+/// reviewer that insists waits for the user, or it could go on forever.
+/// Nothing for any other request, or a thread that is no review.
+pub(crate) fn send_plan_back(
+    thread: &Thread,
+    current: &CurrentTurn,
+    request: &ApprovalRequest,
+) -> Decision {
+    let plan = matches!(request.kind, RequestKind::Plan { .. });
+    if !plan || !thread.is_review() || current.plan_sent_back {
+        return Decision::default();
+    }
+    let decision = ApprovalDecision::KeepPlanning {
+        feedback: Some(NO_PLAN.to_owned()),
+    };
+    Decision {
+        events: vec![Event::ApprovalResolved {
+            thread_id: thread.id,
+            turn: current.turn,
+            request_id: request.request_id.clone(),
+            outcome: decision.clone().into(),
+        }],
+        effects: vec![Effect::AnswerApproval {
+            thread_id: thread.id,
+            turn: current.turn,
+            request_id: request.request_id.clone(),
+            decision,
+        }],
+    }
+}
+
 /// A thread a review could start for now.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Reviewable {
     pub title: String,
     /// Where its changes are.
     pub folder: WorkingFolder,
+    /// Its project's folder, there after the thread's worktree is gone.
+    pub repo: Option<ProjectRoot>,
 }
 
 /// Whether a review of `thread_id` could start now, or why not: what
@@ -123,6 +167,10 @@ pub fn reviewable(state: &State, thread_id: ThreadId) -> Result<Reviewable, Deci
     Ok(Reviewable {
         title: thread.title.clone(),
         folder: git_folder(state, thread_id)?,
+        repo: thread
+            .project_id
+            .and_then(|id| state.projects.get(&id))
+            .map(|project| project.root.clone()),
     })
 }
 
@@ -229,8 +277,8 @@ mod tests {
     use super::*;
     use crate::root::abs;
     use crate::{
-        AlwaysAllow, ApprovalDecision, ApprovalRequest, Command, Effect, GitAction, PermissionMode,
-        ProjectId, RequestKind, StartFrom, TurnPoint, WorkingFolder, decide, snapshot_effects,
+        AlwaysAllow, ApprovalOutcome, Command, GitAction, PermissionMode, ProjectId, StartFrom,
+        TurnPoint, decide, snapshot_effects,
     };
 
     const REVIEW: ThreadId = ThreadId::new(2);
@@ -727,8 +775,6 @@ mod tests {
         assert_eq!(log.thread(FIRST).permission_mode, None);
     }
 
-    /// Nothing is created for a thread that is at work, hidden or has
-    /// nowhere to run git, for a review, or with nothing to ask.
     /// What the daemon asks before git reads the change: the parent's
     /// title and folder, or the refusal the command would get.
     #[test]
@@ -739,6 +785,7 @@ mod tests {
             Ok(Reviewable {
                 title: log.thread(PARENT).title.clone(),
                 folder: WorkingFolder::Worktree(worktree()),
+                repo: Some(log.state.projects[&ProjectId::new(1)].root.clone()),
             })
         );
         let log = log.then(&start_review(PARENT));
@@ -752,6 +799,8 @@ mod tests {
         );
     }
 
+    /// Nothing is created for a thread that is at work, hidden or has
+    /// nowhere to run git, for a review, or with nothing to ask.
     #[test]
     fn a_review_starts_only_for_a_quiet_thread_with_a_repository() {
         let refused = |log: &Log, parent| log.decide(&start_review(parent)).unwrap_err();
@@ -1391,6 +1440,113 @@ mod tests {
                 assert!(parent.queue.iter().all(|m| m.origin != MessageOrigin::User));
             }
         }
+    }
+
+    /// Findings that waited when the thread was archived go nowhere until
+    /// it is back: a turn there ends hidden, which would send one of them
+    /// and leave the rest waiting for nobody.
+    #[test]
+    fn an_archived_thread_sends_no_waiting_findings() {
+        let mut log = reviewed()
+            .then(&start_review(PARENT))
+            .then(&send(PARENT, "hi"));
+        log.finds(FIRST, "first");
+        log.finds(SECOND, "second");
+        log.run(&Command::ArchiveThread { thread_id: PARENT });
+        log.end(PARENT, TurnOutcome::Completed);
+        let first = log.thread(PARENT).queue[0].id;
+        assert!(log.thread(PARENT).turn.is_none());
+        assert_eq!(
+            log.decide(&send_now(first)),
+            Err(DecideError::Archiving(PARENT))
+        );
+        assert_eq!(log.queue(), ["first", "second"]);
+
+        // Back, one sent takes the other along.
+        log.run(&Command::UnarchiveThread { thread_id: PARENT });
+        log.run(&send_now(first));
+        assert_eq!(log.asked(), Some("first"));
+        log.end(PARENT, TurnOutcome::Completed);
+        assert_eq!(log.asked(), Some("second"));
+    }
+
+    fn plan_request(id: &str) -> ApprovalRequest {
+        ApprovalRequest {
+            tool: "ExitPlanMode".into(),
+            kind: RequestKind::Plan {
+                plan: "1. Fix a.rs".into(),
+            },
+            ..tool_request(id, None)
+        }
+    }
+
+    fn asks(thread_id: ThreadId, request: ApprovalRequest) -> Command {
+        Command::RequestApproval {
+            thread_id,
+            turn: 1,
+            request,
+        }
+    }
+
+    /// In plan mode a reviewer may end in a plan. There is nothing to
+    /// accept (accepting it would have the review edit its parent's
+    /// folder and report that as findings), so it is sent back at once
+    /// with what is wanted, and the review goes on to report.
+    #[test]
+    fn a_reviews_plan_is_sent_back_for_its_findings() {
+        let mut log = reviewed();
+        let decision = log.run(&asks(FIRST, plan_request("p1")));
+        let feedback = Some(NO_PLAN.to_owned());
+        assert!(
+            matches!(
+                &decision.events[..],
+                [
+                    Event::ApprovalRequested { thread_id: FIRST, .. },
+                    Event::ApprovalResolved {
+                        thread_id: FIRST,
+                        request_id,
+                        outcome: ApprovalOutcome::PlanSentBack { feedback: said },
+                        ..
+                    },
+                ] if request_id == "p1" && *said == feedback
+            ),
+            "{:?}",
+            decision.events
+        );
+        assert_eq!(
+            decision.effects,
+            [Effect::AnswerApproval {
+                thread_id: FIRST,
+                turn: 1,
+                request_id: "p1".into(),
+                decision: ApprovalDecision::KeepPlanning { feedback },
+            }]
+        );
+        assert_eq!(log.thread(FIRST).review_state(), Some(ReviewState::Running));
+        log.finds(FIRST, FINDINGS);
+        assert_eq!(log.asked(), Some(FINDINGS));
+    }
+
+    /// A reviewer that insists is not answered forever: its second plan
+    /// waits for the user, as any thread's does. So does everything else a
+    /// review asks.
+    #[test]
+    fn a_reviews_second_plan_and_other_requests_wait_for_the_user() {
+        let mut log = reviewed().then(&asks(FIRST, plan_request("p1")));
+        let waits = |log: &Log, id: ThreadId| {
+            let turn = log.thread(id).turn.as_ref().unwrap();
+            turn.approvals.len()
+        };
+        assert_eq!(waits(&log, FIRST), 0);
+        assert_eq!(log.run(&asks(FIRST, plan_request("p2"))).effects, []);
+        assert_eq!(waits(&log, FIRST), 1);
+
+        let mut tool = reviewed();
+        tool.run(&asks(FIRST, tool_request("r1", None)));
+        assert_eq!(waits(&tool, FIRST), 1);
+        let mut parent = in_checkout().then(&send(PARENT, "plan it"));
+        parent.run(&asks(PARENT, plan_request("p1")));
+        assert_eq!(waits(&parent, PARENT), 1);
     }
 
     /// Archiving either leaves the other alone, and an archived review

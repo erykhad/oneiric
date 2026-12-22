@@ -1074,6 +1074,7 @@ mod tests {
                 waiting: Some(Some(Timestamp::from_millis(9_000))),
                 approvals: Vec::new(),
                 stopping: false,
+                plan_sent_back: false,
             }),
             last_outcome: None,
             queue: Vec::new(),
@@ -1102,6 +1103,7 @@ mod tests {
                 waiting: None,
                 approvals: Vec::new(),
                 stopping: false,
+                plan_sent_back: false,
             }),
             ..waiting.clone()
         };
@@ -1132,6 +1134,7 @@ mod tests {
                     requested_at: Timestamp::from_millis(8),
                 }],
                 stopping: false,
+                plan_sent_back: false,
             }),
             ..waiting
         };

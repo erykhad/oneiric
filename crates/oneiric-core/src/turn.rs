@@ -121,6 +121,8 @@ pub struct CurrentTurn {
     pub stopping: bool,
     /// The approvals waiting for the user's answer, oldest first.
     pub approvals: Vec<PendingApproval>,
+    /// A plan of its was sent back, by the user or, in a review, at once.
+    pub plan_sent_back: bool,
 }
 
 /// A message the user sent while a turn ran, or a review's findings that

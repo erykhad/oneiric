@@ -323,10 +323,11 @@ async fn a_reviews_reply_goes_back_to_the_idle_thread_it_reviewed() {
          repository's own rules. Check each finding in the code before you report it. You may \
          run the repository's checks and tests; they see the folder as it is then.\n\
          \n\
-         End with one message: the first one you finish with is sent to that thread as it \
-         stands, and nothing after it is. So before you write it, finish everything you \
-         started (checks, tests, subagents, background commands), and do not end with a \
-         question or a progress note. For each finding, the most serious first, give the file \
+         End with one message that has all your findings: only the last message you write \
+         before you stop is sent to that thread, as it stands. So before you write it, \
+         finish everything you started (checks, tests, subagents, background commands). If \
+         you write anything after it all the same, repeat every finding there. Do not end \
+         with a question or a progress note, and do not submit a plan. For each finding, the most serious first, give the file \
          and line, what goes wrong, and when. If there is nothing worth changing, say so in \
          one line."
     );
@@ -435,6 +436,42 @@ async fn what_cannot_be_reviewed_is_refused_and_leaves_no_thread() {
         Reply::Rejected("thread-9 does not exist".into())
     );
     assert_eq!(rows(&daemon).await.len(), 2);
+}
+
+/// A thread deleted while git reads its changes gets no review, and what
+/// git kept for one goes too. The clean filter holds git there.
+#[tokio::test]
+async fn a_thread_deleted_while_its_review_is_prepared_leaves_nothing_behind() {
+    let folder = tempfile::tempdir().unwrap();
+    let root = repository(folder.path());
+    let hold = "touch ../reading; until [ -e ../go ]; do sleep 0.05; done; cat";
+    git(&root, &["config", "filter.hold.clean", hold]);
+    std::fs::write(root.join(".gitattributes"), "*.held filter=hold\n").unwrap();
+    std::fs::write(root.join("new.held"), "new\n").unwrap();
+    let daemon = TestDaemon::start().await;
+    let mut client = connect(&daemon).await;
+    let mut other = connect(&daemon).await;
+    thread_in(&mut client, &root).await;
+
+    let start = review_of(PARENT, WireChangesSource::Uncommitted);
+    let deleted_meanwhile = async {
+        for _ in 0..400 {
+            if folder.path().join("reading").exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(folder.path().join("reading").exists(), "git never read it");
+        let delete = WireCommand::DeleteThread {
+            thread_id: PARENT,
+            child_ids: Vec::new(),
+        };
+        accept(&mut other, delete).await;
+        std::fs::write(folder.path().join("go"), "").unwrap();
+    };
+    let (reply, ()) = tokio::join!(send(&mut client, start), deleted_meanwhile);
+    assert_eq!(reply, Reply::Rejected("thread-1 does not exist".into()));
+    assert_eq!(git(&root, &["for-each-ref", "refs/oneiric/"]), "");
 }
 
 /// Git itself failing is no refusal: a folder that is no repository.
