@@ -34,13 +34,36 @@ use oneiric_provider_claude::{
 };
 use oneiric_settings::Loaded;
 
+use crate::review;
+
 pub(crate) mod transcript;
 
-/// `command` as the domain has it. The setup script a new worktree runs
+/// What a client's command asks for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Asked {
+    /// A command as the domain has it, to decide at once.
+    // Boxed: far larger than a review to prepare.
+    Command(Box<Command>),
+    /// A review, which the daemon prepares before it is a command.
+    Review(review::Request),
+}
+
+/// What `command` asks for, in the domain's words. The setup script a new worktree runs
 /// (ADR 0021) is the one `settings` give now, so a new thread in a worktree
 /// and a retried setup carry it.
-pub(crate) fn command(command: WireCommand, settings: &Loaded) -> Command {
-    match command {
+pub(crate) fn command(command: WireCommand, settings: &Loaded) -> Asked {
+    let command = match command {
+        WireCommand::StartReview {
+            thread_id,
+            source,
+            model,
+        } => {
+            return Asked::Review(review::Request {
+                parent: thread_id_from_wire(thread_id),
+                source: changes_source_from_wire(source),
+                model,
+            });
+        }
         WireCommand::CreateProject { root, name } => Command::CreateProject { root, name },
         WireCommand::RenameProject { project_id, name } => Command::RenameProject {
             project_id: project_id_from_wire(project_id),
@@ -137,6 +160,10 @@ pub(crate) fn command(command: WireCommand, settings: &Loaded) -> Command {
         WireCommand::StopTurn { thread_id } => Command::StopTurn {
             thread_id: thread_id_from_wire(thread_id),
         },
+        WireCommand::StopTask { thread_id, task_id } => Command::StopTask {
+            thread_id: thread_id_from_wire(thread_id),
+            task_id,
+        },
         WireCommand::EditQueuedMessage {
             thread_id,
             message_id,
@@ -174,7 +201,8 @@ pub(crate) fn command(command: WireCommand, settings: &Loaded) -> Command {
             thread_id: thread_id_from_wire(thread_id),
             model,
         },
-    }
+    };
+    Asked::Command(Box::new(command))
 }
 
 // The core's ids and the protocol's carry the same number. Both types are
@@ -296,6 +324,15 @@ fn changes_source(source: &ChangesSource) -> WireChangesSource {
         },
         ChangesSource::Commit { sha } => WireChangesSource::Commit { sha: sha.clone() },
         ChangesSource::Turn { turn } => WireChangesSource::Turn { turn: *turn },
+    }
+}
+
+fn changes_source_from_wire(source: WireChangesSource) -> ChangesSource {
+    match source {
+        WireChangesSource::Uncommitted => ChangesSource::Uncommitted,
+        WireChangesSource::Base { branch } => ChangesSource::Base { branch },
+        WireChangesSource::Commit { sha } => ChangesSource::Commit { sha },
+        WireChangesSource::Turn { turn } => ChangesSource::Turn { turn },
     }
 }
 
@@ -788,7 +825,53 @@ mod tests {
 
     /// `wire` as the domain has it, with no settings.
     fn to_domain(wire: WireCommand) -> Command {
-        command(wire, &Loaded::default())
+        match command(wire, &Loaded::default()) {
+            Asked::Command(command) => *command,
+            Asked::Review(review) => panic!("a review to prepare: {review:?}"),
+        }
+    }
+
+    /// A review is not a command yet: the daemon writes its brief first.
+    /// What it is of is the same both ways.
+    #[test]
+    fn a_review_arrives_to_be_prepared() {
+        for source in [
+            WireChangesSource::Uncommitted,
+            WireChangesSource::Base {
+                branch: "main".into(),
+            },
+            WireChangesSource::Commit { sha: "1a2b".into() },
+            WireChangesSource::Turn { turn: 3 },
+        ] {
+            let asked = command(
+                WireCommand::StartReview {
+                    thread_id: protocol::ThreadId::new(4),
+                    source: source.clone(),
+                    model: Some("opus".into()),
+                },
+                &Loaded::default(),
+            );
+            let Asked::Review(review) = asked else {
+                panic!("not a review: {asked:?}");
+            };
+            assert_eq!(review.parent, ThreadId::new(4));
+            assert_eq!(review.model.as_deref(), Some("opus"));
+            assert_eq!(changes_source(&review.source), source);
+        }
+    }
+
+    #[test]
+    fn stopping_a_task_names_it_and_its_thread() {
+        assert_eq!(
+            to_domain(WireCommand::StopTask {
+                thread_id: protocol::ThreadId::new(4),
+                task_id: "a1".into(),
+            }),
+            Command::StopTask {
+                thread_id: ThreadId::new(4),
+                task_id: "a1".into(),
+            }
+        );
     }
 
     #[test]

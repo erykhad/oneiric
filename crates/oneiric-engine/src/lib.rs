@@ -200,6 +200,19 @@ impl EngineHandle {
         self.call(Request::GitFolder { thread_id, reply }, rx).await
     }
 
+    /// The title and folder of `thread_id` if a review of it could start
+    /// now, or why not, as [`oneiric_core::reviewable`] says of the
+    /// projection: what preparing a review asks before git reads the
+    /// change.
+    pub async fn reviewable(
+        &self,
+        thread_id: ThreadId,
+    ) -> Result<Result<oneiric_core::Reviewable, DecideError>, EngineError> {
+        let (reply, rx) = oneshot::channel();
+        self.call(Request::Reviewable { thread_id, reply }, rx)
+            .await
+    }
+
     /// The working folder of each thread in a project that neither it
     /// nor its project is archived ([`oneiric_core::State::project_folders`]),
     /// as the projection now says: what the daemon looks up pull requests

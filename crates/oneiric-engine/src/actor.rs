@@ -8,8 +8,8 @@
 use std::time::Duration;
 
 use oneiric_core::{
-    Command, DecideContext, Decision, Project, ProjectId, ProjectRoot, State, Subject, Thread,
-    ThreadId, Timestamp, WorkingFolder,
+    Command, DecideContext, Decision, Project, ProjectId, ProjectRoot, Reviewable, State, Subject,
+    Thread, ThreadId, Timestamp, WorkingFolder,
 };
 use oneiric_store::{EffectId, Store, StoreError};
 use tokio::sync::{broadcast, mpsc, oneshot};
@@ -54,6 +54,10 @@ pub(crate) enum Request {
     GitFolder {
         thread_id: ThreadId,
         reply: oneshot::Sender<Result<WorkingFolder, oneiric_core::DecideError>>,
+    },
+    Reviewable {
+        thread_id: ThreadId,
+        reply: oneshot::Sender<Result<Reviewable, oneiric_core::DecideError>>,
     },
     ProjectFolders {
         reply: oneshot::Sender<Vec<(ThreadId, WorkingFolder)>>,
@@ -213,6 +217,9 @@ impl<C: Clock> Actor<C> {
             }
             Request::GitFolder { thread_id, reply } => {
                 let _ = reply.send(oneiric_core::git_folder(&self.state, thread_id));
+            }
+            Request::Reviewable { thread_id, reply } => {
+                let _ = reply.send(oneiric_core::reviewable(&self.state, thread_id));
             }
             Request::ProjectFolders { reply } => {
                 let _ = reply.send(self.state.project_folders());

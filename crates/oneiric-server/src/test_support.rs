@@ -17,12 +17,13 @@
 // This module defines TestDaemon, which clippy.toml keeps out of src/ elsewhere.
 #![allow(clippy::disallowed_types)]
 
+use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use oneiric_core::Timestamp;
-use oneiric_engine::{Clock, EngineHandle};
+use oneiric_core::{Effect, ThreadId, Timestamp};
+use oneiric_engine::{Clock, EffectContext, EffectFuture, EngineHandle, Executor};
 pub use oneiric_github::testing::FakeGh;
 pub use oneiric_github::{Checks, IssueText, OpenPull, PrState, PullRequest, Review};
 use oneiric_protocol::settings::SettingOverride;
@@ -156,6 +157,45 @@ impl CommitDrafter for NoClaude {
     }
 }
 
+/// What a test daemon's commits asked for, kept across restarts, and the
+/// threads whose turns do not start ([`TestDaemon::hold_turns`]).
+#[derive(Clone, Default)]
+struct Effects {
+    asked: Arc<Mutex<Vec<Effect>>>,
+    held: Arc<Mutex<HashSet<ThreadId>>>,
+}
+
+/// The daemon's own executor, with every effect noted as it is asked for.
+struct Noting {
+    executor: crate::DaemonExecutor,
+    effects: Effects,
+}
+
+impl Executor for Noting {
+    fn run(&self, effect: &Effect, ctx: EffectContext) -> EffectFuture {
+        self.effects
+            .asked
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(effect.clone());
+        if let Effect::RunTurn { thread_id, .. } = effect
+            && self
+                .effects
+                .held
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains(thread_id)
+        {
+            let interrupted = effect.interrupted();
+            return Box::pin(async move {
+                ctx.stopping().await;
+                Some(interrupted)
+            });
+        }
+        self.executor.run(effect, ctx)
+    }
+}
+
 /// A daemon on an ephemeral loopback port, by default with an in-memory
 /// store. One started on disk ([`TestDaemon::start_on_disk`]) can be
 /// restarted on the same port, keeping its log or with a fresh one, so a
@@ -186,6 +226,7 @@ pub struct TestDaemon {
     claude_config: Option<oneiric_provider_claude::ConfigFeed>,
     /// What reads GitHub; kept across restarts.
     github: crate::GithubServices,
+    effects: Effects,
 }
 
 struct Running {
@@ -285,6 +326,7 @@ impl TestDaemon {
             drafter: Arc::new(NoClaude),
             claude_config: None,
             github: github_services(FakeGh::not_installed()),
+            effects: Effects::default(),
         };
         daemon.running = Running::serve(
             listener,
@@ -298,6 +340,7 @@ impl TestDaemon {
                 daemon.drafter.clone(),
                 Arc::clone(&daemon.github.gh),
             ),
+            daemon.effects.clone(),
         );
         daemon
     }
@@ -398,6 +441,43 @@ impl TestDaemon {
         read.into_iter().map(|stored| stored.event).collect()
     }
 
+    /// Every effect the daemon's commits asked for so far, in order, since
+    /// it first started. A turn's `text` is what its executor sends the
+    /// thread's `claude`, word for word.
+    pub fn effects(&self) -> Vec<Effect> {
+        self.effects
+            .asked
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Until the daemon starts again, `thread_id`'s turns are committed
+    /// but never reach a `claude`: with [`TestDaemon::crash`], a daemon
+    /// that died between the two.
+    pub fn hold_turns(&self, thread_id: ThreadId) {
+        self.effects
+            .held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(thread_id);
+    }
+
+    /// Start an on-disk daemon again, on the same port, as after a crash
+    /// at this moment: on a copy of its log as it is now. What the daemon
+    /// records as it stops goes to the log it leaves behind.
+    pub async fn crash(&mut self) {
+        let dir = self.dir.as_ref().expect("a crash needs a daemon on disk");
+        for suffix in ["", "-wal"] {
+            let file = |generation| {
+                let name = format!("state-{generation}.sqlite{suffix}");
+                dir.path().join(name)
+            };
+            std::fs::copy(file(self.generation), file(self.generation + 1)).expect("copy the log");
+        }
+        self.wipe().await;
+    }
+
     /// Stop the daemon (closing every connection) and start it again on the
     /// same port and the same log.
     pub async fn restart(&mut self) {
@@ -420,6 +500,11 @@ impl TestDaemon {
 
     async fn run_again(&mut self, store: Store) {
         self.running.stop().await;
+        self.effects
+            .held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
         let listener = TcpListener::bind(self.addr).await.expect("bind again");
         self.running = Running::serve(
             listener,
@@ -433,6 +518,7 @@ impl TestDaemon {
                 self.drafter.clone(),
                 Arc::clone(&self.github.gh),
             ),
+            self.effects.clone(),
         );
     }
 }
@@ -454,9 +540,11 @@ impl Running {
         claude: crate::ClaudeServices,
         github: crate::GithubServices,
         executor: crate::DaemonExecutor,
+        effects: Effects,
     ) -> Self {
         let clock = FixedClock(Timestamp::from_millis(FIXED_NOW_MS));
         let streaming = executor.streaming();
+        let executor = Noting { executor, effects };
         let engine = oneiric_engine::spawn(store, clock, executor).expect("engine");
         let (stop, stopped) = oneshot::channel::<()>();
         let served = engine.clone();

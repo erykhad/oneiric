@@ -61,7 +61,7 @@ pub use effect::Effect;
 pub use event::{Event, Subject};
 pub use git::{ChangesSource, GitAction, GitRun, GitRunState, GitStep, TurnPoint, thread_branch};
 pub use ids::{ProjectId, ThreadId, Timestamp};
-pub use review::{ChildRole, Parent, ReviewState};
+pub use review::{ChildRole, Parent, ReviewState, Reviewable, reviewable};
 pub use root::ProjectRoot;
 pub use start::{IssueRef, StartFrom, issue_branch};
 pub use state::{Project, SetupFailure, State, Thread, Worktree, WorktreeState};

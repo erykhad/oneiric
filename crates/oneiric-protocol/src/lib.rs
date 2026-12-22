@@ -47,6 +47,8 @@
 //! [`ServerMessage::Failed`]. If the daemon cannot tell whether a command
 //! was committed (its engine stopped), it closes the connection instead of
 //! replying; the client learns the truth from the log when it resumes.
+//! Replies name their request and mostly come in order;
+//! [`WireCommand::StartReview`]'s waits for git while later ones go out.
 //!
 //! A client that sends [`ClientMessage::WatchSettings`] gets the daemon's
 //! settings ([`ServerMessage::Settings`]) at once and again whenever they
@@ -281,9 +283,9 @@ pub enum ServerMessage {
         /// connected to.
         machine: WireMachine,
     },
-    /// The command was committed (or the setting written). A
-    /// `create_thread` names the thread it created, so the client that
-    /// asked can open it.
+    /// The command was committed (or the setting written). One that
+    /// creates a thread (`create_thread`, `start_review`) names it, so the
+    /// client that asked can open it.
     Accepted {
         request_id: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -557,11 +559,13 @@ pub enum WireCommand {
         project_id: ProjectId,
     },
     /// Hide a thread until it is unarchived, at once; repeating it changes
-    /// nothing. Its queue is cleared. A running turn goes on (its row
-    /// still says `running`, and it takes no messages) and the thread is
-    /// fully archived when the turn ends, unless the turn waits for an
-    /// approval, or asks for one later: nobody can answer it, so the
-    /// approval is cancelled and the turn stopped.
+    /// nothing. Its queue is cleared of what the user sent; findings of its
+    /// reviews (`origin`) stay in it, and later ones join them, for when it
+    /// is unarchived. Its reviews are left alone. A running turn goes on
+    /// (its row still says `running`, and it takes no messages) and the
+    /// thread is fully archived when the turn ends, unless the turn waits
+    /// for an approval, or asks for one later: nobody can answer it, so
+    /// the approval is cancelled and the turn stopped.
     ArchiveThread {
         thread_id: ThreadId,
     },
@@ -577,11 +581,14 @@ pub enum WireCommand {
         project_id: ProjectId,
         thread_ids: Vec<ThreadId>,
     },
-    /// Delete a thread; deleting it again is accepted and changes nothing.
-    /// Its agent, if running, is stopped. `child_ids` are the threads
-    /// started for it (rows whose `parent` names it) that the user was
-    /// shown when they confirmed it; left out when there are none. Nothing
-    /// starts one yet, so nothing is checked.
+    /// Delete a thread and the threads started for it (its reviews: rows
+    /// whose `parent` names it, archived ones too); deleting it again is
+    /// accepted and changes nothing. Their agents, if running, are
+    /// stopped. `child_ids` are the threads started for it that the user
+    /// was shown when they confirmed it, left out when there are none: if
+    /// it has one that is not among them, the delete is rejected and
+    /// nothing changes. Deleting a review leaves its parent as it is, with
+    /// the findings it was sent.
     DeleteThread {
         thread_id: ThreadId,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -595,6 +602,28 @@ pub enum WireCommand {
     SendMessage {
         thread_id: ThreadId,
         text: String,
+    },
+    /// Review what thread `thread_id` changed, `source`, with an agent
+    /// that has not seen the thread: a thread of its own
+    /// (`created_thread`, its row's `parent` naming this one), in the same
+    /// folder and permission mode, that is told what the user asked for
+    /// and what changed, and starts at once. The change is fixed before it
+    /// starts, so the thread may go on meanwhile. The first turn of it to
+    /// complete with a reply sends that reply back by itself, as a message
+    /// whose `origin` is the review. `model` is the reviewer's, as
+    /// `set_thread_model`'s; left out, the thread's own.
+    ///
+    /// Rejected, with no thread made, when there is nothing to review, git
+    /// knows no such branch, commit or turn, the thread runs a turn or a
+    /// git action, is archived, is in no project, has no worktree ready,
+    /// or is a review itself; `failed` when git could not say. Git reads
+    /// the change first, so the reply may come after those to later
+    /// commands.
+    StartReview {
+        thread_id: ThreadId,
+        source: git::WireChangesSource,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
     },
     /// Answer the approval `request_id` the thread's row lists: the agent
     /// runs the tool call (`allow`, this once) or is told the user declined
@@ -614,6 +643,15 @@ pub enum WireCommand {
     StopTurn {
         thread_id: ThreadId,
     },
+    /// Stop the thread's task `task_id` (a subagent, a background command
+    /// or a workflow) alone: its turn, its queue and its other tasks go
+    /// on. The task shows as stopped once the agent says it has ended
+    /// (`task_changed`). Accepted, and nothing changes, for one that has
+    /// ended already.
+    StopTask {
+        thread_id: ThreadId,
+        task_id: String,
+    },
     /// Send turn `turn`'s message again, as a new turn, as `send_message`
     /// would (queued while a turn runs). The daemon looks the message up.
     /// Rejected unless the thread's row lists the turn in `retry_turns`.
@@ -622,7 +660,7 @@ pub enum WireCommand {
         turn: u64,
     },
     /// Change a queued message's text. Rejected for one no longer queued,
-    /// or one being sent now.
+    /// one being sent now, or one that is not the user's (its `origin`).
     EditQueuedMessage {
         thread_id: ThreadId,
         message_id: u64,
@@ -1454,6 +1492,45 @@ mod tests {
             assert_eq!(serde_json::to_string(&command).unwrap(), json);
             assert_eq!(serde_json::from_str::<WireCommand>(json).unwrap(), command);
         }
+    }
+
+    /// A review says whose changes, and a model only if it is not the
+    /// thread's own.
+    #[test]
+    fn start_review_wire_format() {
+        for (source, model, json) in [
+            (
+                git::WireChangesSource::Base {
+                    branch: "main".into(),
+                },
+                Some("opus".to_owned()),
+                r#"{"type":"start_review","thread_id":7,"source":{"kind":"base","branch":"main"},"model":"opus"}"#,
+            ),
+            (
+                git::WireChangesSource::Uncommitted,
+                None,
+                r#"{"type":"start_review","thread_id":7,"source":{"kind":"uncommitted"}}"#,
+            ),
+        ] {
+            let command = WireCommand::StartReview {
+                thread_id: ThreadId::new(7),
+                source,
+                model,
+            };
+            assert_eq!(serde_json::to_string(&command).unwrap(), json);
+            assert_eq!(serde_json::from_str::<WireCommand>(json).unwrap(), command);
+        }
+    }
+
+    #[test]
+    fn stop_task_wire_format() {
+        let command = WireCommand::StopTask {
+            thread_id: ThreadId::new(7),
+            task_id: "a1b2".into(),
+        };
+        let json = r#"{"type":"stop_task","thread_id":7,"task_id":"a1b2"}"#;
+        assert_eq!(serde_json::to_string(&command).unwrap(), json);
+        assert_eq!(serde_json::from_str::<WireCommand>(json).unwrap(), command);
     }
 
     /// A request a subagent makes says which; one it does not know has

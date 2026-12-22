@@ -23,7 +23,9 @@
 //! conversation, then each change. One that asks for a commit message for
 //! a thread gets it (or why there is none) when the user's `claude` has
 //! drafted it ([`oneiric_provider_claude::CommitDrafter`], ADR 0016), while
-//! everything else keeps arriving. One that asks to watch GitHub gets
+//! everything else keeps arriving. A review of a thread's changes is
+//! prepared the same way before it is a command ([`review`], ADR 0024).
+//! One that asks to watch GitHub gets
 //! whether the user's `gh` is installed and signed in and every thread's
 //! pull request, at once and after every change ([`github`]: one query
 //! for every thread, every minute while anyone watches, and when a client
@@ -48,7 +50,7 @@ use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use oneiric_engine::{EngineError, EngineHandle, TaskChange, TranscriptChange};
+use oneiric_engine::{CommittedEvent, EngineError, EngineHandle, TaskChange, TranscriptChange};
 use oneiric_protocol::settings::{ClaudePermissionMode, SettingOverride};
 use oneiric_protocol::{ClientMessage, PROTOCOL_VERSION, ServerMessage};
 use oneiric_provider_claude::{
@@ -65,6 +67,7 @@ mod commit;
 mod git_actions;
 mod git_status;
 mod github;
+mod review;
 mod setup;
 mod start_from;
 #[cfg(feature = "test-support")]
@@ -313,10 +316,11 @@ struct Connection {
     drafter: std::sync::Arc<dyn CommitDrafter>,
     /// The user's `gh`, which lists what a worktree may start from.
     github_gh: std::sync::Arc<dyn oneiric_github::Gh>,
-    /// Commit messages being drafted for this client, and start points
-    /// being listed, each ending in its reply; dropped (and their
-    /// `claude` or `gh` killed) with the connection.
-    drafts: JoinSet<ServerMessage>,
+    /// Commit messages being drafted for this client, start points being
+    /// listed and reviews being prepared and started, each ending in its
+    /// reply (an error: the engine stopped); dropped (and their `claude`
+    /// or `gh` killed) with the connection.
+    drafts: JoinSet<Result<ServerMessage, EngineError>>,
     /// The request each task in `drafts` answers, so one whose task
     /// panicked still gets a reply.
     draft_requests: std::collections::HashMap<tokio::task::Id, u64>,
@@ -535,25 +539,20 @@ impl Connection {
                 request_id,
                 command,
             }) => {
-                let command = wire::command(command, &self.settings.borrow());
-                let reply = match self.engine.execute(command).await {
-                    Ok(events) => ServerMessage::Accepted {
-                        request_id,
-                        created_thread: wire::created_thread(&events),
-                    },
-                    Err(EngineError::Rejected(rule)) => ServerMessage::Rejected {
-                        request_id,
-                        reason: rule.to_string(),
-                    },
-                    // The store's transaction failed: nothing was committed.
-                    Err(EngineError::Store(err)) => ServerMessage::Failed {
-                        request_id,
-                        reason: err.to_string(),
-                    },
-                    // Whether it committed cannot be known: close without a
-                    // reply, and the client finds out when it resumes.
-                    Err(err @ EngineError::Stopped) => return Err(ConnectionError::Engine(err)),
+                let asked = wire::command(command, &self.settings.borrow());
+                let command = match asked {
+                    wire::Asked::Command(command) => command,
+                    wire::Asked::Review(asked) => {
+                        let engine = self.engine.clone();
+                        let task = self
+                            .drafts
+                            .spawn(async move { review::start(&engine, request_id, asked).await });
+                        self.draft_requests.insert(task.id(), request_id);
+                        return Ok(());
+                    }
                 };
+                let done = self.engine.execute(*command).await;
+                let reply = command_reply(request_id, done).map_err(ConnectionError::Engine)?;
                 self.send(&reply).await
             }
             Ok(ClientMessage::WriteSetting {
@@ -665,7 +664,8 @@ impl Connection {
                     .map_err(ConnectionError::Engine)?;
                 let drafter = self.drafter.clone();
                 let task = self.drafts.spawn(async move {
-                    commit::reply(request_id, commit::draft(drafter.as_ref(), folder).await)
+                    let drafted = commit::draft(drafter.as_ref(), folder).await;
+                    Ok(commit::reply(request_id, drafted))
                 });
                 self.draft_requests.insert(task.id(), request_id);
                 Ok(())
@@ -702,7 +702,8 @@ impl Connection {
                     .map_err(ConnectionError::Engine)?;
                 let gh = self.github_gh.clone();
                 let task = self.drafts.spawn(async move {
-                    start_from::reply(request_id, start_from::find(root, kind, query, gh).await)
+                    let found = start_from::find(root, kind, query, gh).await;
+                    Ok(start_from::reply(request_id, found))
                 });
                 self.draft_requests.insert(task.id(), request_id);
                 Ok(())
@@ -722,16 +723,17 @@ impl Connection {
         }
     }
 
-    /// Send a finished draft's reply, or, if its task panicked, say it
-    /// failed.
+    /// Send the reply a task in `drafts` ended with, or, if it panicked,
+    /// say it failed. One that found the engine stopped closes the
+    /// connection, as a command does.
     async fn drafted(
         &mut self,
-        done: Result<(tokio::task::Id, ServerMessage), tokio::task::JoinError>,
+        done: Result<(tokio::task::Id, Result<ServerMessage, EngineError>), tokio::task::JoinError>,
     ) -> Result<(), ConnectionError> {
         let (id, reply) = match done {
-            Ok((id, reply)) => (id, Some(reply)),
+            Ok((id, reply)) => (id, Some(reply.map_err(ConnectionError::Engine)?)),
             Err(err) => {
-                tracing::error!(%err, "drafting a commit message did not finish");
+                tracing::error!(%err, "answering a request did not finish");
                 (err.id(), None)
             }
         };
@@ -740,7 +742,7 @@ impl Connection {
         };
         let reply = reply.unwrap_or_else(|| ServerMessage::Failed {
             request_id,
-            reason: "drafting the commit message did not finish".into(),
+            reason: "answering this did not finish".into(),
         });
         self.send(&reply).await
     }
@@ -1045,6 +1047,32 @@ async fn changed<T>(
     match watched {
         Some(watched) => watched.changed().await,
         None => std::future::pending().await,
+    }
+}
+
+/// The reply to command `request_id`, given what the engine made of it. An
+/// engine that stopped is an error: whether the command committed cannot be
+/// known, so the connection closes without a reply, and the client finds
+/// out when it resumes.
+fn command_reply(
+    request_id: u64,
+    done: Result<Vec<CommittedEvent>, EngineError>,
+) -> Result<ServerMessage, EngineError> {
+    match done {
+        Ok(events) => Ok(ServerMessage::Accepted {
+            request_id,
+            created_thread: wire::created_thread(&events),
+        }),
+        Err(EngineError::Rejected(rule)) => Ok(ServerMessage::Rejected {
+            request_id,
+            reason: rule.to_string(),
+        }),
+        // The store's transaction failed: nothing was committed.
+        Err(EngineError::Store(err)) => Ok(ServerMessage::Failed {
+            request_id,
+            reason: err.to_string(),
+        }),
+        Err(err @ EngineError::Stopped) => Err(err),
     }
 }
 

@@ -437,7 +437,7 @@ expression: json_schema()
             "type": "object"
           },
           {
-            "description": "Hide a thread until it is unarchived, at once; repeating it changes\nnothing. Its queue is cleared. A running turn goes on (its row\nstill says `running`, and it takes no messages) and the thread is\nfully archived when the turn ends, unless the turn waits for an\napproval, or asks for one later: nobody can answer it, so the\napproval is cancelled and the turn stopped.",
+            "description": "Hide a thread until it is unarchived, at once; repeating it changes\nnothing. Its queue is cleared of what the user sent; findings of its\nreviews (`origin`) stay in it, and later ones join them, for when it\nis unarchived. Its reviews are left alone. A running turn goes on\n(its row still says `running`, and it takes no messages) and the\nthread is fully archived when the turn ends, unless the turn waits\nfor an approval, or asks for one later: nobody can answer it, so\nthe approval is cancelled and the turn stopped.",
             "properties": {
               "thread_id": {
                 "$ref": "#/$defs/ThreadId"
@@ -494,7 +494,7 @@ expression: json_schema()
             "type": "object"
           },
           {
-            "description": "Delete a thread; deleting it again is accepted and changes nothing.\nIts agent, if running, is stopped. `child_ids` are the threads\nstarted for it (rows whose `parent` names it) that the user was\nshown when they confirmed it; left out when there are none. Nothing\nstarts one yet, so nothing is checked.",
+            "description": "Delete a thread and the threads started for it (its reviews: rows\nwhose `parent` names it, archived ones too); deleting it again is\naccepted and changes nothing. Their agents, if running, are\nstopped. `child_ids` are the threads started for it that the user\nwas shown when they confirmed it, left out when there are none: if\nit has one that is not among them, the delete is rejected and\nnothing changes. Deleting a review leaves its parent as it is, with\nthe findings it was sent.",
             "properties": {
               "child_ids": {
                 "items": {
@@ -534,6 +534,33 @@ expression: json_schema()
               "type",
               "thread_id",
               "text"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Review what thread `thread_id` changed, `source`, with an agent\nthat has not seen the thread: a thread of its own\n(`created_thread`, its row's `parent` naming this one), in the same\nfolder and permission mode, that is told what the user asked for\nand what changed, and starts at once. The change is fixed before it\nstarts, so the thread may go on meanwhile. The first turn of it to\ncomplete with a reply sends that reply back by itself, as a message\nwhose `origin` is the review. `model` is the reviewer's, as\n`set_thread_model`'s; left out, the thread's own.\n\nRejected, with no thread made, when there is nothing to review, git\nknows no such branch, commit or turn, the thread runs a turn or a\ngit action, is archived, is in no project, has no worktree ready,\nor is a review itself; `failed` when git could not say. Git reads\nthe change first, so the reply may come after those to later\ncommands.",
+            "properties": {
+              "model": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "source": {
+                "$ref": "#/$defs/WireChangesSource"
+              },
+              "thread_id": {
+                "$ref": "#/$defs/ThreadId"
+              },
+              "type": {
+                "const": "start_review",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "thread_id",
+              "source"
             ],
             "type": "object"
           },
@@ -580,6 +607,27 @@ expression: json_schema()
             "type": "object"
           },
           {
+            "description": "Stop the thread's task `task_id` (a subagent, a background command\nor a workflow) alone: its turn, its queue and its other tasks go\non. The task shows as stopped once the agent says it has ended\n(`task_changed`). Accepted, and nothing changes, for one that has\nended already.",
+            "properties": {
+              "task_id": {
+                "type": "string"
+              },
+              "thread_id": {
+                "$ref": "#/$defs/ThreadId"
+              },
+              "type": {
+                "const": "stop_task",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "thread_id",
+              "task_id"
+            ],
+            "type": "object"
+          },
+          {
             "description": "Send turn `turn`'s message again, as a new turn, as `send_message`\nwould (queued while a turn runs). The daemon looks the message up.\nRejected unless the thread's row lists the turn in `retry_turns`.",
             "properties": {
               "thread_id": {
@@ -603,7 +651,7 @@ expression: json_schema()
             "type": "object"
           },
           {
-            "description": "Change a queued message's text. Rejected for one no longer queued,\nor one being sent now.",
+            "description": "Change a queued message's text. Rejected for one no longer queued,\none being sent now, or one that is not the user's (its `origin`).",
             "properties": {
               "message_id": {
                 "format": "uint64",
@@ -5205,7 +5253,7 @@ expression: json_schema()
         "type": "object"
       },
       {
-        "description": "The command was committed (or the setting written). A\n`create_thread` names the thread it created, so the client that\nasked can open it.",
+        "description": "The command was committed (or the setting written). One that\ncreates a thread (`create_thread`, `start_review`) names it, so the\nclient that asked can open it.",
         "properties": {
           "created_thread": {
             "anyOf": [

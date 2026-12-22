@@ -12,7 +12,7 @@ use crate::decide::{
 };
 use crate::{
     ChangesSource, DecideContext, DecideError, Decision, Event, MessageOrigin, State, Thread,
-    ThreadId, Timestamp, TurnOutcome,
+    ThreadId, Timestamp, TurnOutcome, WorkingFolder,
 };
 
 /// The thread another was started for. Fixed when that one is created.
@@ -103,6 +103,29 @@ pub(crate) fn children(state: &State, thread_id: ThreadId) -> impl Iterator<Item
     })
 }
 
+/// A thread a review could start for now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reviewable {
+    pub title: String,
+    /// Where its changes are.
+    pub folder: WorkingFolder,
+}
+
+/// Whether a review of `thread_id` could start now, or why not: what
+/// [`crate::Command::StartReview`] refuses by, and what the daemon asks
+/// before it has git read the change. A review is refused as one, before
+/// anything about git.
+pub fn reviewable(state: &State, thread_id: ThreadId) -> Result<Reviewable, DecideError> {
+    let thread = existing_thread(state, thread_id)?;
+    if thread.is_review() {
+        return Err(DecideError::ReviewOfReview(thread_id));
+    }
+    Ok(Reviewable {
+        title: thread.title.clone(),
+        folder: git_folder(state, thread_id)?,
+    })
+}
+
 /// Start a review of `parent_id`'s changes from `source` (see
 /// [`crate::Command::StartReview`]).
 pub(crate) fn start(
@@ -113,11 +136,8 @@ pub(crate) fn start(
     model: Option<&str>,
     ctx: DecideContext,
 ) -> Result<Decision, DecideError> {
+    let title = reviewable(state, parent_id)?.title;
     let parent = existing_thread(state, parent_id)?;
-    if parent.is_review() {
-        return Err(DecideError::ReviewOfReview(parent_id));
-    }
-    git_folder(state, parent_id)?;
     if brief.trim().is_empty() {
         return Err(DecideError::EmptyMessage);
     }
@@ -125,7 +145,7 @@ pub(crate) fn start(
     let mut events = vec![Event::ThreadCreated {
         thread_id,
         project_id: parent.project_id,
-        title: format!("Review: {}", parent.title),
+        title: format!("Review: {title}"),
         created_at: ctx.now,
         parent: Some(Parent {
             thread_id: parent_id,
@@ -709,6 +729,29 @@ mod tests {
 
     /// Nothing is created for a thread that is at work, hidden or has
     /// nowhere to run git, for a review, or with nothing to ask.
+    /// What the daemon asks before git reads the change: the parent's
+    /// title and folder, or the refusal the command would get.
+    #[test]
+    fn a_thread_that_can_be_reviewed_says_where_its_changes_are() {
+        let log = in_worktree();
+        assert_eq!(
+            reviewable(&log.state, PARENT),
+            Ok(Reviewable {
+                title: log.thread(PARENT).title.clone(),
+                folder: WorkingFolder::Worktree(worktree()),
+            })
+        );
+        let log = log.then(&start_review(PARENT));
+        assert_eq!(
+            reviewable(&log.state, FIRST),
+            Err(DecideError::ReviewOfReview(FIRST))
+        );
+        assert_eq!(
+            reviewable(&log.then(&send(PARENT, "hi")).state, PARENT),
+            Err(DecideError::TurnRunning(PARENT))
+        );
+    }
+
     #[test]
     fn a_review_starts_only_for_a_quiet_thread_with_a_repository() {
         let refused = |log: &Log, parent| log.decide(&start_review(parent)).unwrap_err();
