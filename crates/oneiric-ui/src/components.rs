@@ -50,8 +50,8 @@ use std::rc::Rc;
 
 use gpui::{
     Action, AnyElement, App, ClickEvent, Context, Div, ElementId, Hsla, IntoElement, KeyContext,
-    Keystroke, ParentElement, Pixels, RenderOnce, SharedString, Stateful, Styled, Window,
-    WindowControlArea, div, prelude::*, px, relative, svg,
+    Keystroke, MouseButton, ParentElement, Pixels, RenderOnce, SharedString, Stateful, Styled,
+    Window, WindowControlArea, div, prelude::*, px, relative, svg,
 };
 use gpui_component::kbd::Kbd;
 use gpui_component::menu::{ContextMenuExt as _, DropdownMenu, PopupMenu};
@@ -784,6 +784,12 @@ pub struct ListRow {
 type MenuBuilder = Rc<dyn Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu>;
 
 impl ListRow {
+    /// The hover group of the row whose selector is `selector`, for what
+    /// shows only while the pointer is over the row.
+    pub fn hover_group(selector: &str) -> SharedString {
+        format!("{selector}-hover").into()
+    }
+
     /// A row labelled with `tag`'s label.
     pub fn new(tag: Tag) -> Self {
         Self {
@@ -933,7 +939,7 @@ impl RenderOnce for ListRow {
             colors.element_selected,
             colors.color(Color::Muted),
         );
-        let group: SharedString = format!("{}-hover", self.tag.selector).into();
+        let group = Self::hover_group(&self.tag.selector);
         let menu_id: SharedString = format!("{}-menu", self.tag.selector).into();
         let editing = self.editor.is_some();
         let label = match self.editor {
@@ -1101,8 +1107,8 @@ impl RenderOnce for ListRow {
     }
 }
 
-/// An [`IconButton`]'s tooltip: what it says, and the action whose key it
-/// shows, as bound in the key context `context`.
+/// The tooltip of a button whose action has a key: what it says, and the
+/// action whose key it shows, as bound in the key context `context`.
 struct ButtonTooltip {
     text: SharedString,
     action: Rc<dyn Action>,
@@ -1114,7 +1120,9 @@ struct ButtonTooltip {
 /// on nothing, filled and brighter under the pointer. A button that shows
 /// or hides a panel ([`IconButton::toggle_state`]) stays filled while the
 /// panel is shown, as Zed's dock buttons do; a disabled one is dim and
-/// takes no clicks. It may have a tooltip naming what it does and its key.
+/// takes no clicks. It may have a tooltip naming what it does and its key,
+/// be reached with Tab ([`IconButton::tab_stop`]), and be hidden until its
+/// row is pointed at ([`IconButton::reveal_in`]).
 #[derive(IntoElement)]
 pub struct IconButton {
     tag: Tag,
@@ -1125,6 +1133,9 @@ pub struct IconButton {
     disabled: bool,
     badge: Option<SharedString>,
     tooltip: Option<ButtonTooltip>,
+    text_tooltip: Option<SharedString>,
+    tab_stop: bool,
+    reveal_in: Option<SharedString>,
     on_click: Option<ClickHandler>,
 }
 
@@ -1139,8 +1150,33 @@ impl IconButton {
             disabled: false,
             badge: None,
             tooltip: None,
+            text_tooltip: None,
+            tab_stop: false,
+            reveal_in: None,
             on_click: None,
         }
+    }
+
+    /// A tooltip under the pointer saying `text`, for a button with no key
+    /// of its own.
+    pub fn tooltip(mut self, text: impl Into<SharedString>) -> Self {
+        self.text_tooltip = Some(text.into());
+        self
+    }
+
+    /// Tab reaches it, and Enter or Space clicks it; its edge is in the
+    /// accent while it has focus from the keyboard.
+    pub fn tab_stop(mut self) -> Self {
+        self.tab_stop = true;
+        self
+    }
+
+    /// Hidden until the pointer is over the hover group `group` (its row's,
+    /// [`ListRow::hover_group`]) or it has focus from the keyboard; on the
+    /// row's own fill, so it can float over the row's text.
+    pub fn reveal_in(mut self, group: SharedString) -> Self {
+        self.reveal_in = Some(group);
+        self
     }
 
     /// A count after the icon, small and in the accent (how many
@@ -1240,9 +1276,28 @@ impl RenderOnce for IconButton {
                         .child(badge),
                 ),
         };
+        let (row_fill, focused) = (colors.ghost_element_hover, colors.accent);
         button
             .text_color(color)
             .when(toggled, |button| button.bg(colors.element_selected))
+            .when_some(self.reveal_in, |button, group| {
+                button
+                    .bg(row_fill)
+                    .opacity(0.)
+                    .group_hover(group, |style| style.opacity(1.))
+            })
+            .when(self.tab_stop, |button| {
+                button
+                    .tab_index(0)
+                    .focus_visible(move |style| style.opacity(1.).border_1().border_color(focused))
+            })
+            // Nor does a row it sits in see a click on it while it is dim.
+            .when(disabled, |button| {
+                button.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            })
+            .when_some(self.text_tooltip, |button, text| {
+                button.tooltip(move |window, cx| Tooltip::new(text.clone()).build(window, cx))
+            })
             .when(!disabled, |button| {
                 button
                     .cursor_pointer()
