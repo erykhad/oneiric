@@ -5,7 +5,7 @@
 
 use crate::{
     ApprovalDecision, Command, GitAction, IssueRef, PermissionMode, ProjectRoot, StartFrom,
-    ThreadId, TurnPoint, WorkingFolder, WorktreeStart,
+    ThreadId, TurnPoint, UserMessage, WorkingFolder, WorktreeStart,
 };
 
 /// A side effect a decision asks for, committed with its events so it
@@ -13,7 +13,7 @@ use crate::{
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Effect {
     /// Run the thread's turn number `turn` on its provider, starting with
-    /// `text`. If the thread's provider process is running, the executor
+    /// `message`, whose attachments the executor reads. If the thread's provider process is running, the executor
     /// hands it the message and this effect ends at once; if not, it
     /// starts one in `folder` (resuming the provider session `resume`, if
     /// any) and this effect owns it, reporting what it does (for this
@@ -25,16 +25,18 @@ pub enum Effect {
     /// as the user's setting says when it is `None`, and starts in
     /// `permission_mode`, the thread's own, or the setting's when `None`.
     /// The turn runs on `model`, the thread's own (a running process is
-    /// switched to it first), or the setting's when `None`.
+    /// switched to it first), or the setting's when `None`, thinking as
+    /// hard as `effort` says, or as the provider does by itself.
     RunTurn {
         thread_id: ThreadId,
         turn: u64,
-        text: String,
+        message: UserMessage,
         folder: WorkingFolder,
         resume: Option<String>,
         auto_resume: Option<bool>,
         permission_mode: Option<PermissionMode>,
         model: Option<String>,
+        effort: Option<String>,
     },
     /// Reopen provider session `session` in `folder` to go on with the
     /// thread's turn number `turn`, which a provider process was running
@@ -50,6 +52,7 @@ pub enum Effect {
         auto_resume: Option<bool>,
         permission_mode: Option<PermissionMode>,
         model: Option<String>,
+        effort: Option<String>,
     },
     /// Tell the thread's provider process, if one runs, that the thread's
     /// choice of auto-resume is now `auto_resume` (`None`: the user's
@@ -58,6 +61,12 @@ pub enum Effect {
     ApplyAutoResume {
         thread_id: ThreadId,
         auto_resume: Option<bool>,
+    },
+    /// Switch the thread's provider process, if one runs, to permission
+    /// mode `mode`, the thread's own from now on.
+    ApplyPermissionMode {
+        thread_id: ThreadId,
+        mode: PermissionMode,
     },
     /// Read `issue` of the repository at `repo`, which the thread starts
     /// from, and report what goes before its first message with
@@ -176,7 +185,8 @@ impl Effect {
             }
             // The process it was for went with the daemon, as above, and
             // its own effect's interruption decides what comes next.
-            Self::ApplyAutoResume { thread_id, .. } => Command::EndInterruptedTurn {
+            Self::ApplyAutoResume { thread_id, .. }
+            | Self::ApplyPermissionMode { thread_id, .. } => Command::EndInterruptedTurn {
                 thread_id: *thread_id,
             },
             // Not read again: the agent can read it by its number.
@@ -262,10 +272,11 @@ mod tests {
     #[test]
     fn an_interrupted_turn_ends_the_threads_running_turn() {
         let run = Effect::RunTurn {
+            effort: None,
             model: None,
             thread_id: ThreadId::new(2),
             turn: 1,
-            text: "hi".into(),
+            message: "hi".into(),
             folder: WorkingFolder::Home,
             resume: None,
             auto_resume: None,
@@ -287,6 +298,7 @@ mod tests {
         };
         assert_eq!(end.interrupted(), run.interrupted());
         let resume = Effect::ResumeTurn {
+            effort: None,
             model: None,
             thread_id: ThreadId::new(2),
             turn: 1,

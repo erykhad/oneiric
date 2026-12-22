@@ -35,6 +35,10 @@
 //!   (in `oneiric-server`, the one crate that may reach the engine) drives
 //!   it.
 //!
+//! - [`CommandLister`] lists the commands and skills a folder's messages
+//!   can start with ([`SlashCommand`]; ADR 0023), as `initialize` offers
+//!   them ([`UsersClaudeCommands`]).
+//!
 //! - [`CommitDrafter`] drafts a commit message for a working folder's
 //!   changes with a small model ([`DRAFT_MODEL`]) in one print-mode run of
 //!   the user's own `claude` with no tools ([`UsersClaudeDrafter`]; ADR
@@ -45,6 +49,7 @@
 //! started (ADR 0008).
 
 mod binary;
+mod commands;
 mod config;
 mod control;
 mod draft;
@@ -66,6 +71,9 @@ mod usage;
 
 pub use binary::{
     Claude, FindError, FoundBy, NEWEST_TESTED, OLDEST_TESTED, VersionError, VersionStatus,
+};
+pub use commands::{
+    CommandLister, CommandOrigin, CommandsError, Listing, SlashCommand, UsersClaudeCommands,
 };
 pub use config::{ClaudeConfig, ConfigFeed, PermissionMode, fixed_config};
 pub use control::{
@@ -89,9 +97,10 @@ pub use oneiric_process::Stopped;
 pub use probe::{ProbeError, UsageProbe, probe_usage};
 pub use run::{
     AUTO_CONTINUE_SETTING, AlwaysAllow, ApprovalAnswer, AskKind, AskedOption, AskedQuestion,
-    DENIED_MESSAGE, GivenAnswer, KEEP_PLANNING, Launch, Launcher, NO_PREFERENCE, Outcome,
-    QUESTIONS_DECLINED, QUESTIONS_NOT_BUILT, RESUME_INTERRUPTED_TURN, Run, RunEvent, RunOptions,
-    StartError, ToolApproval, TurnEnd, TurnUsage, USAGE_LIMIT_ERROR_PREFIXES, UsersClaude,
+    ContextUse, DENIED_MESSAGE, GivenAnswer, KEEP_PLANNING, Launch, Launcher, NO_PREFERENCE,
+    Outcome, QUESTIONS_DECLINED, QUESTIONS_NOT_BUILT, RESUME_INTERRUPTED_TURN, Run, RunEvent,
+    RunOptions, SentImage, StartError, ToolApproval, TurnEnd, TurnUsage,
+    USAGE_LIMIT_ERROR_PREFIXES, UsersClaude,
 };
 pub use semver::Version;
 pub use session::{
@@ -103,7 +112,7 @@ pub use status::{
     StatusSource, check_claude, monitor_status, platform_label,
 };
 pub use transcript::{
-    Change, OUTPUT_LIMIT, PieceKind, Streaming, TaskOutcome, ToolKind, ToolOutcome, ToolUse,
-    TranscriptPiece,
+    Change, Hunk, OUTPUT_LIMIT, PieceKind, Streaming, TaskOutcome, TestCounts, ToolEnd, ToolKind,
+    ToolOutcome, ToolUse, TranscriptPiece,
 };
 pub use usage::{PlanUsage, PlanWindow, WindowStatus};

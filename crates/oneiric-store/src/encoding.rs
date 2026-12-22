@@ -14,14 +14,15 @@
 //! restores the snapshot instead of migrating down).
 
 use oneiric_core::{
-    AlwaysAllow, ApprovalRequest, Effect, Event, IssueRef, PermissionMode, ProjectId, ProjectRoot,
-    SetupFailure, ThreadId, Timestamp, TurnOutcome, TurnPoint, TurnUsage, WorkingFolder,
-    WorktreeStart,
+    AlwaysAllow, ApprovalRequest, ContextUse, Effect, Event, IssueRef, PermissionMode, ProjectId,
+    ProjectRoot, SetupFailure, ThreadId, Timestamp, TurnOutcome, TurnPoint, TurnUsage, UserMessage,
+    WorkingFolder, WorktreeStart,
 };
 use serde::{Deserialize, Serialize};
 
 mod approval;
 mod git;
+mod message;
 mod start;
 mod transcript;
 
@@ -29,6 +30,7 @@ use approval::{
     StoredAlways, StoredApprovalOutcome, StoredDecision, StoredPermissionMode, StoredRequestKind,
 };
 use git::{StoredGitAction, StoredGitStep};
+use message::{StoredAttachment, attachments_of, stored_attachments};
 use start::{StoredStart, start_of, stored_start};
 use transcript::StoredItem;
 
@@ -89,6 +91,9 @@ enum Stored {
         /// Absent when the provider began the turn itself.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         text: Option<String>,
+        /// Schema 19; absent with none.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<StoredAttachment>,
         /// Milliseconds since the Unix epoch.
         started_at: u64,
     },
@@ -102,6 +107,12 @@ enum Stored {
         thread_id: u64,
         /// `null`: the thread follows the user's setting.
         model: Option<String>,
+    },
+    /// Schema 19.
+    ThreadEffortSet {
+        thread_id: u64,
+        /// `null`: as hard as the provider does by itself.
+        effort: Option<String>,
     },
     /// Schema 18.
     IssueRequested {
@@ -175,6 +186,9 @@ enum Stored {
         thread_id: u64,
         message_id: u64,
         text: String,
+        /// Schema 19; absent with none.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<StoredAttachment>,
     },
     QueuedMessageEdited {
         thread_id: u64,
@@ -282,6 +296,9 @@ enum Stored {
         reply: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         usage: Option<StoredUsage>,
+        /// The model that answered (schema 19), if the provider said.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
         /// Milliseconds since the Unix epoch.
         ended_at: u64,
     },
@@ -327,6 +344,15 @@ struct StoredUsage {
     cache_read_input_tokens: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cost_micro_usd: Option<u64>,
+    /// How full the model's context was (schema 19), if the provider said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    context: Option<StoredContext>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct StoredContext {
+    tokens: u64,
+    window: u64,
 }
 
 impl From<&TurnOutcome> for StoredOutcome {
@@ -365,6 +391,10 @@ impl From<&TurnUsage> for StoredUsage {
             cache_creation_input_tokens: usage.cache_creation_input_tokens,
             cache_read_input_tokens: usage.cache_read_input_tokens,
             cost_micro_usd: usage.cost_micro_usd,
+            context: usage.context.map(|context| StoredContext {
+                tokens: context.tokens,
+                window: context.window,
+            }),
         }
     }
 }
@@ -377,6 +407,10 @@ impl From<StoredUsage> for TurnUsage {
             cache_creation_input_tokens: usage.cache_creation_input_tokens,
             cache_read_input_tokens: usage.cache_read_input_tokens,
             cost_micro_usd: usage.cost_micro_usd,
+            context: usage.context.map(|context| ContextUse {
+                tokens: context.tokens,
+                window: context.window,
+            }),
         }
     }
 }
@@ -443,16 +477,22 @@ pub(crate) fn encode(event: &Event) -> Result<String, serde_json::Error> {
             thread_id,
             turn,
             text,
+            attachments,
             started_at,
         } => Stored::TurnStarted {
             thread_id: thread_id.get(),
             turn: *turn,
             text: text.clone(),
+            attachments: stored_attachments(attachments),
             started_at: started_at.as_millis(),
         },
         Event::ThreadModelSet { thread_id, model } => Stored::ThreadModelSet {
             thread_id: thread_id.get(),
             model: model.clone(),
+        },
+        Event::ThreadEffortSet { thread_id, effort } => Stored::ThreadEffortSet {
+            thread_id: thread_id.get(),
+            effort: effort.clone(),
         },
         Event::IssueRequested { thread_id, issue } => Stored::IssueRequested {
             thread_id: thread_id.get(),
@@ -541,10 +581,12 @@ pub(crate) fn encode(event: &Event) -> Result<String, serde_json::Error> {
             thread_id,
             message_id,
             text,
+            attachments,
         } => Stored::MessageQueued {
             thread_id: thread_id.get(),
             message_id: *message_id,
             text: text.clone(),
+            attachments: stored_attachments(attachments),
         },
         Event::QueuedMessageEdited {
             thread_id,
@@ -676,6 +718,7 @@ pub(crate) fn encode(event: &Event) -> Result<String, serde_json::Error> {
             outcome,
             reply,
             usage,
+            model,
             ended_at,
         } => Stored::TurnEnded {
             thread_id: thread_id.get(),
@@ -683,6 +726,7 @@ pub(crate) fn encode(event: &Event) -> Result<String, serde_json::Error> {
             outcome: outcome.into(),
             reply: reply.clone(),
             usage: usage.as_ref().map(StoredUsage::from),
+            model: model.clone(),
             ended_at: ended_at.as_millis(),
         },
     };
@@ -751,16 +795,22 @@ pub(crate) fn decode(payload: &str) -> Result<Event, serde_json::Error> {
             thread_id,
             turn,
             text,
+            attachments,
             started_at,
         } => Event::TurnStarted {
             thread_id: ThreadId::new(thread_id),
             turn,
             text,
+            attachments: attachments_of(attachments),
             started_at: Timestamp::from_millis(started_at),
         },
         Stored::ThreadModelSet { thread_id, model } => Event::ThreadModelSet {
             thread_id: ThreadId::new(thread_id),
             model,
+        },
+        Stored::ThreadEffortSet { thread_id, effort } => Event::ThreadEffortSet {
+            thread_id: ThreadId::new(thread_id),
+            effort,
         },
         Stored::IssueRequested {
             thread_id,
@@ -860,10 +910,12 @@ pub(crate) fn decode(payload: &str) -> Result<Event, serde_json::Error> {
             thread_id,
             message_id,
             text,
+            attachments,
         } => Event::MessageQueued {
             thread_id: ThreadId::new(thread_id),
             message_id,
             text,
+            attachments: attachments_of(attachments),
         },
         Stored::QueuedMessageEdited {
             thread_id,
@@ -995,6 +1047,7 @@ pub(crate) fn decode(payload: &str) -> Result<Event, serde_json::Error> {
             outcome,
             reply,
             usage,
+            model,
             ended_at,
         } => Event::TurnEnded {
             thread_id: ThreadId::new(thread_id),
@@ -1002,6 +1055,7 @@ pub(crate) fn decode(payload: &str) -> Result<Event, serde_json::Error> {
             outcome: outcome.into(),
             reply,
             usage: usage.map(TurnUsage::from),
+            model,
             ended_at: Timestamp::from_millis(ended_at),
         },
     })
@@ -1015,6 +1069,9 @@ enum StoredEffect {
         thread_id: u64,
         turn: u64,
         text: String,
+        /// Schema 19; absent with none.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<StoredAttachment>,
         /// The project root it runs in; absent for the home folder.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         project_root: Option<String>,
@@ -1036,6 +1093,10 @@ enum StoredEffect {
         /// setting (and in every row written before threads had one).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
+        /// Schema 19: how hard the thread's model thinks; absent: as the
+        /// provider does by itself.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effort: Option<String>,
     },
     ResumeTurn {
         thread_id: u64,
@@ -1053,6 +1114,14 @@ enum StoredEffect {
         /// setting (and in every row written before threads had one).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
+        /// Schema 19, as `run_turn`'s.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effort: Option<String>,
+    },
+    /// Schema 19.
+    ApplyPermissionMode {
+        thread_id: u64,
+        mode: StoredPermissionMode,
     },
     /// Schema 18.
     ReadIssue {
@@ -1148,22 +1217,29 @@ pub(crate) fn encode_effect(effect: &Effect) -> Result<String, serde_json::Error
         Effect::RunTurn {
             thread_id,
             turn,
-            text,
+            message,
             folder,
             resume,
             auto_resume,
             permission_mode,
             model,
+            effort,
         } => StoredEffect::RunTurn {
             thread_id: thread_id.get(),
             turn: *turn,
-            text: text.clone(),
+            text: message.text.clone(),
+            attachments: stored_attachments(&message.attachments),
             project_root: stored_root(folder),
             worktree: stored_worktree(folder),
             resume: resume.clone(),
             auto_resume: *auto_resume,
             permission_mode: permission_mode.map(StoredPermissionMode::from),
             model: model.clone(),
+            effort: effort.clone(),
+        },
+        Effect::ApplyPermissionMode { thread_id, mode } => StoredEffect::ApplyPermissionMode {
+            thread_id: thread_id.get(),
+            mode: (*mode).into(),
         },
         Effect::ResumeTurn {
             thread_id,
@@ -1173,6 +1249,7 @@ pub(crate) fn encode_effect(effect: &Effect) -> Result<String, serde_json::Error
             auto_resume,
             permission_mode,
             model,
+            effort,
         } => StoredEffect::ResumeTurn {
             thread_id: thread_id.get(),
             turn: *turn,
@@ -1182,6 +1259,7 @@ pub(crate) fn encode_effect(effect: &Effect) -> Result<String, serde_json::Error
             auto_resume: *auto_resume,
             permission_mode: permission_mode.map(StoredPermissionMode::from),
             model: model.clone(),
+            effort: effort.clone(),
         },
         Effect::ReadIssue {
             thread_id,
@@ -1295,21 +1373,31 @@ pub(crate) fn decode_effect(payload: &str) -> Result<Effect, serde_json::Error> 
             thread_id,
             turn,
             text,
+            attachments,
             project_root,
             worktree,
             resume,
             auto_resume,
             permission_mode,
             model,
+            effort,
         } => Effect::RunTurn {
             thread_id: ThreadId::new(thread_id),
             turn,
-            text,
+            message: UserMessage {
+                text,
+                attachments: attachments_of(attachments),
+            },
             folder: folder_of(project_root, worktree),
             resume,
             auto_resume,
             permission_mode: permission_mode.map(PermissionMode::from),
             model,
+            effort,
+        },
+        StoredEffect::ApplyPermissionMode { thread_id, mode } => Effect::ApplyPermissionMode {
+            thread_id: ThreadId::new(thread_id),
+            mode: mode.into(),
         },
         StoredEffect::ResumeTurn {
             thread_id,
@@ -1320,6 +1408,7 @@ pub(crate) fn decode_effect(payload: &str) -> Result<Effect, serde_json::Error> 
             auto_resume,
             permission_mode,
             model,
+            effort,
         } => Effect::ResumeTurn {
             thread_id: ThreadId::new(thread_id),
             turn,
@@ -1328,6 +1417,7 @@ pub(crate) fn decode_effect(payload: &str) -> Result<Effect, serde_json::Error> 
             auto_resume,
             permission_mode: permission_mode.map(PermissionMode::from),
             model,
+            effort,
         },
         StoredEffect::ReadIssue {
             thread_id,
@@ -1459,10 +1549,31 @@ fn folder_of(project_root: Option<String>, worktree: Option<String>) -> WorkingF
 mod tests {
     use super::*;
     use oneiric_core::{
-        AlwaysAllow, Answer, ApprovalDecision, ApprovalOutcome, FileChange, GitAction, GitStep,
-        ItemKind, PermissionMode, Question, QuestionOption, RequestKind, StartFrom, TaskEnded,
-        TaskStarted, TaskStatus, ToolCall, ToolKind, ToolStatus, TranscriptItem,
+        AlwaysAllow, Answer, ApprovalDecision, ApprovalOutcome, Attachment, DiffHunk, FileChange,
+        GitAction, GitStep, ItemKind, PermissionMode, Question, QuestionOption, RequestKind,
+        StartFrom, TaskEnded, TaskStarted, TaskStatus, TestRun, ToolCall, ToolKind, ToolResult,
+        ToolStatus, TranscriptItem,
     };
+
+    /// One of each kind of attachment.
+    fn attached() -> Vec<Attachment> {
+        vec![
+            Attachment::File {
+                path: "src/lib.rs".into(),
+            },
+            Attachment::Image {
+                path: r"C:\shots\1.png".into(),
+            },
+            Attachment::Issue(IssueRef {
+                number: 418,
+                title: "CSV emoji".into(),
+            }),
+            Attachment::PullRequest(IssueRef {
+                number: 131,
+                title: "Stream it".into(),
+            }),
+        ]
+    }
 
     /// Every event variant and exactly the JSON it is stored as. A failure
     /// here means existing databases would no longer read.
@@ -1549,6 +1660,7 @@ mod tests {
             ),
             (
                 Event::TurnStarted {
+                    attachments: Vec::new(),
                     thread_id: ThreadId::new(3),
                     turn: 1,
                     text: Some("Reply with: hello".into()),
@@ -1558,6 +1670,7 @@ mod tests {
             ),
             (
                 Event::TurnStarted {
+                    attachments: Vec::new(),
                     thread_id: ThreadId::new(3),
                     turn: 2,
                     text: None,
@@ -1585,6 +1698,96 @@ mod tests {
                     model: None,
                 },
                 r#"{"type":"thread_model_set","thread_id":3,"model":null}"#,
+            ),
+            (
+                Event::ThreadEffortSet {
+                    thread_id: ThreadId::new(3),
+                    effort: Some("high".into()),
+                },
+                r#"{"type":"thread_effort_set","thread_id":3,"effort":"high"}"#,
+            ),
+            (
+                Event::PermissionModeSet {
+                    thread_id: ThreadId::new(3),
+                    mode: PermissionMode::BypassPermissions,
+                },
+                r#"{"type":"permission_mode_set","thread_id":3,"mode":"bypass_permissions"}"#,
+            ),
+            (
+                Event::TurnStarted {
+                    thread_id: ThreadId::new(3),
+                    turn: 4,
+                    text: Some("see these".into()),
+                    attachments: attached(),
+                    started_at: Timestamp::from_millis(5),
+                },
+                r#"{"type":"turn_started","thread_id":3,"turn":4,"text":"see these","attachments":[{"kind":"file","path":"src/lib.rs"},{"kind":"image","path":"C:\\shots\\1.png"},{"kind":"issue","number":418,"title":"CSV emoji"},{"kind":"pull_request","number":131,"title":"Stream it"}],"started_at":5}"#,
+            ),
+            (
+                Event::MessageQueued {
+                    thread_id: ThreadId::new(3),
+                    message_id: 2,
+                    text: String::new(),
+                    attachments: attached()[..1].to_vec(),
+                },
+                r#"{"type":"message_queued","thread_id":3,"message_id":2,"text":"","attachments":[{"kind":"file","path":"src/lib.rs"}]}"#,
+            ),
+            (
+                Event::TurnEnded {
+                    thread_id: ThreadId::new(3),
+                    turn: 4,
+                    outcome: TurnOutcome::Completed,
+                    reply: None,
+                    usage: Some(TurnUsage {
+                        context: Some(ContextUse {
+                            tokens: 37_152,
+                            window: 1_000_000,
+                        }),
+                        ..TurnUsage::default()
+                    }),
+                    model: Some("claude-opus-5-5".into()),
+                    ended_at: Timestamp::from_millis(9),
+                },
+                r#"{"type":"turn_ended","thread_id":3,"turn":4,"outcome":{"kind":"completed"},"usage":{"input_tokens":0,"output_tokens":0,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"context":{"tokens":37152,"window":1000000}},"model":"claude-opus-5-5","ended_at":9}"#,
+            ),
+            (
+                Event::GitActionStarted {
+                    thread_id: ThreadId::new(3),
+                    turn: 4,
+                    action: GitAction::UndoTurn { turn: 4 },
+                    started_at: Timestamp::from_millis(9),
+                },
+                r#"{"type":"git_action_started","thread_id":3,"turn":4,"action":{"undo_turn":{"turn":4}},"started_at":9}"#,
+            ),
+            (
+                Event::GitStepDone {
+                    thread_id: ThreadId::new(3),
+                    turn: 4,
+                    step: GitStep::TurnUndone { files: 2 },
+                },
+                r#"{"type":"git_step_done","thread_id":3,"turn":4,"step":{"type":"turn_undone","files":2}}"#,
+            ),
+            (
+                Event::TranscriptRecorded {
+                    thread_id: ThreadId::new(3),
+                    turn: 4,
+                    item: TranscriptItem::main(ItemKind::ToolResult(ToolResult {
+                        id: "t9".into(),
+                        status: ToolStatus::Succeeded,
+                        output: None,
+                        detail: Some("6 passed".into()),
+                        tests: Some(TestRun {
+                            passed: 6,
+                            failed: 0,
+                        }),
+                        hunks: vec![DiffHunk {
+                            old_start: 1,
+                            new_start: 1,
+                            lines: vec!["-a".into(), "+b".into()],
+                        }],
+                    })),
+                },
+                r#"{"type":"transcript_recorded","thread_id":3,"turn":4,"item":{"kind":"tool_result","id":"t9","status":"succeeded","detail":"6 passed","tests":{"passed":6,"failed":0},"hunks":[{"old_start":1,"new_start":1,"lines":["-a","+b"]}]}}"#,
             ),
             (
                 Event::IssueRequested {
@@ -1903,6 +2106,7 @@ mod tests {
             ),
             (
                 Event::MessageQueued {
+                    attachments: Vec::new(),
                     thread_id: ThreadId::new(3),
                     message_id: 3,
                     text: "Also add a test".into(),
@@ -1946,11 +2150,13 @@ mod tests {
             ),
             (
                 Event::TurnEnded {
+                    model: None,
                     thread_id: ThreadId::new(3),
                     turn: 1,
                     outcome: TurnOutcome::Completed,
                     reply: Some("hello".into()),
                     usage: Some(TurnUsage {
+                        context: None,
                         input_tokens: 2,
                         output_tokens: 4,
                         cache_creation_input_tokens: 19_223,
@@ -1995,11 +2201,13 @@ mod tests {
                     item: TranscriptItem {
                         parent: None,
                         kind: ItemKind::ToolCall(ToolCall {
+                            started_at: None,
                             id: "toolu_1".into(),
                             tool: "Edit".into(),
                             kind: ToolKind::Edit,
                             target: "src/lib.rs".into(),
                             change: Some(FileChange {
+                                hunks: Vec::new(),
                                 removed: "a".into(),
                                 added: "b\nc".into(),
                                 lines_removed: 1,
@@ -2016,11 +2224,14 @@ mod tests {
                     turn: 1,
                     item: TranscriptItem {
                         parent: Some("toolu_0".into()),
-                        kind: ItemKind::ToolResult {
+                        kind: ItemKind::ToolResult(ToolResult {
+                            detail: None,
+                            hunks: Vec::new(),
+                            tests: None,
                             id: "toolu_1".into(),
                             status: ToolStatus::Denied,
                             output: Some("declined".into()),
-                        },
+                        }),
                     },
                 },
                 r#"{"type":"transcript_recorded","thread_id":3,"turn":1,"item":{"parent":"toolu_0","kind":"tool_result","id":"toolu_1","status":"denied","output":"declined"}}"#,
@@ -2103,6 +2314,7 @@ mod tests {
             ),
             (
                 Event::TurnEnded {
+                    model: None,
                     thread_id: ThreadId::new(3),
                     turn: 2,
                     outcome: TurnOutcome::Interrupted,
@@ -2114,6 +2326,7 @@ mod tests {
             ),
             (
                 Event::TurnEnded {
+                    model: None,
                     thread_id: ThreadId::new(3),
                     turn: 3,
                     outcome: TurnOutcome::UsageLimited {
@@ -2127,6 +2340,7 @@ mod tests {
             ),
             (
                 Event::TurnEnded {
+                    model: None,
                     thread_id: ThreadId::new(3),
                     turn: 4,
                     outcome: TurnOutcome::Failed {
@@ -2410,6 +2624,7 @@ mod tests {
                 | Event::ProviderSessionStarted { .. }
                 | Event::AutoResumeSet { .. }
                 | Event::ThreadModelSet { .. }
+                | Event::ThreadEffortSet { .. }
                 | Event::IssueRequested { .. }
                 | Event::PermissionModeSet { .. }
                 | Event::UsageLimitWaitStarted { .. }
@@ -2441,7 +2656,7 @@ mod tests {
                 | Event::TurnEnded { .. } => {}
             }
         }
-        assert_eq!(pinned().len(), 88);
+        assert_eq!(pinned().len(), 96);
     }
 
     /// Every effect variant and exactly the JSON it is stored as, as
@@ -2452,10 +2667,11 @@ mod tests {
         let pinned = [
             (
                 Effect::RunTurn {
+                    effort: None,
                     model: None,
                     thread_id: ThreadId::new(3),
                     turn: 2,
-                    text: "Reply with: hello".into(),
+                    message: "Reply with: hello".into(),
                     folder: WorkingFolder::Project(ProjectRoot::from_stored(
                         "C:\\work\\app".into(),
                     )),
@@ -2467,10 +2683,11 @@ mod tests {
             ),
             (
                 Effect::RunTurn {
+                    effort: None,
                     model: None,
                     thread_id: ThreadId::new(3),
                     turn: 1,
-                    text: "hi".into(),
+                    message: "hi".into(),
                     folder: WorkingFolder::Home,
                     resume: None,
                     auto_resume: None,
@@ -2480,10 +2697,11 @@ mod tests {
             ),
             (
                 Effect::RunTurn {
+                    effort: None,
                     model: None,
                     thread_id: ThreadId::new(3),
                     turn: 1,
-                    text: "hi".into(),
+                    message: "hi".into(),
                     folder: WorkingFolder::Home,
                     resume: None,
                     auto_resume: Some(false),
@@ -2493,10 +2711,11 @@ mod tests {
             ),
             (
                 Effect::RunTurn {
+                    effort: None,
                     model: None,
                     thread_id: ThreadId::new(3),
                     turn: 1,
-                    text: "hi".into(),
+                    message: "hi".into(),
                     folder: WorkingFolder::Home,
                     resume: None,
                     auto_resume: None,
@@ -2506,6 +2725,7 @@ mod tests {
             ),
             (
                 Effect::ResumeTurn {
+                    effort: None,
                     model: None,
                     thread_id: ThreadId::new(3),
                     turn: 2,
@@ -2520,6 +2740,7 @@ mod tests {
             ),
             (
                 Effect::ResumeTurn {
+                    effort: None,
                     model: None,
                     thread_id: ThreadId::new(3),
                     turn: 2,
@@ -2532,6 +2753,7 @@ mod tests {
             ),
             (
                 Effect::ResumeTurn {
+                    effort: None,
                     model: None,
                     thread_id: ThreadId::new(3),
                     turn: 2,
@@ -2551,9 +2773,10 @@ mod tests {
             ),
             (
                 Effect::RunTurn {
+                    effort: None,
                     thread_id: ThreadId::new(3),
                     turn: 1,
-                    text: "hi".into(),
+                    message: "hi".into(),
                     folder: WorkingFolder::Home,
                     resume: None,
                     auto_resume: None,
@@ -2572,6 +2795,30 @@ mod tests {
                     },
                 },
                 r#"{"type":"read_issue","thread_id":3,"repo":"C:\\work\\app","number":418,"title":"CSV emoji"}"#,
+            ),
+            (
+                Effect::ApplyPermissionMode {
+                    thread_id: ThreadId::new(3),
+                    mode: PermissionMode::Plan,
+                },
+                r#"{"type":"apply_permission_mode","thread_id":3,"mode":"plan"}"#,
+            ),
+            (
+                Effect::RunTurn {
+                    thread_id: ThreadId::new(3),
+                    turn: 4,
+                    message: UserMessage {
+                        text: "see this".into(),
+                        attachments: attached()[..1].to_vec(),
+                    },
+                    folder: WorkingFolder::Home,
+                    resume: None,
+                    auto_resume: None,
+                    permission_mode: Some(PermissionMode::Auto),
+                    model: None,
+                    effort: Some("max".into()),
+                },
+                r#"{"type":"run_turn","thread_id":3,"turn":4,"text":"see this","attachments":[{"kind":"file","path":"src/lib.rs"}],"permission_mode":"auto","effort":"max"}"#,
             ),
             (
                 Effect::ApplyAutoResume {
@@ -2658,10 +2905,11 @@ mod tests {
             ),
             (
                 Effect::RunTurn {
+                    effort: None,
                     model: None,
                     thread_id: ThreadId::new(3),
                     turn: 1,
-                    text: "hi".into(),
+                    message: "hi".into(),
                     folder: WorkingFolder::Worktree("C:\\wt\\app\\thread-3".into()),
                     resume: None,
                     auto_resume: None,
@@ -2671,6 +2919,7 @@ mod tests {
             ),
             (
                 Effect::ResumeTurn {
+                    effort: None,
                     model: None,
                     thread_id: ThreadId::new(3),
                     turn: 2,
@@ -2816,6 +3065,7 @@ mod tests {
                 Effect::RunTurn { .. }
                 | Effect::ResumeTurn { .. }
                 | Effect::ApplyAutoResume { .. }
+                | Effect::ApplyPermissionMode { .. }
                 | Effect::ReadIssue { .. }
                 | Effect::AnswerApproval { .. }
                 | Effect::StopTurn { .. }

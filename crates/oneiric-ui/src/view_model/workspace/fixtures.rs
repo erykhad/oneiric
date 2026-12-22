@@ -1,8 +1,10 @@
 //! Ready-made models for the gallery and tests.
 
+use oneiric_protocol::composer::WireAttachment;
+use oneiric_protocol::transcript::WireTask;
 use oneiric_protocol::{
-    ProjectId, ThreadId, WireApproval, WireMachine, WireProject, WireQueuedMessage, WireThread,
-    WireThreadStatus, WireWorktree, WireWorktreeStatus,
+    ProjectId, ThreadId, WireApproval, WireContextUse, WireMachine, WireProject, WireQueuedMessage,
+    WireThread, WireThreadStatus, WireWorktree, WireWorktreeStatus,
 };
 
 use super::{RightPanel, WorkspaceModel};
@@ -24,6 +26,8 @@ impl WorkspaceModel {
         // Thread 1 changed most recently, so it is first.
         let threads: Vec<WireThread> = (1..=count)
             .map(|id| WireThread {
+                context: None,
+                effort: None,
                 model: None,
                 thread_id: ThreadId::new(id),
                 project_id: None,
@@ -61,6 +65,8 @@ impl WorkspaceModel {
             new_threads_in_worktree: false,
         };
         let thread = |thread_id: u64, project_id: Option<u64>, title: &str, minutes| WireThread {
+            context: None,
+            effort: None,
             model: None,
             thread_id: ThreadId::new(thread_id),
             project_id: project_id.map(ProjectId::new),
@@ -124,6 +130,8 @@ impl WorkspaceModel {
         });
         let mut model = Self::fixture_with_projects();
         model.upsert_thread(&WireThread {
+            context: None,
+            effort: None,
             model: None,
             thread_id: ThreadId::new(4),
             project_id: Some(ProjectId::new(1)),
@@ -134,6 +142,7 @@ impl WorkspaceModel {
             queue: (1..)
                 .zip(queued)
                 .map(|(message_id, text)| WireQueuedMessage {
+                    attachments: Vec::new(),
                     message_id,
                     text: (*text).to_owned(),
                     sending: false,
@@ -171,6 +180,8 @@ impl WorkspaceModel {
             new_threads_in_worktree: false,
         });
         model.upsert_thread(&WireThread {
+            context: None,
+            effort: None,
             model: None,
             thread_id: ThreadId::new(5),
             project_id: Some(ProjectId::new(3)),
@@ -189,6 +200,8 @@ impl WorkspaceModel {
             seed: None,
         });
         model.upsert_thread(&WireThread {
+            context: None,
+            effort: None,
             model: None,
             thread_id: ThreadId::new(3),
             project_id: None,
@@ -220,6 +233,8 @@ impl WorkspaceModel {
         let mut model = Self::fixture_with_projects();
         let now = unix_now_ms();
         model.upsert_thread(&WireThread {
+            context: None,
+            effort: None,
             model: None,
             thread_id: ThreadId::new(2),
             project_id: Some(ProjectId::new(2)),
@@ -240,6 +255,8 @@ impl WorkspaceModel {
             seed: None,
         });
         model.upsert_thread(&WireThread {
+            context: None,
+            effort: None,
             model: None,
             thread_id: ThreadId::new(3),
             project_id: None,
@@ -260,6 +277,8 @@ impl WorkspaceModel {
             seed: None,
         });
         model.upsert_thread(&WireThread {
+            context: None,
+            effort: None,
             model: None,
             thread_id: ThreadId::new(1),
             project_id: Some(ProjectId::new(1)),
@@ -278,6 +297,8 @@ impl WorkspaceModel {
             seed: None,
         });
         model.upsert_thread(&WireThread {
+            context: None,
+            effort: None,
             model: None,
             thread_id: ThreadId::new(4),
             project_id: Some(ProjectId::new(1)),
@@ -306,6 +327,8 @@ impl WorkspaceModel {
         let mut model = Self::fixture_with_projects();
         let now = unix_now_ms();
         model.upsert_thread(&WireThread {
+            context: None,
+            effort: None,
             model: None,
             thread_id: ThreadId::new(4),
             project_id: Some(ProjectId::new(1)),
@@ -346,6 +369,7 @@ impl WorkspaceModel {
     pub fn fixture_with_queue(sending: bool, paused: bool) -> Self {
         let mut model = Self::fixture_with_turns();
         let queued = |id: u64, text: &str, sending| WireQueuedMessage {
+            attachments: Vec::new(),
             message_id: id,
             text: text.into(),
             sending,
@@ -359,6 +383,8 @@ impl WorkspaceModel {
             ]
         };
         model.upsert_thread(&WireThread {
+            context: None,
+            effort: None,
             model: None,
             thread_id: ThreadId::new(4),
             project_id: Some(ProjectId::new(1)),
@@ -394,11 +420,13 @@ fn fixture_machine() -> WireMachine {
 
 /// The conversation fixtures the gallery renders, one per scenario the
 /// design canvas's Conversation page draws.
-pub const CONVERSATION_FIXTURES: [&str; 23] = [
+pub const CONVERSATION_FIXTURES: [&str; 26] = [
     "conversation-empty",
     "conversation-history",
     "conversation-streaming",
     "conversation-streaming-text",
+    "conversation-edits",
+    "conversation-done",
     "conversation-tools",
     "conversation-approval",
     "conversation-denied",
@@ -409,6 +437,7 @@ pub const CONVERSATION_FIXTURES: [&str; 23] = [
     "conversation-retried",
     "conversation-interrupted",
     "conversation-background",
+    "conversation-background-running",
     "conversation-offline",
     "conversation-ask-single",
     "conversation-ask-multi",
@@ -422,9 +451,9 @@ pub const CONVERSATION_FIXTURES: [&str; 23] = [
 
 mod conversation {
     use oneiric_protocol::transcript::{
-        WireApprovalOutcome, WireEntry, WireFileChange, WireStreaming, WireTaskStatus,
-        WireToolCall, WireToolKind, WireToolStatus, WireTurn, WireTurnEnding, WireTurnHeader,
-        WireTurnOutcome,
+        WireApprovalOutcome, WireDiffHunk, WireEntry, WireFileChange, WireStreaming,
+        WireTaskStatus, WireTestRun, WireToolCall, WireToolKind, WireToolStatus, WireTurn,
+        WireTurnEnding, WireTurnHeader, WireTurnOutcome,
     };
     use oneiric_protocol::{WireApproval, WireQuestion, WireQuestionOption, WireRequestKind};
 
@@ -439,10 +468,12 @@ mod conversation {
     ) -> WireTurn {
         WireTurn {
             header: WireTurnHeader {
+                attachments: Vec::new(),
                 turn: number,
                 prompt: prompt.map(str::to_owned),
                 started_at_ms,
                 ending: ended.map(|(outcome, length)| WireTurnEnding {
+                    model: Some("Opus 5.5".into()),
                     outcome,
                     ended_at_ms: started_at_ms + length,
                     usage: None,
@@ -470,6 +501,9 @@ mod conversation {
         output: Option<&str>,
     ) -> WireEntry {
         WireEntry::Tool(WireToolCall {
+            detail: None,
+            started_at_ms: None,
+            tests: None,
             id: format!("toolu-{target}"),
             tool: match kind {
                 WireToolKind::Read => "Read",
@@ -495,11 +529,15 @@ mod conversation {
     pub(super) fn edit(target: &str, removed: &str, added: &str) -> WireEntry {
         let lines = |text: &str| u32::try_from(text.lines().count()).unwrap_or(0);
         WireEntry::Tool(WireToolCall {
+            detail: None,
+            started_at_ms: None,
+            tests: None,
             id: format!("toolu-edit-{target}"),
             tool: "Edit".into(),
             tool_kind: WireToolKind::Edit,
             target: target.into(),
             change: Some(WireFileChange {
+                hunks: Vec::new(),
                 removed: removed.into(),
                 added: added.into(),
                 lines_removed: lines(removed),
@@ -509,6 +547,71 @@ mod conversation {
             output: None,
             background: false,
         })
+    }
+
+    /// `entry`, a tool call, with what came of it in a few words
+    /// (`64 lines`) and, for a test run, how many passed and failed.
+    pub(super) fn said(entry: WireEntry, detail: &str, tests: Option<(u32, u32)>) -> WireEntry {
+        let WireEntry::Tool(mut call) = entry else {
+            unreachable!("only a tool call has a detail")
+        };
+        call.detail = Some(detail.into());
+        call.tests = tests.map(|(passed, failed)| WireTestRun { passed, failed });
+        WireEntry::Tool(call)
+    }
+
+    /// `entry`, a tool call with no result yet, started at `at_ms`.
+    pub(super) fn since(entry: WireEntry, at_ms: u64) -> WireEntry {
+        let WireEntry::Tool(mut call) = entry else {
+            unreachable!("only a tool call starts")
+        };
+        call.started_at_ms = Some(at_ms);
+        WireEntry::Tool(call)
+    }
+
+    /// Board 5's change to `target`: only its counts are shown.
+    pub(super) fn counted(target: &str, added: u32, removed: u32) -> WireEntry {
+        let WireEntry::Tool(mut call) = edit(target, "", "…") else {
+            unreachable!("edit() makes a tool entry")
+        };
+        if let Some(change) = &mut call.change {
+            change.lines_added = added;
+            change.lines_removed = removed;
+        }
+        WireEntry::Tool(call)
+    }
+
+    /// Board 11's edit, as it lies in the file.
+    pub(super) const LIMITER: [&str; 8] = [
+        "+import Redis from 'ioredis'",
+        "+import type { RequestHandler } from 'express'",
+        "+",
+        "+const redis = new Redis(process.env.REDIS_URL)",
+        "+",
+        "+// Fixed window per org. Retry-After is in seconds.",
+        "+export function rateLimit(limit: number): RequestHandler {",
+        "+  return async (req, res, next) => {",
+    ];
+
+    pub(super) fn hunked(target: &str, hunks: Vec<(u32, &[&str])>) -> WireEntry {
+        let count = |sign: char| {
+            let lines = hunks.iter().flat_map(|(_, lines)| lines.iter());
+            u32::try_from(lines.filter(|line| line.starts_with(sign)).count()).unwrap_or(0)
+        };
+        let mut entry = counted(target, count('+'), count('-'));
+        if let WireEntry::Tool(call) = &mut entry
+            && let Some(change) = &mut call.change
+        {
+            change.hunks = hunks
+                .into_iter()
+                .map(|(start, lines)| WireDiffHunk {
+                    old_start: start,
+                    new_start: start,
+                    lines: lines.iter().map(|line| (*line).to_owned()).collect(),
+                })
+                .collect();
+        }
+        entry
     }
 
     pub(super) fn background_agent(target: &str) -> WireEntry {
@@ -603,6 +706,9 @@ mod conversation {
 
     fn tool_entry(id: &str) -> WireEntry {
         WireEntry::Tool(WireToolCall {
+            detail: None,
+            started_at_ms: None,
+            tests: None,
             id: id.into(),
             tool: String::new(),
             tool_kind: WireToolKind::Other,
@@ -654,6 +760,7 @@ impl WorkspaceModel {
     pub fn fixture_typed(name: &str) -> &'static str {
         match name {
             "conversation-ask-multi" => "Also the CSV download in /api/files",
+            "conversation-edits" => "Looks good. Mount it on /api/reports too.",
             _ => "",
         }
     }
@@ -684,6 +791,12 @@ impl WorkspaceModel {
         let mut offline = false;
         let mut retry_turns = Vec::new();
         let mut permission_mode = None;
+        // Rows the user opened, a file and an issue on the composer, the
+        // folder in a repository, and an agent still running.
+        let mut open_rows: Vec<(u64, u32)> = Vec::new();
+        let mut attached = false;
+        let mut in_repository = false;
+        let mut background: Option<&str> = None;
         // A question part-answered: the first chosen, the second ticked.
         let mut progress: Option<&str> = None;
         let failed = || Outcome::Failed {
@@ -791,44 +904,140 @@ impl WorkspaceModel {
                     ],
                 )]
             }
+            // Board 11: an edit opened, a chip and a mention in the composer.
+            "conversation-edits" => {
+                open_rows = vec![(1, 1), (1, 3)];
+                attached = true;
+                vec![turn(
+                    1,
+                    Some("Add the limiter as middleware. Keep it in its own file."),
+                    ago(3),
+                    Some((Outcome::Completed, 46_000)),
+                    vec![
+                        text(
+                            "Here’s the middleware. Counts live in Redis under `rl:<org>:<minute>`, and expire with the window.",
+                        ),
+                        hunked("src/server/middleware/rateLimit.ts", vec![(1, &LIMITER)]),
+                        text(
+                            "Next I’ll mount it on `/api/export` only, so other routes aren’t affected.",
+                        ),
+                        hunked(
+                            "src/server/routes/export.ts",
+                            vec![(
+                                12,
+                                &[
+                                    " const router = Router()",
+                                    "-router.get('/export', requireOrg, handleExport)",
+                                    "+router.get('/export', requireOrg, rateLimit(10), handleExport)",
+                                    " export default router",
+                                ],
+                            )],
+                        ),
+                    ],
+                )]
+            }
+            // Board 5: what the turn changed, and what to do about it.
+            "conversation-done" => {
+                attached = true;
+                in_repository = true;
+                vec![turn(
+                    1,
+                    Some("Rate-limit /api/export: 10 requests per minute per org."),
+                    ago(6),
+                    Some((Outcome::Completed, 372_000)),
+                    vec![
+                        thought(12),
+                        counted("src/server/middleware/rateLimit.ts", 48, 0),
+                        counted("src/server/middleware/rateLimit.test.ts", 60, 0),
+                        counted("src/server/routes/export.ts", 6, 2),
+                        counted("package.json", 1, 0),
+                        said(
+                            tool(
+                                Kind::Command,
+                                "pnpm vitest rateLimit",
+                                ok,
+                                Some("✓ 6 passed"),
+                            ),
+                            "6 passed",
+                            Some((6, 0)),
+                        ),
+                        text(
+                            "Done. `/api/export` now allows 10 requests per minute per org and answers 429 with `Retry-After` in seconds. Counts are shared across instances through Redis.",
+                        ),
+                    ],
+                )]
+            }
+            "conversation-background-running" => {
+                background = Some("Count project files");
+                vec![turn(
+                    1,
+                    Some(
+                        "Count the files in the project in the background, then tell me how many there are.",
+                    ),
+                    now - 18_000,
+                    Some((Outcome::Completed, 4_000)),
+                    vec![
+                        background_agent("Count project files"),
+                        text(
+                            "The file-count agent is running in the background. I'll reply once it reports back.",
+                        ),
+                    ],
+                )]
+            }
             "conversation-tools" => vec![turn(
                 1,
                 Some("Wire the limiter into /api/export and run the tests and the linter."),
                 ago(3),
                 Some((Outcome::Completed, 108_000)),
                 vec![
-                    tool(
-                        Kind::Read,
-                        "src/server/routes/export.ts",
-                        ok,
-                        Some("export const router = Router()"),
+                    said(
+                        tool(
+                            Kind::Read,
+                            "src/server/routes/export.ts",
+                            ok,
+                            Some("export const router = Router()"),
+                        ),
+                        "64 lines",
+                        None,
                     ),
-                    tool(
-                        Kind::Search,
-                        "requireOrg",
-                        ok,
-                        Some("src/server/auth.ts\nsrc/server/routes/export.ts"),
+                    said(
+                        tool(
+                            Kind::Search,
+                            "requireOrg",
+                            ok,
+                            Some("src/server/auth.ts\nsrc/server/routes/export.ts"),
+                        ),
+                        "4 matches in 3 files",
+                        None,
                     ),
                     edit(
                         "src/server/routes/export.ts",
                         "router.get('/export', requireOrg, handleExport)",
                         "import { rateLimit } from '../middleware/rateLimit'\nrouter.get('/export', requireOrg, rateLimit({ limit: 10 }), handleExport)",
                     ),
-                    tool(
-                        Kind::Command,
-                        "pnpm vitest rateLimit",
-                        ok,
-                        Some(
-                            " RUN  v2.1.4 ~/acme-web\n✓ allows 10 requests per window\n✓ returns 429 on the 11th request\n Test Files  1 passed (1)",
+                    said(
+                        tool(
+                            Kind::Command,
+                            "pnpm vitest rateLimit",
+                            ok,
+                            Some(
+                                " RUN  v2.1.4 ~/acme-web\n✓ allows 10 requests per window\n✓ returns 429 on the 11th request\n Test Files  1 passed (1)",
+                            ),
                         ),
+                        "6 passed",
+                        Some((6, 0)),
                     ),
-                    tool(
-                        Kind::Command,
-                        "pnpm lint",
-                        Some(Status::Failed),
-                        Some(
-                            "src/server/routes/export.ts\n  3:10  error  'formatRow' is defined but never used  no-unused-vars\n1 problem (1 error, 0 warnings)",
+                    said(
+                        tool(
+                            Kind::Command,
+                            "pnpm lint",
+                            Some(Status::Failed),
+                            Some(
+                                "src/server/routes/export.ts\n  3:10  error  'formatRow' is defined but never used  no-unused-vars\n1 problem (1 error, 0 warnings)",
+                            ),
                         ),
+                        "exit code 1",
+                        None,
                     ),
                     text(
                         "The tests pass. The linter fails on an unused `formatRow` import in export.ts that was there before my change; I left it alone.",
@@ -1008,11 +1217,13 @@ impl WorkspaceModel {
                 status = WireThreadStatus::Running;
                 queue = vec![
                     WireQueuedMessage {
+                        attachments: Vec::new(),
                         message_id: 1,
                         text: "Also add a test for a burst of 20 requests".into(),
                         sending: false,
                     },
                     WireQueuedMessage {
+                        attachments: Vec::new(),
                         message_id: 2,
                         text: "Use the same key format for /api/reports".into(),
                         sending: false,
@@ -1033,7 +1244,10 @@ impl WorkspaceModel {
                             "",
                             "export const rateLimit = …",
                         ),
-                        tool(Kind::Command, "pnpm vitest rateLimit", None, None),
+                        since(
+                            tool(Kind::Command, "pnpm vitest rateLimit", None, None),
+                            now - 8_000,
+                        ),
                     ],
                 )]
             }
@@ -1347,7 +1561,12 @@ impl WorkspaceModel {
         let mut model = Self::fixture_with_projects();
         let thread_id = ThreadId::new(4);
         model.upsert_thread(&WireThread {
-            model: None,
+            context: Some(WireContextUse {
+                tokens: 374_000,
+                window: 1_000_000,
+            }),
+            effort: Some("high".into()),
+            model: Some("opus".into()),
             thread_id,
             project_id: Some(ProjectId::new(1)),
             title: "Rate-limit /api/export".into(),
@@ -1369,6 +1588,9 @@ impl WorkspaceModel {
         model.follow_selected();
         let transcript = model.transcript_mut();
         transcript.page(thread_id, None, 100, turns, earlier);
+        for (turn, index) in open_rows {
+            transcript.toggle(crate::view_model::transcript::Key { turn, index });
+        }
         if let Some(request_id) = progress {
             transcript.choose(request_id, 1);
             let _ = transcript.ask_next(request_id, "");
@@ -1377,6 +1599,43 @@ impl WorkspaceModel {
         }
         if let Some((turn, streaming)) = streaming {
             transcript.streaming(thread_id, turn, Some(streaming));
+        }
+        if attached {
+            let of = model.selection();
+            let composer = model.composer_mut();
+            composer.attach(
+                of,
+                WireAttachment::Issue {
+                    number: 412,
+                    title: "Rate-limit the exports".into(),
+                },
+            );
+            composer.attach(
+                of,
+                WireAttachment::File {
+                    path: "src/server/middleware/rateLimit.ts".into(),
+                },
+            );
+        }
+        if in_repository {
+            model
+                .changes_mut()
+                .set(thread_id, crate::view_model::changes::fixture_status());
+        }
+        if let Some(description) = background {
+            let task = crate::view_model::subagents::fixture_tasks(now)
+                .into_iter()
+                .find(|task| task.status.is_none())
+                .map(|task| WireTask {
+                    turn: 1,
+                    description: description.into(),
+                    background: true,
+                    started_at_ms: Some(now - 14_000),
+                    ..task
+                });
+            model
+                .subagents_mut()
+                .tasks(thread_id, 100, task.into_iter().collect());
         }
         if offline {
             model.set_status(crate::view_model::ConnectionStatus::Disconnected(
@@ -1413,6 +1672,9 @@ impl WorkspaceModel {
         if name == "subagent-running" {
             use oneiric_protocol::transcript::{WireEntry, WireToolCall, WireToolKind};
             let read = WireEntry::Tool(WireToolCall {
+                detail: None,
+                started_at_ms: None,
+                tests: None,
                 id: "r2".into(),
                 tool: "Read".into(),
                 tool_kind: WireToolKind::Read,

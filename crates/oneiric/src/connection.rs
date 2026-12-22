@@ -8,7 +8,8 @@
 //! arrive after each (re)connect and on change, and follows the transcript
 //! of the thread the UI last asked for ([`CommandSender::watch_transcript`]),
 //! again after each reconnect.
-//! It reconnects every second, resuming from the last change it saw. A
+//! It reconnects every second (or at once, [`CommandSender::reconnect`]),
+//! resuming from the last change it saw. A
 //! daemon that does not complete the handshake within [`CONNECT_TIMEOUT`]
 //! counts as a failed connection attempt.
 //!
@@ -27,7 +28,9 @@
 
 use std::time::Duration;
 
+use base64::Engine as _;
 use oneiric_client::{Client, Incoming, Reply, Resume};
+use oneiric_protocol::composer::{WireFoundFile, WirePlace, WireSlashCommand};
 use oneiric_protocol::git::{
     WireChangeSources, WireChangesSource, WireGitStatus, WireSourceChanges,
 };
@@ -94,6 +97,24 @@ pub enum Update {
     StartPoints {
         search: u64,
         found: Result<StartPoints, NoStartPoints>,
+    },
+    /// The files found for search `id` ([`CommandSender::find_files`]), or
+    /// why there are none.
+    FilesFound {
+        id: u64,
+        found: Result<Vec<WireFoundFile>, String>,
+    },
+    /// The commands and skills asked for under `id`
+    /// ([`CommandSender::list_commands`]), or why they are not known.
+    CommandsListed {
+        id: u64,
+        found: Result<Vec<WireSlashCommand>, String>,
+    },
+    /// Where the daemon keeps the image sent under `id`
+    /// ([`CommandSender::save_image`]), or why it does not.
+    ImageSaved {
+        id: u64,
+        saved: Result<String, String>,
     },
     /// The daemon's settings, as they now are.
     Settings {
@@ -225,6 +246,26 @@ enum Submission {
         kind: WireStartKind,
         query: String,
     },
+    /// Find files to mention in this folder.
+    FindFiles {
+        id: u64,
+        place: WirePlace,
+        query: String,
+    },
+    /// Ask which commands and skills a message in this folder can start
+    /// with.
+    ListCommands {
+        id: u64,
+        place: WirePlace,
+    },
+    /// Have the daemon keep an image.
+    SaveImage {
+        id: u64,
+        media_type: String,
+        bytes: Vec<u8>,
+    },
+    /// Try the daemon again now; nothing while connected.
+    Reconnect,
 }
 
 /// Whose request a reply answers: the workspace and the settings window
@@ -237,6 +278,11 @@ enum Origin {
     Draft(ThreadId),
     /// The start picker's search with this id.
     Search(u64),
+    /// The composer's search for files, question for commands and image,
+    /// each with its id.
+    Files(u64),
+    Commands(u64),
+    Image(u64),
 }
 
 impl Submission {
@@ -247,7 +293,11 @@ impl Submission {
             Submission::Setting(id, _) => Some(Origin::Setting(*id)),
             Submission::DraftCommitMessage(thread_id) => Some(Origin::Draft(*thread_id)),
             Submission::FindStartPoints { search, .. } => Some(Origin::Search(*search)),
+            Submission::FindFiles { id, .. } => Some(Origin::Files(*id)),
+            Submission::ListCommands { id, .. } => Some(Origin::Commands(*id)),
+            Submission::SaveImage { id, .. } => Some(Origin::Image(*id)),
             Submission::CheckProviders
+            | Submission::Reconnect
             | Submission::StageFiles { .. }
             | Submission::ReadChanges { .. }
             | Submission::ReadChangeSources(_)
@@ -277,6 +327,18 @@ impl Origin {
                     outcome => NoStartPoints::Refused(problem(&outcome)),
                 }),
             },
+            Origin::Files(id) => Update::FilesFound {
+                id,
+                found: Err(problem(&outcome)),
+            },
+            Origin::Commands(id) => Update::CommandsListed {
+                id,
+                found: Err(problem(&outcome)),
+            },
+            Origin::Image(id) => Update::ImageSaved {
+                id,
+                saved: Err(problem(&outcome)),
+            },
         }
     }
 
@@ -303,6 +365,18 @@ impl Origin {
                     base,
                     points,
                 }),
+            },
+            (Origin::Files(id), Reply::Files(files)) => Update::FilesFound {
+                id,
+                found: Ok(files),
+            },
+            (Origin::Commands(id), Reply::SlashCommands(commands)) => Update::CommandsListed {
+                id,
+                found: Ok(commands),
+            },
+            (Origin::Image(id), Reply::ImageSaved { path }) => Update::ImageSaved {
+                id,
+                saved: Ok(path),
             },
             (origin, reply) => origin.outcome(outcome(reply)),
         }
@@ -400,6 +474,34 @@ impl CommandSender {
             kind,
             query,
         });
+    }
+
+    /// Find files matching `query` in `place`'s folder. They arrive as
+    /// [`Update::FilesFound`] under `id`.
+    pub fn find_files(&self, id: u64, place: WirePlace, query: String) {
+        let _ = self.submit(Submission::FindFiles { id, place, query });
+    }
+
+    /// Ask which commands and skills a message in `place` can start with.
+    /// They arrive as [`Update::CommandsListed`] under `id`.
+    pub fn list_commands(&self, id: u64, place: WirePlace) {
+        let _ = self.submit(Submission::ListCommands { id, place });
+    }
+
+    /// Have the daemon keep an image. Where it is arrives as
+    /// [`Update::ImageSaved`] under `id`.
+    pub fn save_image(&self, id: u64, media_type: String, bytes: Vec<u8>) {
+        let _ = self.submit(Submission::SaveImage {
+            id,
+            media_type,
+            bytes,
+        });
+    }
+
+    /// Try to reach the daemon now, not once the wait between tries is
+    /// over; nothing while connected.
+    pub fn reconnect(&self) {
+        let _ = self.submit(Submission::Reconnect);
     }
 
     fn submit(&self, submission: Submission) -> Result<(), String> {
@@ -503,11 +605,10 @@ async fn run(
         if updates.send(Update::Disconnected(reason)).is_err() {
             return;
         }
+        // "Retry now" ends the wait.
         let retry = tokio::time::sleep(RETRY_AFTER);
-        if refusing_commands(retry, &mut commands, &mut following, &updates)
-            .await
-            .is_none()
-        {
+        let waited = refusing(retry, &mut commands, &mut following, &updates, true).await;
+        if matches!(waited, Refused::Shutdown) {
             return;
         }
     }
@@ -561,7 +662,7 @@ async fn serve(
                         Update::ProjectUpserted(project)
                     }
                     Ok(Incoming::Message(ServerMessage::ThreadUpserted { thread, .. })) => {
-                        Update::ThreadUpserted(thread)
+                        Update::ThreadUpserted(*thread)
                     }
                     Ok(Incoming::Message(ServerMessage::ProjectRemoved { project_id, .. })) => {
                         Update::ProjectRemoved(project_id)
@@ -632,7 +733,7 @@ async fn serve(
                         task_id,
                         seq,
                         entry,
-                    })) => Update::SubagentChanged { thread_id, task_id, seq, entry },
+                    })) => Update::SubagentChanged { thread_id, task_id, seq, entry: *entry },
                     // The daemon is about to close the connection.
                     Ok(Incoming::Message(ServerMessage::Error { message })) => break Stop::Lost(message),
                     // Nothing else is sent once connected.
@@ -688,6 +789,23 @@ async fn serve(
                             .find_start_points(project_id, kind, &query, Origin::Search(search))
                             .await
                     }
+                    Submission::FindFiles { id, place, query } => {
+                        client.find_files(place, &query, Origin::Files(id)).await
+                    }
+                    Submission::ListCommands { id, place } => {
+                        client.list_slash_commands(place, Origin::Commands(id)).await
+                    }
+                    Submission::SaveImage {
+                        id,
+                        media_type,
+                        bytes,
+                    } => {
+                        let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+                        client
+                            .save_image(media_type, data, Origin::Image(id))
+                            .await
+                    }
+                    Submission::Reconnect => Ok(()),
                     Submission::Command(id, command) => {
                         client.send_command(command, Origin::Command(id)).await
                     }
@@ -773,6 +891,10 @@ fn outcome(reply: Reply) -> CommandOutcome {
         Reply::CommitMessageDraft { .. } => CommandOutcome::Accepted,
         // Only a start picker's search gets this, read as such first.
         Reply::StartPoints { .. } => CommandOutcome::Accepted,
+        // As do only the composer's questions these.
+        Reply::Files(_) | Reply::SlashCommands(_) | Reply::ImageSaved { .. } => {
+            CommandOutcome::Accepted
+        }
     }
 }
 
@@ -786,24 +908,54 @@ async fn refusing_commands<T>(
     following: &mut Following,
     updates: &UnboundedSender<Update>,
 ) -> Option<T> {
+    match refusing(future, commands, following, updates, false).await {
+        Refused::Done(output) => Some(output),
+        Refused::Reconnect | Refused::Shutdown => None,
+    }
+}
+
+/// How [`refusing`] ended.
+enum Refused<T> {
+    Done(T),
+    /// The user asked to try the daemon now.
+    Reconnect,
+    /// The UI went away.
+    Shutdown,
+}
+
+/// [`refusing_commands`], which with `reconnects` also ends when the user
+/// asks to try the daemon now.
+async fn refusing<T>(
+    future: impl Future<Output = T>,
+    commands: &mut UnboundedReceiver<Submission>,
+    following: &mut Following,
+    updates: &UnboundedSender<Update>,
+    reconnects: bool,
+) -> Refused<T> {
     tokio::pin!(future);
     loop {
         tokio::select! {
-            output = &mut future => return Some(output),
-            command = commands.recv() => match command? {
-                Submission::Follow(thread_id) => following.thread = thread_id,
-                Submission::FollowSubagent(subagent) => following.subagent = subagent,
-                // An earlier page, a check of the providers and a git
-                // status refresh are dropped: the next connection sends the
-                // newest page and the git status as it follows the thread,
-                // and the settings window offers Check again only while
-                // connected.
-                submission => {
-                    if let Some(origin) = submission.origin() {
-                        let outcome = CommandOutcome::NotSent(NOT_CONNECTED.to_owned());
-                        updates.send(origin.outcome(outcome)).ok()?;
+            output = &mut future => return Refused::Done(output),
+            command = commands.recv() => match command {
+                None => return Refused::Shutdown,
+                Some(submission) => match submission {
+                    Submission::Reconnect if reconnects => return Refused::Reconnect,
+                    Submission::Follow(thread_id) => following.thread = thread_id,
+                    Submission::FollowSubagent(subagent) => following.subagent = subagent,
+                    // An earlier page, a check of the providers and a git
+                    // status refresh are dropped: the next connection sends
+                    // the newest page and the git status as it follows the
+                    // thread, and the settings window offers Check again
+                    // only while connected.
+                    submission => {
+                        if let Some(origin) = submission.origin() {
+                            let outcome = CommandOutcome::NotSent(NOT_CONNECTED.to_owned());
+                            if updates.send(origin.outcome(outcome)).is_err() {
+                                return Refused::Shutdown;
+                            }
+                        }
                     }
-                }
+                },
             },
         }
     }

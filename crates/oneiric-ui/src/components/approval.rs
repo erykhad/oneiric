@@ -4,7 +4,7 @@
 
 use gpui::{
     AnyElement, App, ClickEvent, IntoElement, ParentElement, Pixels, RenderOnce, Role, Styled,
-    Window, div, px,
+    Window, div, prelude::FluentBuilder as _, px,
 };
 
 use super::{ActionButton, ClickHandler};
@@ -17,6 +17,9 @@ use crate::view_model::{AlwaysButton, ApprovalCard, Tone};
 /// What the card's buttons say, and its state.
 pub const ALLOW_LABEL: &str = "Allow";
 pub const DENY_LABEL: &str = "Deny";
+/// The keys that answer the oldest card while nothing is typed.
+pub const ALLOW_KEY: &str = "Enter";
+pub const DENY_KEY: &str = "Esc";
 pub const NEEDS_APPROVAL_LABEL: &str = "Needs approval";
 
 /// The canvas's rows: what is asked, 34 tall, then its detail and the
@@ -93,7 +96,8 @@ impl RenderOnce for Approval {
             DENY_LABEL,
             self.on_deny,
         )
-        .subtle();
+        .subtle()
+        .when(card.keys, |button| button.keys(DENY_KEY));
         let always = card.always.clone().map(
             |AlwaysButton {
                  label,
@@ -122,7 +126,8 @@ impl RenderOnce for Approval {
             selector::allow_approval(&card.request_id),
             ALLOW_LABEL,
             self.on_allow,
-        );
+        )
+        .when(card.keys, |button| button.keys(ALLOW_KEY));
         let ask = div()
             .h(ASK_HEIGHT)
             .px(INSET)
@@ -200,6 +205,7 @@ pub fn preview(_window: &mut Window, cx: &mut App) -> AnyElement {
             detail: detail.map(Into::into),
             always: None,
             answering,
+            keys: !answering,
         };
     let always = |card: ApprovalCard, label, rule: Option<&str>, tooltip: &str| ApprovalCard {
         always: Some(AlwaysButton {

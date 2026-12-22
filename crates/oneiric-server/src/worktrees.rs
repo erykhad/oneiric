@@ -59,6 +59,9 @@ impl DaemonExecutor {
         drafter: Arc<dyn CommitDrafter>,
         gh: Arc<dyn oneiric_github::Gh>,
     ) -> Self {
+        // Turns read the issues and pull requests attached to their
+        // messages through the same `gh`.
+        let claude = claude.map(|claude| claude.reading_github(Arc::clone(&gh)));
         Self {
             claude,
             worktrees,

@@ -46,6 +46,12 @@ fn a_tool_row_opens_to_its_output_when_clicked(cx: &mut TestAppContext) {
     // The failed lint opens by itself.
     assert_eq!(outputs(&view, cx), [4]);
 
+    // The first row is over what this small window shows of the newest.
+    cx.update(|window, cx| {
+        view.update(cx, |view, _| view.scroll_conversation_to_top());
+        window.refresh();
+    });
+    cx.run_until_parked();
     click(cx, READ_ROW);
     assert_eq!(outputs(&view, cx), [0, 4]);
     click(cx, READ_ROW);

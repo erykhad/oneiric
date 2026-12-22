@@ -78,6 +78,7 @@ async fn thread_in_worktree(client: &mut Client<()>, root: &Path) -> ThreadId {
     };
     assert_eq!(send(client, project).await, Reply::Accepted);
     let thread = WireCommand::CreateThreadInWorktree {
+        setup: Default::default(),
         model: None,
         title: "t".into(),
         project_id: ProjectId::new(1),
@@ -102,7 +103,7 @@ async fn until_row(
                 && thread.thread_id == id
                 && done(&thread)
             {
-                return thread;
+                return *thread;
             }
         }
     };
@@ -130,6 +131,7 @@ async fn a_thread_in_a_worktree_runs_its_turns_there() {
     let mut client = connect(&daemon).await;
     let id = thread_in_worktree(&mut client, &root).await;
     let hello = WireCommand::SendMessage {
+        attachments: Vec::new(),
         thread_id: id,
         text: "Reply with exactly the word: hello".into(),
     };
@@ -181,6 +183,7 @@ async fn a_worktree_of_a_folder_that_is_not_a_repository_fails_on_the_row() {
     };
     assert!(message.contains("not a git repository"), "{message}");
     let hello = WireCommand::SendMessage {
+        attachments: Vec::new(),
         thread_id: id,
         text: "hi".into(),
     };
@@ -222,6 +225,7 @@ async fn deleting_a_thread_removes_its_worktree_and_archiving_keeps_it() {
     let mut client = connect(&daemon).await;
     let id = thread_in_worktree(&mut client, &root).await;
     let hello = WireCommand::SendMessage {
+        attachments: Vec::new(),
         thread_id: id,
         text: "Reply with exactly the word: hello".into(),
     };
@@ -320,6 +324,7 @@ async fn the_setup_script_runs_in_the_new_worktree_before_the_first_turn() {
     let mut client = connect(&daemon).await;
     let id = thread_in_worktree(&mut client, &root).await;
     let hello = WireCommand::SendMessage {
+        attachments: Vec::new(),
         thread_id: id,
         text: "Reply with exactly the word: hello".into(),
     };
@@ -361,6 +366,7 @@ async fn a_failed_setup_script_shows_on_the_row_and_holds_the_queue() {
     let mut client = connect(&daemon).await;
     let id = thread_in_worktree(&mut client, &root).await;
     let hello = WireCommand::SendMessage {
+        attachments: Vec::new(),
         thread_id: id,
         text: "hi".into(),
     };
@@ -461,6 +467,7 @@ async fn a_failed_setup_script_runs_again_on_retry_and_then_what_waited_runs() {
         ]
     );
     let hello = WireCommand::SendMessage {
+        attachments: Vec::new(),
         thread_id: id,
         text: "Reply with exactly the word: hello".into(),
     };

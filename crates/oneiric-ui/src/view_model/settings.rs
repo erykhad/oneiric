@@ -1596,6 +1596,7 @@ mod tests {
             sign_in: WireSignIn::Plan { plan: plan.into() },
             models: ["default", "opus", "sonnet"]
                 .map(|value| oneiric_protocol::providers::WireModel {
+                    efforts: Vec::new(),
                     value: value.into(),
                     label: label(value),
                     description: None,

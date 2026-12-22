@@ -55,6 +55,8 @@ fn deny_answers_it_and_the_card_goes_when_the_row_says_so(cx: &mut TestAppContex
             view.command_outcome(id, CommandOutcome::Accepted, window, cx);
             view.upsert_thread(
                 &WireThread {
+                    context: None,
+                    effort: None,
                     model: None,
                     thread_id: ThreadId::new(THREAD),
                     project_id: Some(ProjectId::new(1)),
@@ -80,4 +82,33 @@ fn deny_answers_it_and_the_card_goes_when_the_row_says_so(cx: &mut TestAppContex
     cx.run_until_parked();
     assert!(cx.debug_bounds(DENY).is_none());
     assert!(cx.debug_bounds(selector::MESSAGE_INPUT).is_some());
+}
+
+/// The card's keys answer it from the composer, but only while nothing is
+/// typed there: Enter then sends what is.
+#[gpui::test]
+fn enter_allows_and_esc_denies_while_nothing_is_typed(cx: &mut TestAppContext) {
+    let (_view, recorder, cx) = open(cx, WorkspaceModel::fixture_with_approval());
+    click(cx, selector::MESSAGE_INPUT);
+    cx.simulate_input("wait");
+    cx.simulate_keystrokes("escape");
+    assert!(recorder.sent().is_empty());
+    cx.simulate_keystrokes("enter");
+    assert!(matches!(
+        &recorder.sent()[..],
+        [WireCommand::SendMessage { text, .. }] if text == "wait"
+    ));
+    cx.simulate_keystrokes("enter");
+    assert_eq!(recorder.sent()[1..], [answer(WireApprovalDecision::Allow)]);
+    // Its answer is on its way.
+    cx.simulate_keystrokes("escape");
+    assert_eq!(recorder.sent().len(), 2);
+}
+
+#[gpui::test]
+fn esc_denies_with_nothing_typed(cx: &mut TestAppContext) {
+    let (_view, recorder, cx) = open(cx, WorkspaceModel::fixture_with_approval());
+    click(cx, selector::MESSAGE_INPUT);
+    cx.simulate_keystrokes("escape");
+    assert_eq!(recorder.sent(), [answer(WireApprovalDecision::Deny)]);
 }

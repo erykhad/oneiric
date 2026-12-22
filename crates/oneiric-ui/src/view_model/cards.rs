@@ -286,8 +286,12 @@ impl PlanState {
             None => Self::Pending,
             Some(WireApprovalOutcome::PlanApproved { mode }) => Self::Approved {
                 mode: match mode {
-                    WirePermissionMode::AcceptEdits => "auto-accept edits",
-                    WirePermissionMode::Default => "ask before edits",
+                    WirePermissionMode::AcceptEdits
+                    | WirePermissionMode::Auto
+                    | WirePermissionMode::BypassPermissions => "auto-accept edits",
+                    WirePermissionMode::Default
+                    | WirePermissionMode::Plan
+                    | WirePermissionMode::DontAsk => "ask before edits",
                 },
             },
             Some(WireApprovalOutcome::PlanSentBack { feedback }) => Self::SentBack {

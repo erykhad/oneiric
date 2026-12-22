@@ -408,7 +408,12 @@ impl WorkspaceView {
 
     /// The user picked `choice`: send it with the box's message, or ask
     /// first.
-    fn click_git(&mut self, choice: GitChoice, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn click_git(
+        &mut self,
+        choice: GitChoice,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let message = self.commit_box.text(cx);
         let click = self.model.click_git(choice, &message);
         self.git_clicked(click, cx);

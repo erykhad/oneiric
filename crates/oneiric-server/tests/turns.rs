@@ -44,6 +44,7 @@ async fn send(client: &mut Client<()>, command: WireCommand) -> Reply {
 
 async fn create_thread(client: &mut Client<()>) -> ThreadId {
     let command = WireCommand::CreateThread {
+        setup: Default::default(),
         issue: None,
         model: None,
         title: "t".into(),
@@ -57,6 +58,7 @@ async fn create_thread(client: &mut Client<()>) -> ThreadId {
 
 fn message(thread_id: ThreadId, text: &str) -> WireCommand {
     WireCommand::SendMessage {
+        attachments: Vec::new(),
         thread_id,
         text: text.into(),
     }
@@ -134,6 +136,7 @@ async fn a_threads_own_model_starts_claude_and_a_later_choice_switches_it() {
     let daemon = TestDaemon::start_on_disk_with_claude(claude.clone()).await;
     let mut client = connect(&daemon).await;
     let command = WireCommand::CreateThread {
+        setup: Default::default(),
         title: "t".into(),
         project_id: None,
         model: Some("haiku".into()),
@@ -235,6 +238,7 @@ async fn claudes_own_pick_names_no_model() {
     let daemon = TestDaemon::start_on_disk_with_claude(claude.clone()).await;
     let mut client = connect(&daemon).await;
     let command = WireCommand::CreateThread {
+        setup: Default::default(),
         title: "t".into(),
         project_id: None,
         model: Some("default".into()),
@@ -281,7 +285,7 @@ async fn until_queue(
                     .eq(queued.iter().copied())
                 && thread.queue_paused == paused
             {
-                return thread;
+                return *thread;
             }
         }
     };
@@ -429,7 +433,7 @@ async fn until_asked(client: &mut Client<()>, id: ThreadId) -> WireThread {
                 && thread.thread_id == id
                 && thread.status == WireThreadStatus::NeedsApproval
             {
-                return thread;
+                return *thread;
             }
         }
     };

@@ -10,7 +10,9 @@
 //! or changed in place, so an entry's index in its turn never changes and
 //! a client can take a change to one entry on its own.
 
-use crate::{ApprovalOutcome, ApprovalRequest, Event, GitRun, Timestamp, TurnOutcome, TurnUsage};
+use crate::{
+    ApprovalOutcome, ApprovalRequest, Attachment, Event, GitRun, Timestamp, TurnOutcome, TurnUsage,
+};
 
 /// One finished piece of a turn, as the provider's adapter worked it out.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,11 +29,15 @@ impl TranscriptItem {
         Self { parent: None, kind }
     }
 
-    /// The item as committed at `now`: a task's start or end gets the time
-    /// (unless it has one), so a client can say how long a task ran.
+    /// The item as committed at `now`: a tool call, and a task's start or
+    /// end, get the time (unless they have one), so a client can say how
+    /// long one has run.
     #[must_use]
     pub fn stamped(mut self, now: Timestamp) -> Self {
         match &mut self.kind {
+            ItemKind::ToolCall(call) => {
+                call.started_at.get_or_insert(now);
+            }
             ItemKind::TaskStarted(started) => {
                 started.started_at.get_or_insert(now);
             }
@@ -58,13 +64,7 @@ pub enum ItemKind {
     /// The agent called a tool.
     ToolCall(ToolCall),
     /// A tool call's result.
-    ToolResult {
-        /// The call's id ([`ToolCall::id`]).
-        id: String,
-        status: ToolStatus,
-        /// What it printed or returned, shortened by the adapter.
-        output: Option<String>,
-    },
+    ToolResult(ToolResult),
     /// A task (a subagent, or a command) started; it may run on after
     /// the turn, in the background.
     TaskStarted(TaskStarted),
@@ -84,6 +84,44 @@ pub struct ToolCall {
     pub target: String,
     /// For a change to a file: what it replaces and with what, shortened.
     pub change: Option<FileChange>,
+    /// When it was committed, as [`TaskStarted::started_at`].
+    pub started_at: Option<Timestamp>,
+}
+
+/// A tool call's result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolResult {
+    /// The call's id ([`ToolCall::id`]).
+    pub id: String,
+    pub status: ToolStatus,
+    /// What it printed or returned, shortened by the adapter.
+    pub output: Option<String>,
+    /// What came of it in a few words ("64 lines", "exit code 1"), if the
+    /// adapter can say.
+    pub detail: Option<String>,
+    /// The tests it ran, for a command whose output says.
+    pub tests: Option<TestRun>,
+    /// Where in the file its change went, for an edit of one that was
+    /// there, in order.
+    pub hunks: Vec<DiffHunk>,
+}
+
+/// How many tests a command ran, as its output says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TestRun {
+    pub passed: u32,
+    pub failed: u32,
+}
+
+/// Lines of a file an edit changed, with a few around them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiffHunk {
+    /// The number of its first line before the edit, and after it.
+    pub old_start: u32,
+    pub new_start: u32,
+    /// Its lines, each starting with ` ` (kept), `-` (removed) or `+`
+    /// (added).
+    pub lines: Vec<String>,
 }
 
 /// What kind of thing a tool call does, so a client can word it.
@@ -109,9 +147,29 @@ pub struct FileChange {
     pub removed: String,
     /// The text it puts there.
     pub added: String,
-    /// How many lines it removes and adds, counted before shortening.
+    /// How many lines it removes and adds, counted before shortening:
+    /// from its hunks once there are any, which leave out lines the edit
+    /// names but keeps.
     pub lines_removed: u32,
     pub lines_added: u32,
+    /// Where in the file it went, once its result said.
+    pub hunks: Vec<DiffHunk>,
+}
+
+impl FileChange {
+    /// Take where the change went from its result.
+    fn place(&mut self, hunks: &[DiffHunk]) {
+        if hunks.is_empty() {
+            return;
+        }
+        let count = |sign: char| {
+            let lines = hunks.iter().flat_map(|hunk| &hunk.lines);
+            u32::try_from(lines.filter(|line| line.starts_with(sign)).count()).unwrap_or(u32::MAX)
+        };
+        self.lines_removed = count('-');
+        self.lines_added = count('+');
+        self.hunks = hunks.to_vec();
+    }
 }
 
 /// How a tool call went.
@@ -186,6 +244,9 @@ pub enum Entry {
         call: ToolCall,
         status: Option<ToolStatus>,
         output: Option<String>,
+        /// What came of it in a few words ([`ToolResult::detail`]).
+        detail: Option<String>,
+        tests: Option<TestRun>,
         /// It started a task that runs in the background.
         background: bool,
     },
@@ -225,6 +286,8 @@ pub struct TurnEnding {
     pub reply: Option<String>,
     pub ended_at: Timestamp,
     pub usage: Option<TurnUsage>,
+    /// The model that answered, by its full name, if the provider said.
+    pub model: Option<String>,
 }
 
 /// One turn's transcript, folded from its events.
@@ -233,6 +296,8 @@ pub struct TurnTranscript {
     pub turn: u64,
     /// The user's message; `None` for a turn the provider began itself.
     pub prompt: Option<String>,
+    /// What the user attached to the message.
+    pub attachments: Vec<Attachment>,
     pub started_at: Timestamp,
     /// The user asked to stop it.
     pub stop_requested: bool,
@@ -256,10 +321,16 @@ pub enum Changed {
 
 impl TurnTranscript {
     /// The transcript a turn starts with, from its `TurnStarted` event.
-    pub fn started(turn: u64, prompt: Option<String>, started_at: Timestamp) -> Self {
+    pub fn started(
+        turn: u64,
+        prompt: Option<String>,
+        attachments: Vec<Attachment>,
+        started_at: Timestamp,
+    ) -> Self {
         Self {
             turn,
             prompt,
+            attachments,
             started_at,
             stop_requested: false,
             ending: None,
@@ -349,6 +420,7 @@ impl TurnTranscript {
                 outcome,
                 reply,
                 usage,
+                model,
                 ended_at,
                 ..
             } if *turn == self.turn => {
@@ -368,6 +440,7 @@ impl TurnTranscript {
                     reply: reply.clone(),
                     ended_at: *ended_at,
                     usage: *usage,
+                    model: model.clone(),
                 });
                 Changed::Turn
             }
@@ -383,7 +456,7 @@ impl TurnTranscript {
             ItemKind::Text { .. }
             | ItemKind::Thinking { .. }
             | ItemKind::ToolCall(_)
-            | ItemKind::ToolResult { .. } => Changed::Nothing,
+            | ItemKind::ToolResult(_) => Changed::Nothing,
             ItemKind::TaskStarted(started) => {
                 self.own_tasks.push(started.task_id.clone());
                 self.mark_background(started)
@@ -467,20 +540,30 @@ fn fold_piece(entries: &mut Vec<Entry>, kind: &ItemKind) -> Option<Changed> {
                 call: call.clone(),
                 status: None,
                 output: None,
+                detail: None,
+                tests: None,
                 background: false,
             },
         ),
-        ItemKind::ToolResult { id, status, output } => match tool_mut(entries, id) {
+        ItemKind::ToolResult(result) => match tool_mut(entries, &result.id) {
             Some((
                 index,
                 Entry::Tool {
-                    status: s,
-                    output: o,
+                    call,
+                    status,
+                    output,
+                    detail,
+                    tests,
                     ..
                 },
             )) => {
-                *s = Some(*status);
-                o.clone_from(output);
+                *status = Some(result.status);
+                output.clone_from(&result.output);
+                detail.clone_from(&result.detail);
+                *tests = result.tests;
+                if let Some(change) = &mut call.change {
+                    change.place(&result.hunks);
+                }
                 Changed::Entry(index)
             }
             _ => Changed::Nothing,
@@ -619,11 +702,17 @@ pub fn fold_turns<'a>(events: impl IntoIterator<Item = &'a Event>) -> Vec<TurnTr
         if let Event::TurnStarted {
             turn,
             text,
+            attachments,
             started_at,
             ..
         } = event
         {
-            turns.push(TurnTranscript::started(*turn, text.clone(), *started_at));
+            turns.push(TurnTranscript::started(
+                *turn,
+                text.clone(),
+                attachments.clone(),
+                *started_at,
+            ));
         } else if let Some(last) = turns.last_mut() {
             last.apply(event, &tasks);
         }
@@ -644,6 +733,7 @@ mod tests {
 
     fn started(turn: u64, text: Option<&str>) -> Event {
         Event::TurnStarted {
+            attachments: Vec::new(),
             thread_id: THREAD,
             turn,
             text: text.map(str::to_owned),
@@ -661,6 +751,7 @@ mod tests {
 
     fn call(id: &str, kind: ToolKind, target: &str) -> ItemKind {
         ItemKind::ToolCall(ToolCall {
+            started_at: None,
             id: id.into(),
             tool: "Bash".into(),
             kind,
@@ -671,6 +762,7 @@ mod tests {
 
     fn ended(turn: u64, outcome: TurnOutcome, reply: Option<&str>) -> Event {
         Event::TurnEnded {
+            model: None,
             thread_id: THREAD,
             turn,
             outcome,
@@ -693,11 +785,14 @@ mod tests {
             item(1, call("t1", ToolKind::Command, "cargo test")),
             item(
                 1,
-                ItemKind::ToolResult {
+                ItemKind::ToolResult(ToolResult {
+                    detail: None,
+                    hunks: Vec::new(),
+                    tests: None,
                     id: "t1".into(),
                     status: ToolStatus::Failed,
                     output: Some("1 failed".into()),
-                },
+                }),
             ),
             ended(1, TurnOutcome::Completed, Some("Running them.")),
         ];
@@ -717,7 +812,7 @@ mod tests {
 
     #[test]
     fn a_result_changes_its_calls_entry_in_place() {
-        let mut turn = TurnTranscript::started(1, None, at(0));
+        let mut turn = TurnTranscript::started(1, None, Vec::new(), at(0));
         let tasks = TaskNames::default();
         assert_eq!(
             turn.apply(&item(1, call("t1", ToolKind::Read, "a.rs")), &tasks),
@@ -729,11 +824,14 @@ mod tests {
         );
         let result = item(
             1,
-            ItemKind::ToolResult {
+            ItemKind::ToolResult(ToolResult {
+                detail: None,
+                hunks: Vec::new(),
+                tests: None,
                 id: "t1".into(),
                 status: ToolStatus::Succeeded,
                 output: None,
-            },
+            }),
         );
         assert_eq!(turn.apply(&result, &tasks), Changed::Entry(0));
     }
@@ -818,11 +916,14 @@ mod tests {
             item(1, task),
             item(
                 1,
-                ItemKind::ToolResult {
+                ItemKind::ToolResult(ToolResult {
+                    detail: None,
+                    hunks: Vec::new(),
+                    tests: None,
                     id: "t1".into(),
                     status: ToolStatus::Succeeded,
                     output: None,
-                },
+                }),
             ),
             ended(1, TurnOutcome::Completed, None),
             started(2, None),
@@ -976,11 +1077,14 @@ mod tests {
             ),
             inner(
                 1,
-                ItemKind::ToolResult {
+                ItemKind::ToolResult(ToolResult {
+                    detail: None,
+                    hunks: Vec::new(),
+                    tests: None,
                     id: "s1".into(),
                     status: ToolStatus::Succeeded,
                     output: Some("a.rs".into()),
-                },
+                }),
             ),
             // A background subagent goes on in a later turn.
             inner(2, ItemKind::Text { text: "2".into() }),
@@ -1034,5 +1138,48 @@ mod tests {
                 over: true
             }]
         );
+    }
+
+    /// An edit's result says where in the file it went, and so how many
+    /// lines it really changed: its text also holds lines it kept.
+    #[test]
+    fn an_edits_result_places_its_change() {
+        let mut entries = Vec::new();
+        let change = FileChange {
+            removed: "a\nb".into(),
+            added: "a\nc".into(),
+            lines_removed: 2,
+            lines_added: 2,
+            hunks: Vec::new(),
+        };
+        let edit = ToolCall {
+            id: "e1".into(),
+            tool: "Edit".into(),
+            kind: ToolKind::Edit,
+            target: "x.rs".into(),
+            change: Some(change),
+            started_at: None,
+        };
+        fold_piece(&mut entries, &ItemKind::ToolCall(edit));
+        let hunk = DiffHunk {
+            old_start: 10,
+            new_start: 10,
+            lines: vec![" a".into(), "-b".into(), "+c".into()],
+        };
+        let result = ToolResult {
+            id: "e1".into(),
+            status: ToolStatus::Succeeded,
+            output: None,
+            detail: None,
+            tests: None,
+            hunks: vec![hunk.clone()],
+        };
+        fold_piece(&mut entries, &ItemKind::ToolResult(result));
+        let Entry::Tool { call, .. } = &entries[0] else {
+            panic!("{entries:?}");
+        };
+        let change = call.change.as_ref().unwrap();
+        assert_eq!((change.lines_removed, change.lines_added), (1, 1));
+        assert_eq!(change.hunks, [hunk]);
     }
 }

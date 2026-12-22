@@ -13,7 +13,7 @@ use gpui::{
 use oneiric_automation::driver;
 use oneiric_protocol::{ThreadId, WireCommand};
 use oneiric_ui::elements::selector;
-use oneiric_ui::test_support::{composer_text, open};
+use oneiric_ui::test_support::{composer_text, first_message, open};
 use oneiric_ui::view_model::{Group, WorkspaceModel};
 
 async fn click(cx: &mut VisualTestContext, selector: &str) -> Result<Point<Pixels>, String> {
@@ -60,9 +60,10 @@ async fn clicking_and_typing_by_selector_submits_a_command(cx: &mut TestAppConte
     assert_eq!(
         recorder.sent(),
         [WireCommand::CreateThread {
+            setup: first_message("Fix the Login, now!"),
             issue: None,
             model: None,
-            title: "Fix the Login, now!".into(),
+            title: String::new(),
             project_id: None,
         }]
     );
@@ -158,7 +159,11 @@ async fn a_fresh_frame_lists_what_was_painted(cx: &mut TestAppContext) {
             (selector::SIDEBAR_COLLAPSE, Role::Button),
             (selector::ARCHIVED_BUTTON, Role::Button),
             (selector::ADD_PROJECT_FOOTER_BUTTON, Role::Button),
-            (selector::COMPOSER_INPUT, Role::TextInput),
+            (selector::COMPOSER_INPUT, Role::MultilineTextInput),
+            (selector::ATTACH_BUTTON, Role::Button),
+            (selector::MENTION_BUTTON, Role::Button),
+            (selector::COMMANDS_BUTTON, Role::Button),
+            (selector::MODE_PICKER, Role::Button),
             (selector::NEW_THREAD_BUTTON, Role::Button),
             (selector::right_tab("Changes").as_str(), Role::Tab),
             (selector::right_tab("History").as_str(), Role::Tab),
@@ -181,6 +186,8 @@ async fn a_fresh_frame_shows_changes_made_since_the_last_paint(cx: &mut TestAppC
     cx.update(|window, cx| {
         view.update(cx, |view, cx| {
             let thread = oneiric_protocol::WireThread {
+                context: None,
+                effort: None,
                 model: None,
                 thread_id: ThreadId::new(2),
                 project_id: None,
@@ -227,9 +234,10 @@ async fn typing_a_newline_submits_before_the_rest_is_typed(cx: &mut TestAppConte
     assert_eq!(
         recorder.sent(),
         [WireCommand::CreateThread {
+            setup: first_message("abc"),
             issue: None,
             model: None,
-            title: "abc".into(),
+            title: String::new(),
             project_id: None,
         }]
     );

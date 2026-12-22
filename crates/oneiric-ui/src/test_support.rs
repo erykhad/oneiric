@@ -16,6 +16,7 @@ use gpui::{
     Styled as _, Subscription, TestAppContext, VisualTestContext, Window, px, size,
 };
 use gpui_component::Root;
+use oneiric_protocol::composer::{WireThreadSetup, WireUserMessage};
 use oneiric_protocol::git::WireChangesSource;
 use oneiric_protocol::start::WireStartKind;
 use oneiric_protocol::{ThreadId, WireCommand};
@@ -31,12 +32,14 @@ pub struct Recorder {
     sent: Rc<RefCell<Vec<(SubmissionId, WireCommand)>>>,
     reads: Rc<RefCell<Vec<(ThreadId, WireChangesSource)>>>,
     searches: Rc<RefCell<Vec<(u64, WireStartKind, String)>>>,
+    events: Rc<RefCell<Vec<WorkspaceEvent>>>,
 }
 
 impl Recorder {
     /// Record a submitted command or a read of a source's changes;
     /// asking for an earlier page of the conversation sends none.
     fn record(&self, event: &WorkspaceEvent) {
+        self.events.borrow_mut().push(event.clone());
         match event {
             WorkspaceEvent::Submit { id, command } => {
                 self.sent.borrow_mut().push((*id, command.clone()));
@@ -55,6 +58,11 @@ impl Recorder {
                 .push((*search, *kind, query.clone())),
             _ => {}
         }
+    }
+
+    /// Every event, in order.
+    pub fn events(&self) -> Vec<WorkspaceEvent> {
+        self.events.borrow().clone()
     }
 
     /// What a draft's pickers asked to find: each search's id, kind and
@@ -125,6 +133,17 @@ pub fn click(cx: &mut VisualTestContext, selector: &'static str) {
         .unwrap_or_else(|| panic!("{selector} was not painted"));
     cx.simulate_click(bounds.center(), Modifiers::none());
     cx.run_until_parked();
+}
+
+/// What a new thread starts with when only `text` was typed in its draft.
+pub fn first_message(text: &str) -> WireThreadSetup {
+    WireThreadSetup {
+        message: Some(WireUserMessage {
+            text: text.to_owned(),
+            attachments: Vec::new(),
+        }),
+        ..WireThreadSetup::default()
+    }
 }
 
 pub fn composer_text(view: &Entity<WorkspaceView>, cx: &mut VisualTestContext) -> String {

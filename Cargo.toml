@@ -10,6 +10,7 @@ publish = false
 
 [workspace.dependencies]
 # First-party crates
+base64 = "0.23.1"
 oneiric-core = { path = "crates/oneiric-core" }
 oneiric-protocol = { path = "crates/oneiric-protocol" }
 oneiric-store = { path = "crates/oneiric-store" }

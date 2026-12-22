@@ -28,4 +28,4 @@ pub use pulls::{
 };
 pub use remote::{GITHUB_HOST, Repo};
 pub use run::{GH_TIMEOUT, Gh, Ran, RunError, Running, UsersGh};
-pub use start::{Issue, IssueText, OpenPull, issue, open_issues, open_pulls};
+pub use start::{Issue, IssueText, OpenPull, PullText, issue, open_issues, open_pulls, pull};

@@ -387,6 +387,7 @@ mod tests {
         recorded(
             Some("t1"),
             ItemKind::ToolCall(ToolCall {
+                started_at: None,
                 id: "s1".into(),
                 tool: "Glob".into(),
                 kind: ToolKind::Search,
@@ -406,6 +407,7 @@ mod tests {
                 created_at: at(0),
             },
             Event::TurnStarted {
+                attachments: Vec::new(),
                 thread_id: THREAD,
                 turn: 1,
                 text: Some("count".into()),
@@ -495,6 +497,7 @@ mod tests {
             &mut store,
             &mut tasks,
             Event::TurnEnded {
+                model: None,
                 thread_id: THREAD,
                 turn: 1,
                 outcome: oneiric_core::TurnOutcome::Failed {

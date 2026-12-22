@@ -35,6 +35,8 @@ fn ready(plan: &str) -> ClaudeStatus {
         },
         sign_in: SignIn::Plan(plan.into()),
         models: vec![ModelInfo {
+            efforts: Vec::new(),
+            resolved: None,
             value: "opus".into(),
             display_name: "Opus".into(),
             description: Some("Opus 5.5 · For complex work".into()),
@@ -110,6 +112,7 @@ async fn a_watching_client_gets_claudes_setup_as_checked() {
     assert_eq!(
         status.models,
         [WireModel {
+            efforts: Vec::new(),
             value: "opus".into(),
             label: "Opus".into(),
             description: Some("Opus 5.5 · For complex work".into()),

@@ -110,6 +110,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+pub mod composer;
 pub mod git;
 pub mod github;
 pub mod providers;
@@ -263,6 +264,36 @@ pub enum ClientMessage {
         #[serde(default)]
         query: String,
     },
+    /// Find files and folders in `place`'s folder to attach or mention
+    /// (ADR 0023): those git keeps, or all but hidden ones where there is
+    /// no repository, whose path matches `query` (each of its words, in
+    /// any case), best first, at most 50. The reply is `files`, `rejected`
+    /// (no such thread or project) or `failed`.
+    FindFiles {
+        request_id: u64,
+        place: composer::WirePlace,
+        #[serde(default)]
+        query: String,
+    },
+    /// List the commands and skills a message in `place` can start with,
+    /// as its agent offers them there. It may take seconds: the agent is
+    /// asked, unless it was a moment ago. The reply is `slash_commands`,
+    /// `rejected` (no such thread or project) or `failed` (the agent could
+    /// not say).
+    ListSlashCommands {
+        request_id: u64,
+        place: composer::WirePlace,
+    },
+    /// Keep an image the user pasted, so it can be attached: `data` is its
+    /// bytes in base64, at most 10 MB of them, of `media_type`
+    /// (`image/png`, `image/jpeg`, `image/gif` or `image/webp`). The reply
+    /// is `image_saved`, `rejected` (not such an image, or too large) or
+    /// `failed`.
+    SaveImage {
+        request_id: u64,
+        media_type: String,
+        data: String,
+    },
 }
 
 /// Messages the daemon sends to a client.
@@ -316,7 +347,8 @@ pub enum ServerMessage {
     ProjectUpserted { seq: u64, project: WireProject },
     /// One thread as it is after the event at `seq`, its latest change: its
     /// row, new or not, moves to the top of the threads.
-    ThreadUpserted { seq: u64, thread: WireThread },
+    // Boxed to keep every message small.
+    ThreadUpserted { seq: u64, thread: Box<WireThread> },
     /// The project was deleted by the event at `seq`: drop its row. Its
     /// threads came as `thread_removed` before it. A client that never saw
     /// the project may get this too.
@@ -415,7 +447,7 @@ pub enum ServerMessage {
         thread_id: ThreadId,
         task_id: String,
         seq: u64,
-        entry: transcript::WireEntryAt,
+        entry: Box<transcript::WireEntryAt>,
     },
     /// The git status of the thread a client follows, as the daemon just
     /// read it from the thread's working folder: it replaces the one the
@@ -460,6 +492,19 @@ pub enum ServerMessage {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         no_repository: bool,
     },
+    /// What a `find_files` found.
+    Files {
+        request_id: u64,
+        files: Vec<composer::WireFoundFile>,
+    },
+    /// What a `list_slash_commands` asked for: the project's own first,
+    /// then the user's, then the agent's.
+    SlashCommands {
+        request_id: u64,
+        commands: Vec<composer::WireSlashCommand>,
+    },
+    /// Where a `save_image`'s image is, to attach it (`image`).
+    ImageSaved { request_id: u64, path: String },
     /// The connection is about to close; the client should reconnect and resume.
     Error { message: String },
 }
@@ -493,6 +538,8 @@ pub enum WireCommand {
         model: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         issue: Option<start::WireIssueRef>,
+        #[serde(flatten)]
+        setup: composer::WireThreadSetup,
     },
     /// Start a thread in the project `project_id` that works in a git
     /// worktree of its own, outside the project's folder, starting from
@@ -507,6 +554,8 @@ pub enum WireCommand {
         /// The model its agent runs, as `set_thread_model`'s.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
+        #[serde(flatten)]
+        setup: composer::WireThreadSetup,
     },
     /// Retry the step of setting up the thread's worktree that failed
     /// (its `setup.can_retry`): making it, copying files into it, or its
@@ -584,10 +633,13 @@ pub enum WireCommand {
     /// `status` goes to `running` and back to `idle` when the turn ends.
     /// While a turn runs it is queued instead (the row's `queue`), and
     /// sent when the turn completes. Sent as typed; one with nothing but
-    /// whitespace is rejected. Either way a paused queue resumes.
+    /// whitespace and nothing attached is rejected. Either way a paused
+    /// queue resumes.
     SendMessage {
         thread_id: ThreadId,
         text: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<composer::WireAttachment>,
     },
     /// Answer the approval `request_id` the thread's row lists: the agent
     /// runs the tool call (`allow`, this once) or is told the user declined
@@ -656,6 +708,20 @@ pub enum WireCommand {
     SetThreadModel {
         thread_id: ThreadId,
         model: Option<String>,
+    },
+    /// Choose how hard the thread's model thinks, by a level its provider's
+    /// status lists for the model (`efforts`), or `null` for as hard as the
+    /// agent has it by itself. It takes effect with the thread's next turn.
+    SetThreadEffort {
+        thread_id: ThreadId,
+        effort: Option<String>,
+    },
+    /// Choose the permission mode the thread keeps as its own. It applies
+    /// at once, to a turn running now too, except bypassing permissions,
+    /// which its agent takes only from its next turn on.
+    SetPermissionMode {
+        thread_id: ThreadId,
+        mode: WirePermissionMode,
     },
 }
 
@@ -750,9 +816,9 @@ pub enum WireAlwaysAllow {
     Rules { label: String },
 }
 
-/// A permission mode a thread is switched to from oneiric: the one an
-/// accepted plan leaves plan mode in, or accepting edits from "always
-/// allow".
+/// A permission mode a thread keeps as its own: the one the user picked,
+/// the one an accepted plan leaves plan mode in (`default` or
+/// `accept_edits`), or accepting edits from "always allow".
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum WirePermissionMode {
@@ -760,6 +826,16 @@ pub enum WirePermissionMode {
     Default,
     /// File edits go ahead without asking.
     AcceptEdits,
+    /// The agent reads and plans, and changes nothing until its plan is
+    /// accepted.
+    Plan,
+    /// The agent decides which calls to ask about.
+    Auto,
+    /// What the agent's own settings do not allow is denied without
+    /// asking.
+    DontAsk,
+    /// Every call goes ahead without asking.
+    BypassPermissions,
 }
 
 /// A project's id on the wire: a bare number, allocated by the daemon,
@@ -867,14 +943,22 @@ pub struct WireThread {
     /// setting (`providers.claude.model`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// How hard its model thinks: the thread's own choice. Left out while
+    /// it thinks as hard as the agent has it by itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    /// How much of its model's context its conversation took at the end
+    /// of its last turn that said. Left out until one has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<WireContextUse>,
     /// The turns that offer Retry (`retry_turn`), by number, oldest first:
     /// each that failed, or that the daemon's stop cut off, until it is
     /// retried. Left out while empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub retry_turns: Vec<u64>,
     /// The permission mode the thread keeps as its own, which each start
-    /// of its agent sets: an accepted plan's, or accepting edits from
-    /// "always allow". Left out while it starts in the user's setting's
+    /// of its agent sets: the one the user picked, an accepted plan's, or
+    /// accepting edits from "always allow". Left out while it starts in the user's setting's
     /// (`providers.claude.permissionMode`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_mode: Option<WirePermissionMode>,
@@ -891,6 +975,14 @@ pub struct WireThread {
     /// out once that turn has started, or if it has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed: Option<String>,
+}
+
+/// How much of a model's context a conversation takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WireContextUse {
+    pub tokens: u64,
+    /// How many tokens the context holds.
+    pub window: u64,
 }
 
 /// A thread's own git worktree.
@@ -1025,6 +1117,9 @@ pub struct WireQueuedMessage {
     pub message_id: u64,
     /// The message, as typed.
     pub text: String,
+    /// What the user attached to it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<composer::WireAttachment>,
     /// It is being sent now: the running turn is being stopped, and it
     /// goes once that turn has ended. Left out while false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1105,6 +1200,7 @@ mod tests {
     #[test]
     fn create_thread_without_a_project_is_unchanged() {
         let command = WireCommand::CreateThread {
+            setup: Default::default(),
             issue: None,
             model: None,
             title: "t".into(),
@@ -1119,6 +1215,7 @@ mod tests {
     #[test]
     fn send_message_wire_format() {
         let command = WireCommand::SendMessage {
+            attachments: Vec::new(),
             thread_id: ThreadId::new(7),
             text: " hi\n".into(),
         };
@@ -1131,6 +1228,8 @@ mod tests {
     #[test]
     fn a_threads_status_is_on_its_row_unless_idle() {
         let thread = |status| WireThread {
+            context: None,
+            effort: None,
             model: None,
             thread_id: ThreadId::new(7),
             project_id: None,
@@ -1186,6 +1285,8 @@ mod tests {
     #[test]
     fn a_thread_needing_approval_lists_its_requests() {
         let thread = WireThread {
+            context: None,
+            effort: None,
             model: None,
             thread_id: ThreadId::new(7),
             project_id: None,
@@ -1280,6 +1381,8 @@ mod tests {
     #[test]
     fn a_threads_queue_is_on_its_row_unless_empty() {
         let thread = WireThread {
+            context: None,
+            effort: None,
             model: None,
             thread_id: ThreadId::new(7),
             project_id: None,
@@ -1289,11 +1392,13 @@ mod tests {
             status: WireThreadStatus::Running,
             queue: vec![
                 WireQueuedMessage {
+                    attachments: Vec::new(),
                     message_id: 1,
                     text: "a".into(),
                     sending: true,
                 },
                 WireQueuedMessage {
+                    attachments: Vec::new(),
                     message_id: 2,
                     text: "b".into(),
                     sending: false,
@@ -1366,6 +1471,7 @@ mod tests {
     #[test]
     fn create_thread_with_a_model_and_an_issue_wire_format() {
         let command = WireCommand::CreateThread {
+            setup: Default::default(),
             title: "t".into(),
             project_id: Some(ProjectId::new(1)),
             model: Some("opus".into()),
@@ -1420,6 +1526,7 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<WireCommand>(old).unwrap(),
             WireCommand::CreateThreadInWorktree {
+                setup: Default::default(),
                 model: None,
                 title: "t".into(),
                 project_id: ProjectId::new(1),
@@ -1427,6 +1534,7 @@ mod tests {
             }
         );
         let command = WireCommand::CreateThreadInWorktree {
+            setup: Default::default(),
             model: None,
             title: "t".into(),
             project_id: ProjectId::new(1),
@@ -1521,6 +1629,8 @@ mod tests {
     #[test]
     fn ids_are_bare_numbers_on_the_wire() {
         let thread = WireThread {
+            context: None,
+            effort: None,
             model: None,
             thread_id: ThreadId::new(7),
             project_id: Some(ProjectId::new(3)),
@@ -1658,6 +1768,7 @@ mod tests {
                 plan: "Claude Pro".into(),
             },
             models: vec![providers::WireModel {
+                efforts: Vec::new(),
                 value: "opus".into(),
                 label: "Opus".into(),
                 description: None,
@@ -1713,10 +1824,12 @@ mod tests {
             seq: 30,
             turns: vec![WireTurn {
                 header: WireTurnHeader {
+                    attachments: Vec::new(),
                     turn: 2,
                     prompt: Some("run the tests".into()),
                     started_at_ms: 1_000,
                     ending: Some(WireTurnEnding {
+                        model: None,
                         outcome: WireTurnOutcome::Interrupted { by_user: true },
                         ended_at_ms: 2_000,
                         usage: None,
@@ -1728,6 +1841,9 @@ mod tests {
                         duration_ms: Some(8_000),
                     },
                     WireEntry::Tool(WireToolCall {
+                        started_at_ms: None,
+                        detail: None,
+                        tests: None,
                         id: "toolu_1".into(),
                         tool: "Bash".into(),
                         tool_kind: WireToolKind::Command,
@@ -1749,6 +1865,7 @@ mod tests {
             seq: 31,
             change: Box::new(TranscriptChange {
                 turn: WireTurnHeader {
+                    attachments: Vec::new(),
                     turn: 3,
                     prompt: None,
                     started_at_ms: 3_000,
@@ -1860,10 +1977,10 @@ mod tests {
                 thread_id: ThreadId::new(4),
                 task_id: "k1".into(),
                 seq: 33,
-                entry: WireEntryAt {
+                entry: Box::new(WireEntryAt {
                     index: 1,
                     entry: WireEntry::Text { text: "3".into() },
-                },
+                }),
             },
             r#"{"type":"subagent_changed","thread_id":4,"task_id":"k1","seq":33,"entry":{"index":1,"entry":{"kind":"text","text":"3"}}}"#,
         );
@@ -1897,6 +2014,8 @@ mod tests {
             r#""allow_always""#
         );
         let thread = WireThread {
+            context: None,
+            effort: None,
             model: None,
             thread_id: ThreadId::new(7),
             project_id: None,

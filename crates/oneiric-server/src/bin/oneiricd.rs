@@ -360,12 +360,13 @@ async fn run(args: Args, settings: oneiric_server::DaemonSettings) -> anyhow::Re
     // Reaches GitHub through the user's own gh: every thread's pull
     // request, and what a worktree starts from.
     let github = oneiric_server::GithubServices::users_gh();
-    // Threads' worktrees go in the state directory, outside every project.
+    // Threads' worktrees go in the state directory, outside every project,
+    // and so do the images users paste into messages.
+    let kept = std::path::absolute(&state_dir).context("finding the state directory")?;
+    let images = kept.join("images");
     let executor = DaemonExecutor::new(
         Some(executor),
-        std::path::absolute(&state_dir)
-            .context("finding the state directory")?
-            .join("worktrees"),
+        kept.join("worktrees"),
         drafter.clone(),
         std::sync::Arc::clone(&github.gh),
     );
@@ -400,6 +401,10 @@ async fn run(args: Args, settings: oneiric_server::DaemonSettings) -> anyhow::Re
             usage,
             providers,
             drafter,
+            commands: std::sync::Arc::new(oneiric_provider_claude::UsersClaudeCommands::new(
+                claude_config,
+            )),
+            images,
         },
         // Reads every thread's pull request through the user's gh, in one
         // query, while clients watch.

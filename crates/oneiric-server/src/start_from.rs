@@ -184,7 +184,7 @@ pub(crate) fn issue_seed(issue: &IssueText) -> String {
 }
 
 /// The GitHub repository `repo`'s `origin` points at.
-async fn github_repo(git: &Git, repo: &Path) -> Result<Repo, String> {
+pub(crate) async fn github_repo(git: &Git, repo: &Path) -> Result<Repo, String> {
     let (git, folder) = (git.clone(), repo.to_owned());
     let url = tokio::task::spawn_blocking(move || git.remote_url(&folder, ORIGIN))
         .await

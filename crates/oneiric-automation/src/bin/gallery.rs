@@ -22,7 +22,9 @@
 //!             workspace-usage, workspace-usage-limited,
 //!             tokens, usage-meter, approval,
 //!             conversation-empty, conversation-history, conversation-streaming,
-//!             conversation-streaming-text, conversation-tools,
+//!             conversation-streaming-text, conversation-edits, conversation-done,
+//!             composer-mentions, composer-commands,
+//!             conversation-background-running, conversation-tools,
 //!             conversation-approval, conversation-denied, conversation-queue,
 //!             conversation-limit-wait, conversation-limited, conversation-error,
 //!             conversation-retried, conversation-interrupted, conversation-background,
@@ -103,7 +105,9 @@ const COMPONENTS: &str = "workspace, workspace-empty, first-run, project-without
                           settings-providers-defaults, settings-providers-bypass, \
                           workspace-usage, workspace-usage-limited, tokens, usage-meter, approval, \
                           conversation-empty, conversation-history, conversation-streaming, \
-                          conversation-streaming-text, conversation-tools, conversation-approval, \
+                          conversation-streaming-text, conversation-edits, conversation-done, \
+                          composer-mentions, composer-commands, conversation-background-running, \
+                          conversation-tools, conversation-approval, \
                           conversation-denied, conversation-queue, conversation-limit-wait, \
                           conversation-limited, conversation-error, conversation-retried, \
                           conversation-interrupted, \
@@ -190,6 +194,9 @@ enum Component {
     /// The workspace over a draft, what it searches for found at once,
     /// with one of its pickers' lists open, if any.
     Draft(Box<WorkspaceModel>, Option<StartList>),
+    /// The workspace over a model, `@` or `/` typed in its composer: the
+    /// list that opens, what it asks for found at once.
+    Suggesting(Box<WorkspaceModel>, &'static str),
     /// The workspace over a model, its conversation scrolled to the top.
     ScrolledUp(Box<WorkspaceModel>),
     /// The settings window over a model, with text in its search box, on
@@ -264,6 +271,15 @@ fn component(name: &str) -> Option<Component> {
             .map(|model| Component::ScrolledUp(Box::new(model))),
         "draft-checkout" | "draft-worktree" | "draft-issues" | "draft-bases" | "draft-no-git" => {
             draft(name).map(|(model, list)| Component::Draft(Box::new(model), list))
+        }
+        "composer-mentions" | "composer-commands" => {
+            let typed = if name == "composer-mentions" {
+                "@"
+            } else {
+                "/"
+            };
+            fixture("conversation-done")
+                .map(|(model, _)| Component::Suggesting(Box::new(model), typed))
         }
         "command-palette" => Some(Component::Palette(Box::new(
             WorkspaceModel::fixture_with_projects(),
@@ -563,6 +579,71 @@ fn draft(component: &str) -> Option<(WorkspaceModel, Option<StartList>)> {
     Some((model, open))
 }
 
+/// Answer what a composer's list asks for, as the daemon would.
+fn found_at_once(
+    view: &mut WorkspaceView,
+    event: &WorkspaceEvent,
+    cx: &mut Context<WorkspaceView>,
+) {
+    use oneiric_protocol::composer::{WireCommandOrigin, WireFoundFile, WireSlashCommand};
+    match event {
+        WorkspaceEvent::FindStartPoints { search, kind, .. } => {
+            view.start_points(*search, Ok(start_points(*kind)), cx);
+        }
+        WorkspaceEvent::FindFiles { id, .. } => {
+            let found = [
+                ("src/server/middleware", true),
+                ("src/server/middleware/rateLimit.ts", false),
+                ("src/server/middleware/rateLimit.test.ts", false),
+                ("src/server/routes/export.ts", false),
+                ("package.json", false),
+            ]
+            .map(|(path, folder)| WireFoundFile {
+                path: path.into(),
+                folder,
+            });
+            view.files_found(*id, Ok(found.into()), cx);
+        }
+        WorkspaceEvent::ListCommands { id, .. } => {
+            let command =
+                |name: &str, hint: Option<&str>, description: &str, origin| WireSlashCommand {
+                    name: name.into(),
+                    description: description.into(),
+                    argument_hint: hint.map(Into::into),
+                    origin,
+                };
+            let found = vec![
+                command(
+                    "run-app",
+                    None,
+                    "Runs the app and drives its window",
+                    WireCommandOrigin::Project,
+                ),
+                command(
+                    "review",
+                    Some("[pr]"),
+                    "Review a pull request",
+                    WireCommandOrigin::BuiltIn,
+                ),
+                command(
+                    "explain",
+                    None,
+                    "Walk through how a part of the code works",
+                    WireCommandOrigin::User,
+                ),
+                command(
+                    "compact",
+                    Some("[instructions]"),
+                    "Summarize the conversation to free up context",
+                    WireCommandOrigin::BuiltIn,
+                ),
+            ];
+            view.commands_listed(*id, Ok(found), cx);
+        }
+        _ => {}
+    }
+}
+
 /// What the daemon would find in a draft's project.
 fn start_points(kind: WireStartKind) -> StartPoints {
     let points = match kind {
@@ -632,6 +713,13 @@ fn claude_models() -> Vec<oneiric_protocol::providers::WireModel> {
         label: label.into(),
         description: None,
         default: value == "default",
+        efforts: if value == "haiku" {
+            Vec::new()
+        } else {
+            ["low", "medium", "high", "xhigh", "max"]
+                .map(Into::into)
+                .into()
+        },
     })
     .into()
 }
@@ -777,6 +865,8 @@ fn fixture(component: &str) -> Option<(WorkspaceModel, &'static str)> {
         "sidebar-archived-finishing" => {
             let mut model = WorkspaceModel::fixture_with_archived();
             model.upsert_thread(&WireThread {
+                context: None,
+                effort: None,
                 model: None,
                 thread_id: ThreadId::new(3),
                 project_id: None,
@@ -821,6 +911,8 @@ fn fixture(component: &str) -> Option<(WorkspaceModel, &'static str)> {
             let mut model = WorkspaceModel::fixture_with_projects();
             model.set_providers(&[claude_with_models()]);
             model.upsert_thread(&WireThread {
+                context: None,
+                effort: None,
                 model: None,
                 thread_id: ThreadId::new(40),
                 project_id: Some(ProjectId::new(1)),
@@ -874,7 +966,10 @@ fn fixture(component: &str) -> Option<(WorkspaceModel, &'static str)> {
             .or_else(|| WorkspaceModel::fixture_changes(component))
             .or_else(|| WorkspaceModel::fixture_history(component))
             .or_else(|| WorkspaceModel::fixture_github(component))
-            .map(|model| (model, WorkspaceModel::fixture_typed(component))),
+            .map(|mut model| {
+                model.set_providers(&[claude_with_models()]);
+                (model, WorkspaceModel::fixture_typed(component))
+            }),
     }
 }
 
@@ -907,6 +1002,7 @@ fn main() {
                 | Component::Deleting(..)
                 | Component::Palette(..)
                 | Component::Draft(..)
+                | Component::Suggesting(..)
                 | Component::ScrolledUp(..) => size(px(1200.0), px(720.0)),
                 // Tall enough for its settings and both lists.
                 Component::Settings(_, _, Some(SectionId::SourceControl)) => {
@@ -932,7 +1028,10 @@ fn main() {
                     // is drawn: capture it once it is still.
                     let settle = matches!(
                         component,
-                        Component::Deleting(..) | Component::Palette(..) | Component::Draft(..)
+                        Component::Deleting(..)
+                            | Component::Palette(..)
+                            | Component::Draft(..)
+                            | Component::Suggesting(..)
                     );
                     if let Some(path) = out {
                         if settle {
@@ -1015,6 +1114,20 @@ fn main() {
                                         view.open_start_list(list, window, cx);
                                     });
                                 }
+                            });
+                            cx.new(|cx| Root::new(view, window, cx))
+                        }
+                        Component::Suggesting(model, typed) => {
+                            let view = cx.new(|cx| {
+                                let view = WorkspaceView::new(*model, window, cx);
+                                cx.subscribe_self(found_at_once).detach();
+                                view
+                            });
+                            let typing = view.clone();
+                            window.defer(cx, move |window, cx| {
+                                typing.update(cx, |view, cx| {
+                                    view.type_in_composer(typed, window, cx);
+                                });
                             });
                             cx.new(|cx| Root::new(view, window, cx))
                         }

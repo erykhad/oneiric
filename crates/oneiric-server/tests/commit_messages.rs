@@ -117,6 +117,7 @@ async fn a_threads_changes_are_drafted_into_a_commit_message() {
     let mut client = connect(&daemon).await;
     project(&mut client, &root).await;
     let thread = WireCommand::CreateThread {
+        setup: Default::default(),
         issue: None,
         model: None,
         title: "t".into(),
@@ -157,6 +158,7 @@ async fn a_thread_in_a_worktree_drafts_from_its_worktree() {
     let mut client = connect(&daemon).await;
     project(&mut client, &root).await;
     let thread = WireCommand::CreateThreadInWorktree {
+        setup: Default::default(),
         model: None,
         title: "t".into(),
         project_id: ProjectId::new(1),
@@ -205,6 +207,7 @@ async fn a_draft_that_cannot_be_made_says_why() {
     let in_project = created(
         &mut client,
         WireCommand::CreateThread {
+            setup: Default::default(),
             issue: None,
             model: None,
             title: "t".into(),
@@ -215,6 +218,7 @@ async fn a_draft_that_cannot_be_made_says_why() {
     let projectless = created(
         &mut client,
         WireCommand::CreateThread {
+            setup: Default::default(),
             issue: None,
             model: None,
             title: "u".into(),
@@ -256,6 +260,7 @@ async fn without_claude_there_is_no_draft() {
     let id = created(
         &mut client,
         WireCommand::CreateThread {
+            setup: Default::default(),
             issue: None,
             model: None,
             title: "t".into(),

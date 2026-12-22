@@ -8,18 +8,25 @@
 // Test helpers may panic on setup failure; clippy only exempts #[test] fns.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use gpui::{Entity, Role, TestAppContext, VisualTestContext};
+use gpui::{
+    ClipboardEntry, ClipboardItem, Entity, Image, ImageFormat, Role, TestAppContext,
+    VisualTestContext,
+};
+use oneiric_protocol::composer::{
+    WireAttachment, WireCommandOrigin, WireFoundFile, WireSlashCommand, WireThreadSetup,
+    WireUserMessage,
+};
 use oneiric_protocol::providers::{WireModel, WireProgram, WireProviderStatus, WireSignIn};
-use oneiric_protocol::start::{WireIssueRef, WireStartFrom, WireStartKind, WireStartPoint};
+use oneiric_protocol::start::{WireStartFrom, WireStartKind, WireStartPoint};
 use oneiric_protocol::usage::WireProvider;
 use oneiric_protocol::{ProjectId, ThreadId, WireCommand, WireThread};
 use oneiric_ui::elements::selector;
-use oneiric_ui::test_support::{Recorder, click, composer_text, open, status_label};
+use oneiric_ui::test_support::{Recorder, click, composer_text, first_message, open, status_label};
 use oneiric_ui::view_model::start_from::StartPoints;
 use oneiric_ui::view_model::{
     CommandOutcome, ConnectionStatus, Group, SubmissionId, WorkspaceModel,
 };
-use oneiric_ui::views::WorkspaceView;
+use oneiric_ui::views::{WorkspaceEvent, WorkspaceView};
 use serde_json::Value;
 
 #[gpui::test]
@@ -35,9 +42,10 @@ fn clicking_new_thread_sends_the_typed_title_and_clears_the_input(cx: &mut TestA
     assert_eq!(
         recorder.sent(),
         [WireCommand::CreateThread {
+            setup: first_message("Fix login"),
             issue: None,
             model: None,
-            title: "Fix login".into(),
+            title: String::new(),
             project_id: None,
         }]
     );
@@ -58,9 +66,10 @@ fn enter_in_the_input_submits(cx: &mut TestAppContext) {
     assert_eq!(
         recorder.sent(),
         [WireCommand::CreateThread {
+            setup: first_message("Ship it"),
             issue: None,
             model: None,
-            title: "Ship it".into(),
+            title: String::new(),
             project_id: None,
         }]
     );
@@ -76,6 +85,7 @@ fn an_empty_title_is_sent_for_the_daemon_to_judge(cx: &mut TestAppContext) {
     assert_eq!(
         recorder.sent(),
         [WireCommand::CreateThread {
+            setup: Default::default(),
             issue: None,
             model: None,
             title: "".into(),
@@ -92,6 +102,8 @@ fn the_row_appears_when_the_daemon_event_arrives(cx: &mut TestAppContext) {
     cx.update(|window, cx| {
         view.update(cx, |view, cx| {
             let thread = WireThread {
+                context: None,
+                effort: None,
                 model: None,
                 thread_id: ThreadId::new(1),
                 project_id: None,
@@ -183,8 +195,8 @@ fn tagged_elements_are_exposed_to_assistive_technology(cx: &mut TestAppContext) 
         ("project-row-none", Role::ListItem, "No project"),
         (
             selector::COMPOSER_INPUT,
-            Role::TextInput,
-            "New thread title",
+            Role::MultilineTextInput,
+            "Describe a task, paste an error, or drop a file…",
         ),
         (selector::NEW_THREAD_BUTTON, Role::Button, "New thread"),
         (
@@ -282,6 +294,8 @@ fn a_sent_thread_is_selected_and_focused_when_it_arrives(cx: &mut TestAppContext
                 cx,
             );
             let thread = WireThread {
+                context: None,
+                effort: None,
                 model: None,
                 thread_id: ThreadId::new(1),
                 project_id: None,
@@ -330,6 +344,7 @@ fn a_selected_threads_composer_sends_it_a_message(cx: &mut TestAppContext) {
     assert_eq!(
         recorder.sent(),
         [WireCommand::SendMessage {
+            attachments: Vec::new(),
             thread_id: ThreadId::new(1),
             text: "Fix the login redirect".into(),
         }]
@@ -374,6 +389,7 @@ fn a_running_threads_stop_button_and_ctrl_period_stop_its_turn(cx: &mut TestAppC
             stop.clone(),
             stop,
             WireCommand::SendMessage {
+                attachments: Vec::new(),
                 thread_id: running,
                 text: "Also add a test".into(),
             }
@@ -497,13 +513,20 @@ fn an_issue_is_searched_for_and_picked_in_the_input_box(cx: &mut TestAppContext)
     assert_eq!(
         recorder.sent(),
         [WireCommand::CreateThread {
+            setup: WireThreadSetup {
+                message: Some(WireUserMessage {
+                    text: String::new(),
+                    attachments: vec![WireAttachment::Issue {
+                        number: 418,
+                        title: "CSV export breaks on emoji".into(),
+                    }],
+                }),
+                ..WireThreadSetup::default()
+            },
             title: "CSV export breaks on emoji".into(),
             project_id: Some(ProjectId::new(1)),
             model: None,
-            issue: Some(WireIssueRef {
-                number: 418,
-                title: "CSV export breaks on emoji".into(),
-            }),
+            issue: None,
         }]
     );
 }
@@ -571,7 +594,8 @@ fn a_new_worktree_and_its_base_branch_are_picked_under_the_input_box(cx: &mut Te
     assert_eq!(
         recorder.sent(),
         [WireCommand::CreateThreadInWorktree {
-            title: "Ship it".into(),
+            setup: first_message("Ship it"),
+            title: String::new(),
             project_id: ProjectId::new(1),
             start: Some(WireStartFrom::BaseBranch {
                 name: "release/2".into()
@@ -624,6 +648,7 @@ fn give_models(view: &Entity<WorkspaceView>, cx: &mut VisualTestContext) {
         sign_in: WireSignIn::Unknown,
         models: models
             .map(|(value, label)| WireModel {
+                efforts: Vec::new(),
                 value: value.into(),
                 label: label.into(),
                 description: None,
@@ -669,4 +694,153 @@ fn the_model_is_picked_in_the_input_box(cx: &mut TestAppContext) {
             model: Some("opus".into()),
         })
     );
+}
+
+/// `@` opens the files found; the highlighted one goes in the words as one
+/// piece, and Enter then sends them.
+#[gpui::test]
+fn a_file_is_mentioned_from_the_list_at_opens(cx: &mut TestAppContext) {
+    let (view, recorder, cx) = open(cx, WorkspaceModel::fixture(0));
+    click(cx, selector::COMPOSER_INPUT);
+    cx.simulate_input("read @lim");
+    pause(cx);
+    let asked = recorder
+        .events()
+        .into_iter()
+        .rev()
+        .find_map(|event| match event {
+            WorkspaceEvent::FindFiles { id, query, .. } => Some((id, query)),
+            _ => None,
+        });
+    let (id, query) = asked.expect("no search");
+    assert_eq!(query, "lim");
+    let found = ["src/limit.rs", "src/limits.rs"].map(|path| WireFoundFile {
+        path: path.into(),
+        folder: false,
+    });
+    cx.update(|_, cx| view.update(cx, |view, cx| view.files_found(id, Ok(found.into()), cx)));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds(selector::SUGGESTIONS).is_some());
+    cx.simulate_keystrokes("down enter");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds(selector::SUGGESTIONS).is_none());
+    assert_eq!(composer_text(&view, cx), "read @src/limits.rs ");
+    assert!(recorder.sent().is_empty(), "Enter chose, it did not send");
+    cx.simulate_input("first");
+    cx.simulate_keystrokes("enter");
+    assert!(matches!(
+        &recorder.sent()[..],
+        [WireCommand::CreateThread { setup, .. }]
+            if *setup == first_message("read @src/limits.rs first")
+    ));
+}
+
+/// The `/` button opens the commands; one typed out to its end is sent by
+/// the first Enter.
+#[gpui::test]
+fn commands_are_listed_and_a_whole_one_is_sent_at_once(cx: &mut TestAppContext) {
+    let (view, recorder, cx) = open(cx, WorkspaceModel::fixture(0));
+    click(cx, selector::COMMANDS_BUTTON);
+    let id = recorder.events().into_iter().find_map(|event| match event {
+        WorkspaceEvent::ListCommands { id, .. } => Some(id),
+        _ => None,
+    });
+    let id = id.expect("no question");
+    let commands = ["compact", "review"].map(|name| WireSlashCommand {
+        name: name.into(),
+        description: "What it does".into(),
+        argument_hint: None,
+        origin: WireCommandOrigin::BuiltIn,
+    });
+    cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.commands_listed(id, Ok(commands.into()), cx)
+        });
+    });
+    cx.run_until_parked();
+    click(cx, selector::suggestion(1).leak());
+    assert_eq!(composer_text(&view, cx), "/review ");
+
+    cx.update(|window, cx| view.update(cx, |view, cx| view.set_composer_text("", window, cx)));
+    cx.simulate_input("/compact");
+    assert!(cx.debug_bounds(selector::SUGGESTIONS).is_some());
+    cx.simulate_keystrokes("enter");
+    assert!(matches!(
+        &recorder.sent()[..],
+        [WireCommand::CreateThread { setup, .. }] if *setup == first_message("/compact")
+    ));
+}
+
+/// Shift+Enter starts a line where Enter sends.
+#[gpui::test]
+fn shift_enter_starts_a_line(cx: &mut TestAppContext) {
+    let (view, recorder, cx) = open(cx, WorkspaceModel::fixture(0));
+    click(cx, selector::COMPOSER_INPUT);
+    cx.simulate_input("one");
+    cx.simulate_keystrokes("shift-enter");
+    cx.simulate_input("two");
+    assert!(composer_text(&view, cx).starts_with("one\n"));
+    assert!(recorder.sent().is_empty());
+}
+
+/// A pasted image is a chip that the message waits for, until the daemon
+/// has kept it; the chip's button takes it off.
+#[gpui::test]
+fn a_pasted_image_is_attached_once_the_daemon_kept_it(cx: &mut TestAppContext) {
+    let mut model = WorkspaceModel::fixture(1);
+    model.select_thread(ThreadId::new(1));
+    let (view, recorder, cx) = open(cx, model);
+    click(cx, selector::MESSAGE_INPUT);
+    let image = Image::from_bytes(ImageFormat::Png, vec![1, 2, 3]);
+    cx.write_to_clipboard(ClipboardItem {
+        entries: vec![ClipboardEntry::Image(image)],
+    });
+    cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-v"
+    } else {
+        "ctrl-v"
+    });
+    let saving = recorder.events().into_iter().find_map(|event| match event {
+        WorkspaceEvent::SaveImage {
+            id,
+            media_type,
+            bytes,
+        } => Some((id, media_type, bytes)),
+        _ => None,
+    });
+    let (id, media_type, bytes) = saving.expect("not handed over");
+    assert_eq!((media_type.as_str(), bytes), ("image/png", vec![1, 2, 3]));
+    cx.simulate_keystrokes("enter");
+    assert!(recorder.sent().is_empty(), "it waits for the image");
+    let path = "C:\\images\\1.png".to_owned();
+    cx.update(|_, cx| view.update(cx, |view, cx| view.image_saved(id, Ok(path.clone()), cx)));
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds(selector::remove_attachment(id).leak())
+            .is_some()
+    );
+    cx.simulate_keystrokes("enter");
+    assert_eq!(
+        recorder.sent(),
+        [WireCommand::SendMessage {
+            thread_id: ThreadId::new(1),
+            text: String::new(),
+            attachments: vec![WireAttachment::Image { path }],
+        }]
+    );
+}
+
+/// What was typed for a thread waits there while another is shown.
+#[gpui::test]
+fn each_thread_keeps_what_was_typed_for_it(cx: &mut TestAppContext) {
+    let mut model = WorkspaceModel::fixture(2);
+    model.select_thread(ThreadId::new(1));
+    let (view, _recorder, cx) = open(cx, model);
+    let message = |cx: &mut VisualTestContext| cx.update(|_, cx| view.read(cx).message_text(cx));
+    click(cx, selector::MESSAGE_INPUT);
+    cx.simulate_input("for one");
+    click(cx, "thread-row-2");
+    assert_eq!(message(cx), "");
+    click(cx, "thread-row-1");
+    assert_eq!(message(cx), "for one");
 }

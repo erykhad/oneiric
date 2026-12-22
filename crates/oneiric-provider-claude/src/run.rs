@@ -134,6 +134,9 @@ pub struct RunOptions {
     /// The model to start with (`--model`); `None`: `claude`'s own
     /// default.
     pub model: Option<String>,
+    /// How hard the model thinks (`--effort`); `None`: as hard as `claude`
+    /// has it by itself.
+    pub effort: Option<String>,
     /// The mode set before the first turn (supervised unless the settings
     /// choose another; ADR 0008).
     pub permission_mode: PermissionMode,
@@ -160,6 +163,10 @@ impl RunOptions {
         if let Some(model) = &self.model {
             args.push("--model".into());
             args.push(model.into());
+        }
+        if let Some(effort) = &self.effort {
+            args.push("--effort".into());
+            args.push(effort.into());
         }
         if let Some(flag) = self.permission_mode.launch_flag() {
             args.push(flag.into());
@@ -312,6 +319,8 @@ pub struct TurnEnd {
     /// The last `result`'s text: the final reply, or the error.
     pub reply: Option<String>,
     pub usage: Option<TurnUsage>,
+    /// The model that answered last, by its full name.
+    pub model: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -340,6 +349,25 @@ pub struct TurnUsage {
     /// `costUSD` (a `result`'s `total_cost_usd` is the session's running
     /// total, not the turn's).
     pub cost_usd: Option<f64>,
+    /// How full the model's context was after its last reply.
+    pub context: Option<ContextUse>,
+}
+
+/// How much of a model's context a session takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContextUse {
+    pub tokens: u64,
+    /// How many the context holds.
+    pub window: u64,
+}
+
+/// An image sent with a message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SentImage {
+    /// `image/png`, `image/jpeg`, `image/gif` or `image/webp`.
+    pub media_type: String,
+    /// Its bytes, in base64.
+    pub data: String,
 }
 
 /// What the tracker needs done on `claude`'s pipe.
@@ -405,6 +433,11 @@ struct TurnSoFar {
     /// The last `result`: whether it was an error, and its text.
     result: Option<(bool, Option<String>, Option<String>)>,
     usage: Option<TurnUsage>,
+    /// The model of the last reply, by its full name.
+    model: Option<String>,
+    /// How many tokens the last request took of the model's context, its
+    /// reply included.
+    context_tokens: Option<u64>,
 }
 
 impl Tracker {
@@ -472,6 +505,16 @@ impl Tracker {
                     self.turn.waiting = false;
                     events.push(RunEvent::UsageLimitCleared);
                 }
+                // The thread's own replies: a subagent has a context of its
+                // own.
+                if assistant.error.is_none() && assistant.parent_tool_use_id.is_none() {
+                    let reply = &assistant.raw["message"];
+                    // `<synthetic>` ones are `claude`'s, not a model's.
+                    if let Some(model) = reply["model"].as_str().filter(|m| !m.starts_with('<')) {
+                        self.turn.model = Some(model.to_owned());
+                        self.turn.context_tokens = context_tokens(&reply["usage"]);
+                    }
+                }
             }
             Message::Result(result) => {
                 let text = result.raw["result"].as_str().map(str::to_owned);
@@ -486,6 +529,12 @@ impl Tracker {
                         (Some(a), Some(b)) => Some(a + b),
                         (a, b) => a.or(b),
                     };
+                    let window = self.turn.model.as_deref().and_then(|model| {
+                        result.raw["modelUsage"][model]["contextWindow"].as_u64()
+                    });
+                    if let (Some(tokens), Some(window)) = (self.turn.context_tokens, window) {
+                        sum.context = Some(ContextUse { tokens, window });
+                    }
                 }
                 if !self.reports_state {
                     events.push(self.end_turn());
@@ -560,6 +609,12 @@ impl Tracker {
                             subtype.unwrap_or("these")
                         )),
                     }),
+                }
+            }
+            // The conversation was summarized: what is left of it.
+            Message::Unknown(value) if value["subtype"] == "compact_boundary" => {
+                if let Some(tokens) = value["compact_metadata"]["post_tokens"].as_u64() {
+                    self.turn.context_tokens = Some(tokens);
                 }
             }
             Message::Unknown(value) if value["type"] == "control_cancel_request" => {
@@ -699,6 +754,7 @@ impl Tracker {
             outcome,
             reply,
             usage: turn.usage,
+            model: turn.model,
         })
     }
 }
@@ -919,6 +975,22 @@ fn assistant_text(raw: &Value) -> String {
         .collect()
 }
 
+/// How many tokens a reply's request took of its model's context, the
+/// reply included.
+fn context_tokens(usage: &Value) -> Option<u64> {
+    usage.is_object().then(|| {
+        [
+            "input_tokens",
+            "cache_creation_input_tokens",
+            "cache_read_input_tokens",
+            "output_tokens",
+        ]
+        .iter()
+        .filter_map(|field| usage[*field].as_u64())
+        .sum()
+    })
+}
+
 /// A `result`'s usage: its token counts, and the turn's cost from
 /// `model_usage_since_last_result`.
 fn usage_of(result: &Value) -> Option<TurnUsage> {
@@ -938,6 +1010,8 @@ fn usage_of(result: &Value) -> Option<TurnUsage> {
         cache_creation_input_tokens: count("cache_creation_input_tokens"),
         cache_read_input_tokens: count("cache_read_input_tokens"),
         cost_usd,
+        // From the reply before it.
+        context: None,
     })
 }
 
@@ -1032,11 +1106,12 @@ impl Run {
         })
     }
 
-    /// Write a user message, as the Agent SDKs do.
-    pub fn send(&self, text: &str) -> Result<(), Closed> {
+    /// Write a user message, as the Agent SDKs do: its text, and any
+    /// images as content blocks after it.
+    pub fn send(&self, text: &str, images: &[SentImage]) -> Result<(), Closed> {
         self.session.write(&json!({
             "type": "user",
-            "message": {"role": "user", "content": text},
+            "message": {"role": "user", "content": content(text, images)},
             "parent_tool_use_id": null,
             "session_id": "default",
         }))
@@ -1156,6 +1231,27 @@ impl Run {
             .map(|_| ())
     }
 
+    /// Have `claude`'s model think as hard as `effort` says from its next
+    /// turn on, or as hard as it does by itself (`apply_flag_settings` with
+    /// `effortLevel`).
+    pub async fn set_effort(&mut self, effort: Option<&str>) -> Result<(), ControlError> {
+        self.session
+            .request(json!({"subtype": "apply_flag_settings",
+                            "settings": {"effortLevel": effort}}))
+            .await
+            .map(|_| ())
+    }
+
+    /// Switch `claude` to permission mode `mode` at once
+    /// (`set_permission_mode`). It refuses bypass unless it was started
+    /// with [`PermissionMode::launch_flag`].
+    pub async fn set_permission_mode(&mut self, mode: PermissionMode) -> Result<(), ControlError> {
+        self.session
+            .request(json!({"subtype": "set_permission_mode", "mode": mode.as_str()}))
+            .await
+            .map(|_| ())
+    }
+
     /// The last lines `claude` wrote to stderr.
     pub fn stderr_tail(&self) -> Vec<String> {
         self.session.stderr_tail()
@@ -1173,6 +1269,26 @@ impl Run {
             tracing::warn!(%err, "stopping claude failed");
         }
     }
+}
+
+/// A user message's content: its text alone, or with images its blocks (no
+/// text block when nothing was typed: an empty one is refused).
+fn content(text: &str, images: &[SentImage]) -> Value {
+    if images.is_empty() {
+        return Value::String(text.to_owned());
+    }
+    let text = (!text.trim().is_empty()).then(|| json!({"type": "text", "text": text}));
+    let images = images.iter().map(|image| {
+        json!({
+            "type": "image",
+            "source": {
+                "type": "base64",
+                "media_type": image.media_type,
+                "data": image.data,
+            },
+        })
+    });
+    text.into_iter().chain(images).collect()
 }
 
 /// What a boxed launch resolves to.
@@ -1266,9 +1382,14 @@ mod tests {
                 },
                 RunEvent::TurnStarted,
                 RunEvent::TurnEnded(TurnEnd {
+                    model: Some("claude-haiku-5-5".into()),
                     outcome: Outcome::Completed,
                     reply: Some("hello".into()),
                     usage: Some(TurnUsage {
+                        context: Some(ContextUse {
+                            tokens: 19_229,
+                            window: 1_000_000,
+                        }),
                         input_tokens: 2,
                         output_tokens: 4,
                         cache_creation_input_tokens: 19_223,
@@ -2334,7 +2455,7 @@ mod tests {
         let mut run = Run::begin(Session::over(transport), PermissionMode::Default)
             .await
             .unwrap();
-        run.send("Reply with exactly the word: hello").unwrap();
+        run.send("Reply with exactly the word: hello", &[]).unwrap();
         let events = until_idle(&mut run).await;
         assert!(matches!(
             ended(&events)[..],
@@ -2371,7 +2492,7 @@ mod tests {
         let mut run = Run::begin(Session::over(transport), PermissionMode::Default)
             .await
             .unwrap();
-        run.send(&prompt).unwrap();
+        run.send(&prompt, &[]).unwrap();
         let mut events = Vec::new();
         while let Some(event) = run.next_event().await {
             if let RunEvent::ApprovalRequested(approval) = &event {
@@ -2440,7 +2561,7 @@ mod tests {
         let mut run = Run::begin(Session::over(transport), PermissionMode::Plan)
             .await
             .unwrap();
-        run.send(&prompt).unwrap();
+        run.send(&prompt, &[]).unwrap();
         let mut events = Vec::new();
         while let Some(event) = run.next_event().await {
             if let RunEvent::ApprovalRequested(approval) = &event {
@@ -2469,8 +2590,11 @@ mod tests {
         let mut run = Run::begin(Session::over(transport), PermissionMode::Default)
             .await
             .unwrap();
-        run.send("Run this exact Bash command and nothing else: sleep 60")
-            .unwrap();
+        run.send(
+            "Run this exact Bash command and nothing else: sleep 60",
+            &[],
+        )
+        .unwrap();
         // Until claude reports the tool running.
         while run.next_event().await != Some(RunEvent::TurnStarted) {}
         run.interrupt().await.unwrap();
@@ -2485,7 +2609,7 @@ mod tests {
         let mut run = Run::begin(Session::over(transport), PermissionMode::Default)
             .await
             .unwrap();
-        run.send("What was the code word? Reply with only the word.")
+        run.send("What was the code word? Reply with only the word.", &[])
             .unwrap();
         let events = until_idle(&mut run).await;
         assert_eq!(
@@ -2617,5 +2741,52 @@ mod tests {
             matches!(err, StartError::Find(FindError::RefusedWrapper(ref path)) if *path == wrapper),
             "{err:?}"
         );
+    }
+
+    #[test]
+    fn a_turns_end_says_which_model_answered_and_how_full_its_context_is() {
+        let (events, _) = track(&mut Tracker::default(), &outs(VERSION, "subagent", 0));
+        let end = ended(&events)[0];
+        assert_eq!(end.model.as_deref(), Some("claude-haiku-5-5"));
+        // The thread's own last request, not its subagent's.
+        assert_eq!(
+            end.usage.unwrap().context,
+            Some(ContextUse {
+                tokens: 2 + 528 + 19_268 + 3,
+                window: 1_000_000,
+            })
+        );
+    }
+
+    #[test]
+    fn a_message_with_images_is_its_text_then_each_image() {
+        assert_eq!(content("hi", &[]), json!("hi"));
+        let image = SentImage {
+            media_type: "image/png".into(),
+            data: "aGk=".into(),
+        };
+        let block = json!({"type": "image", "source": {
+            "type": "base64", "media_type": "image/png", "data": "aGk=",
+        }});
+        assert_eq!(
+            content("see", std::slice::from_ref(&image)),
+            json!([{"type": "text", "text": "see"}, block])
+        );
+        assert_eq!(content(" ", &[image]), json!([block]));
+    }
+
+    #[test]
+    fn effort_is_a_flag_only_when_the_thread_chose_one() {
+        let args = |effort: Option<&str>| {
+            RunOptions {
+                effort: effort.map(str::to_owned),
+                ..RunOptions::default()
+            }
+            .args()
+        };
+        assert!(!args(None).contains(&"--effort".into()));
+        let args = args(Some("high"));
+        let at = args.iter().position(|arg| arg == "--effort").unwrap();
+        assert_eq!(args[at + 1], "high");
     }
 }
