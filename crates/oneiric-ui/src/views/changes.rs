@@ -441,52 +441,9 @@ fn file_row(
     cx: &mut Context<WorkspaceView>,
 ) -> AnyElement {
     let colors = cx.colors().clone();
-    let tone = colors.tone(file.badge.tone());
     let deleted = file.badge == Badge::Deleted;
-    let mark = match file.badge {
-        Badge::Modified => div()
-            .size(px(4.))
-            .rounded(px(2.))
-            .bg(tone)
-            .into_any_element(),
-        badge => svg()
-            .path(match badge {
-                Badge::Added => PLUS_ICON,
-                Badge::Deleted => MINUS_ICON,
-                Badge::Renamed => ARROW_RIGHT_ICON,
-                Badge::Modified | Badge::Conflicted => X_ICON,
-            })
-            .size(px(10.))
-            .text_color(tone)
-            .into_any_element(),
-    };
-    let badge = div()
-        .flex_none()
-        .size(BADGE_SIZE)
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded(px(3.))
-        .border_1()
-        .border_color(tone)
-        .child(mark);
-    let lines = file.lines.map(|(added, removed)| {
-        div()
-            .flex_none()
-            .flex()
-            .gap_1()
-            .typography(TextSize::Meta, cx)
-            .child(
-                div()
-                    .text_color(colors.tone(crate::view_model::Tone::Added))
-                    .child(added),
-            )
-            .child(
-                div()
-                    .text_color(colors.tone(crate::view_model::Tone::Deleted))
-                    .child(removed),
-            )
-    });
+    let badge = badge(file.badge, cx);
+    let lines = file.lines.map(|lines| line_counts(lines, cx));
     let path = file.path.clone();
     let checkbox = file.checked.map(|checked| {
         Checkbox::new(
@@ -546,6 +503,60 @@ fn file_row(
             Role::ListItem,
             file.title,
         ))
+        .into_any_element()
+}
+
+/// A file's kind, as its mark: a square in its tone.
+pub(super) fn badge(badge: Badge, cx: &App) -> AnyElement {
+    let tone = cx.colors().tone(badge.tone());
+    let mark = match badge {
+        Badge::Modified => div()
+            .size(px(4.))
+            .rounded(px(2.))
+            .bg(tone)
+            .into_any_element(),
+        badge => svg()
+            .path(match badge {
+                Badge::Added => PLUS_ICON,
+                Badge::Deleted => MINUS_ICON,
+                Badge::Renamed => ARROW_RIGHT_ICON,
+                Badge::Modified | Badge::Conflicted => X_ICON,
+            })
+            .size(px(10.))
+            .text_color(tone)
+            .into_any_element(),
+    };
+    div()
+        .flex_none()
+        .size(BADGE_SIZE)
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(3.))
+        .border_1()
+        .border_color(tone)
+        .child(mark)
+        .into_any_element()
+}
+
+/// The lines a file adds and removes.
+pub(super) fn line_counts((added, removed): (String, String), cx: &App) -> AnyElement {
+    let colors = cx.colors();
+    div()
+        .flex_none()
+        .flex()
+        .gap_1()
+        .typography(TextSize::Meta, cx)
+        .child(
+            div()
+                .text_color(colors.tone(crate::view_model::Tone::Added))
+                .child(added),
+        )
+        .child(
+            div()
+                .text_color(colors.tone(crate::view_model::Tone::Deleted))
+                .child(removed),
+        )
         .into_any_element()
 }
 

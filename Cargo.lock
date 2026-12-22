@@ -4593,6 +4593,7 @@ dependencies = [
 name = "oneiric-github"
 version = "0.0.0"
 dependencies = [
+ "jiff 1.1.1",
  "oneiric-github",
  "oneiric-process",
  "serde",

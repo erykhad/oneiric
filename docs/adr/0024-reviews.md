@@ -117,8 +117,9 @@ How others do it (researched with the user, 2026-12-21):
   the pane and has a row in the archive, or nothing could bring it back.
 - **A review leads back to its parent** with a chevron before its title, as an
   opened subagent's header has it. Its Changes tab lists the files, but
-  stages nothing and has no git foot. The brief is folded under "What oneiric
-  asked the reviewer".
+  stages nothing and has no git foot. It has no Pull requests panel (ADR
+  0023): its folder is its parent's, so are the pull requests found there.
+  The brief is folded under "What oneiric asked the reviewer".
 - **Findings are a bubble at the left** under "Findings from" and the review's
   name, which opens it while it exists. In the queue they lead with that name
   and have no Edit.

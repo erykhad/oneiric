@@ -277,6 +277,107 @@ pub mod selector {
         format!("asker-{request_id}")
     }
 
+    /// The status bar's button that shows the Pull requests panel; the
+    /// panel's list (virtualized), its refresh button; the open pull
+    /// request's back button, its number (which links to GitHub), its
+    /// overview, its checks' line, its comment box and its merge bar.
+    pub const PULL_REQUESTS_TOGGLE: &str = "pull-requests-toggle";
+    pub const PULL_REQUESTS: &str = "pull-requests";
+    pub const PULL_REQUESTS_REFRESH: &str = "pull-requests-refresh";
+    pub const PULL_REQUEST_BACK: &str = "pull-request-back";
+    pub const PULL_REQUEST_ON_GITHUB: &str = "pull-request-on-github";
+    pub const PULL_REQUEST_OVERVIEW: &str = "pull-request-overview";
+    pub const PULL_REQUEST_CHECKS: &str = "pull-request-checks";
+    pub const PULL_REQUEST_COMMENT_INPUT: &str = "pull-request-comment-input";
+    pub const PULL_REQUEST_COMMENT_EXPAND: &str = "pull-request-comment-expand";
+    pub const PULL_REQUEST_COMMENT: &str = "pull-request-comment";
+    pub const PULL_REQUEST_COMMENT_MENU: &str = "pull-request-comment-menu";
+    pub const PULL_REQUEST_MERGE: &str = "pull-request-merge";
+    pub const PULL_REQUEST_MERGE_MENU: &str = "pull-request-merge-menu";
+    pub const PULL_REQUEST_MERGE_WHEN_READY: &str = "pull-request-merge-when-ready";
+
+    /// Refreshing the open pull request; editing its description; the field
+    /// text is written in, and its buttons.
+    pub const PULL_REQUEST_REFRESH: &str = "pull-request-refresh";
+    pub const PULL_REQUEST_DESCRIBE: &str = "pull-request-describe";
+    pub const PULL_REQUEST_EDITOR: &str = "pull-request-editor";
+    pub const PULL_REQUEST_EDITOR_SAVE: &str = "pull-request-editor-save";
+    pub const PULL_REQUEST_EDITOR_ALSO: &str = "pull-request-editor-also";
+    pub const PULL_REQUEST_EDITOR_CANCEL: &str = "pull-request-editor-cancel";
+    /// The Changes tab's "Files", and the review: its main button, the
+    /// others, its summary and throwing it away.
+    pub const PULL_REQUEST_FILES: &str = "pull-request-files";
+    pub const PULL_REQUEST_REVIEW: &str = "pull-request-review";
+    pub const PULL_REQUEST_REVIEW_MENU: &str = "pull-request-review-menu";
+    pub const PULL_REQUEST_REVIEW_SUMMARY: &str = "pull-request-review-summary";
+    pub const PULL_REQUEST_REVIEW_DISCARD: &str = "pull-request-review-discard";
+
+    /// The button that opens a detail's list.
+    pub fn pull_request_detail(field: oneiric_protocol::pull_requests::WireDetailField) -> String {
+        format!("pull-request-detail-{field:?}").to_lowercase()
+    }
+
+    /// Answering an item of the activity that has no thread, by its key.
+    pub fn activity_reply(key: &str) -> String {
+        format!("{key}-reply")
+    }
+
+    /// A review thread's buttons, by its id: answer it, resolve it, fold it
+    /// or not, show it in the Changes tab.
+    pub fn thread_reply(id: &str) -> String {
+        format!("thread-{id}-reply")
+    }
+
+    pub fn thread_resolve(id: &str) -> String {
+        format!("thread-{id}-resolve")
+    }
+
+    pub fn thread_fold(id: &str) -> String {
+        format!("thread-{id}-fold")
+    }
+
+    pub fn thread_in_changes(id: &str) -> String {
+        format!("thread-{id}-in-changes")
+    }
+
+    /// Changing a comment of a review not yet submitted, by its id.
+    pub fn review_comment_edit(id: &str) -> String {
+        format!("review-comment-{id}-edit")
+    }
+
+    pub fn review_comment_delete(id: &str) -> String {
+        format!("review-comment-{id}-delete")
+    }
+
+    /// A file in the Changes tab, by its place, and its viewed mark.
+    pub fn pull_request_file(index: usize) -> String {
+        format!("pull-request-file-{index}")
+    }
+
+    pub fn pull_request_file_viewed(index: usize) -> String {
+        format!("pull-request-file-{index}-viewed")
+    }
+
+    /// A diff line's number, by its file, hunk and place.
+    pub fn diff_line(file: usize, hunk: usize, line: usize) -> String {
+        format!("diff-line-{file}-{hunk}-{line}")
+    }
+
+    /// A tab of the open pull request, by its label.
+    pub fn pull_request_tab(label: &str) -> String {
+        format!("pull-request-tab-{}", label.to_lowercase())
+    }
+
+    /// A pull request in the open one's stack, by its number.
+    pub fn pull_request_step(number: u64) -> String {
+        format!("pull-request-step-{number}")
+    }
+
+    /// A pull request's row in the Pull requests panel, by its number.
+    pub fn pull_request(number: u64) -> String {
+        format!("pull-request-{number}")
+    }
+
     /// The Changes tab's list of files, a virtualized list.
     pub const CHANGES: &str = "changes";
     /// The Changes header's view options menu (Zed's), and its Stage All

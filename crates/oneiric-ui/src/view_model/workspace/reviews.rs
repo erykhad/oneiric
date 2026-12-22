@@ -138,6 +138,7 @@ mod tests {
 
     use super::*;
     use crate::view_model::changes::fixture_status;
+    use crate::view_model::pull_request_panel::Followed;
     use crate::view_model::subagents::{PaneRow, TaskRowState, fixture_tasks};
     use crate::view_model::{CommandOutcome, RowStatus, SidebarEntry, Target, Tone};
 
@@ -564,6 +565,38 @@ mod tests {
         assert!(in_sidebar(&model, REVIEW));
         model.open_thread(REVIEW);
         assert_eq!(model.selected_thread(), Some(REVIEW));
+    }
+
+    /// A review works in its parent's folder, whose pull requests are not
+    /// its own to merge: their panel gives way to the changes there, and is
+    /// back with the parent.
+    #[test]
+    fn a_review_shows_no_pull_requests() {
+        let mut model = parent_with_changes();
+        model.upsert_thread(&parent_row());
+        model.upsert_thread(&review_row(
+            WireReviewState::Reported,
+            WireThreadStatus::Idle,
+        ));
+        model.toggle_panel(RightPanel::PullRequests);
+        assert!(model.offers_pull_requests());
+        let followed = model.follow_pull_requests().unwrap();
+        assert_eq!(followed.thread_id, Some(PARENT));
+
+        model.select_thread(REVIEW);
+        model.follow_selected();
+        assert!(!model.offers_pull_requests());
+        assert_eq!(model.right_panel(), RightPanel::Review);
+        assert!(model.shows_panel(RightPanel::Review));
+        assert_eq!(model.follow_pull_requests(), Some(Followed::default()));
+        model.toggle_panel(RightPanel::Review);
+        assert!(!model.right_panel_open(), "its button hides what it shows");
+        model.toggle_right_panel();
+
+        model.select_thread(PARENT);
+        model.follow_selected();
+        assert!(model.shows_panel(RightPanel::PullRequests));
+        assert_eq!(model.follow_pull_requests(), Some(followed));
     }
 
     /// In a review the sidebar shows its parent as where the user is, a

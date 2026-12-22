@@ -52,23 +52,31 @@
 //!   the window and a "More" menu. Or the subagents (`subagents`): the
 //!   selected thread's subagents and background commands, a subagent
 //!   opening to its conversation, and its reviews (`reviews`), each
-//!   opening its own thread in the centre, whose title then has a way back.
+//!   opening its own thread in the centre, whose title then has a way
+//!   back. Or the pull requests (`pull_requests`):
+//!   the selected thread's by state, one opening to its overview as on
+//!   GitHub, with a comment box and the merge button at its foot.
 //! - Status bar: while the sidebar is collapsed, the button that brings it
 //!   back; the problem the notice names, in its tone; and at its end a
-//!   button per panel, the subagents' (with how many run) then the
-//!   review's, each showing its panel or hiding the pane while it shows
-//!   it.
+//!   button per panel, the subagents' (with how many run), the pull
+//!   requests' (not in a review's thread), then the changes', each showing
+//!   its panel or hiding the pane while it shows it.
 
 mod cards;
 mod changes;
 mod commits;
 mod conversation;
 mod git;
+mod pull_requests;
 mod reviews;
 pub mod settings;
 mod start_from;
 use crate::view_model::auto_resume::{
     self, AUTO_RESUME_HEADING, AUTO_RESUME_LABEL, AutoResumeChoice, AutoResumeOption,
+};
+use crate::view_model::pull_request_panel::editing::OptionsRequest;
+use crate::view_model::pull_request_panel::{
+    Followed, OverviewItem, PullRequestKey, PullRequestRequest, PullRequestTab,
 };
 mod setup;
 mod subagents;
@@ -163,6 +171,16 @@ pub enum WorkspaceEvent {
     /// for the commit message editor. It arrives through
     /// [`WorkspaceView::commit_draft`].
     DraftCommitMessage { thread_id: ThreadId },
+    /// Read the pull requests again now: every thread's, and the Pull
+    /// requests panel's own.
+    RefreshPullRequests,
+    /// Comment on, edit, review, merge or close a pull request of a
+    /// thread's; what
+    /// became of it arrives through [`WorkspaceView::pull_request_acted`].
+    ActOnPullRequest(PullRequestRequest),
+    /// Read what a detail of a pull request can be set to; it arrives
+    /// through [`WorkspaceView::pull_request_options`].
+    ReadPullRequestOptions(OptionsRequest),
     /// Ask the daemon what a draft in `project_id` can start from (ADR
     /// 0022). What it finds arrives through
     /// [`WorkspaceView::start_points`] under `search`.
@@ -546,6 +564,20 @@ pub struct WorkspaceView {
     subagent_rows: Vec<TranscriptRow>,
     /// The subagent those rows are of.
     subagent_shown: Option<(ThreadId, String)>,
+    /// The open pull request's overview, a list whose blocks differ in
+    /// height; its blocks as last drawn; and which pull request they are,
+    /// in which of its tabs.
+    pull_request_list: ListState,
+    pull_request_rows: Vec<OverviewItem>,
+    pull_request_shown: Option<(u64, PullRequestTab)>,
+    /// What the blocks were last laid out of: the panel's revision, and the
+    /// time.
+    pull_request_drawn: Option<(u64, u64)>,
+    /// The comment box under it.
+    pull_request_comment: pull_requests::CommentBox,
+    /// The field for what is written in place, and the open detail's list.
+    pull_request_editor: pull_requests::InlineEditor,
+    pull_request_picker: Option<Entity<CommandState>>,
 }
 
 /// The title bar's open menu ([`MenuBar::open`]): the popup that shows its
@@ -651,6 +683,26 @@ impl WorkspaceView {
             },
             subagent_rows: Vec::new(),
             subagent_shown: None,
+            pull_request_list: {
+                let list = ListState::new(0, ListAlignment::Top, px(400.));
+                let view = cx.entity().downgrade();
+                list.set_scroll_handler(move |event, _window, cx| {
+                    let (view, end) = (view.clone(), event.visible_range.end);
+                    // The list is still scrolling while it tells.
+                    cx.defer(move |cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            this.close_scrolled_detail_picker(end, cx);
+                        });
+                    });
+                });
+                list
+            },
+            pull_request_rows: Vec::new(),
+            pull_request_shown: None,
+            pull_request_drawn: None,
+            pull_request_comment: pull_requests::CommentBox::new(window, cx),
+            pull_request_editor: pull_requests::InlineEditor::new(window, cx),
+            pull_request_picker: None,
             _ticks: cx.spawn(async move |this, cx| {
                 loop {
                     cx.background_executor().timer(AGE_TICK).await;
@@ -746,6 +798,89 @@ impl WorkspaceView {
     /// followed yet; see [`WorkspaceModel::follow_subagent`].
     pub fn follow_subagent(&mut self) -> Option<Option<(ThreadId, String)>> {
         self.model.follow_subagent()
+    }
+
+    /// Follow the Pull requests panel's thread and open pull request, if
+    /// that changed; see [`WorkspaceModel::follow_pull_requests`].
+    pub fn follow_pull_requests(&mut self) -> Option<Followed> {
+        self.model.follow_pull_requests()
+    }
+
+    /// A thread's pull requests came, for the Pull requests panel.
+    pub fn pull_requests(
+        &mut self,
+        thread_id: ThreadId,
+        list: oneiric_protocol::pull_requests::WirePullRequestList,
+        cx: &mut Context<Self>,
+    ) {
+        self.model
+            .pull_request_panel_mut()
+            .set_list(thread_id, list);
+        cx.notify();
+    }
+
+    /// One pull request of a thread came, for the Pull requests panel.
+    pub fn pull_request(
+        &mut self,
+        thread_id: ThreadId,
+        number: u64,
+        view: oneiric_protocol::pull_requests::WirePullRequestView,
+        cx: &mut Context<Self>,
+    ) {
+        self.model
+            .pull_request_panel_mut()
+            .set_view(thread_id, number, view);
+        cx.notify();
+    }
+
+    /// What the open pull request changes came, for its Changes tab.
+    pub fn pull_request_changes(
+        &mut self,
+        thread_id: ThreadId,
+        number: u64,
+        changes: oneiric_protocol::pull_requests::WirePullRequestChanges,
+        cx: &mut Context<Self>,
+    ) {
+        self.model
+            .pull_request_panel_mut()
+            .set_changes(thread_id, number, changes);
+        cx.notify();
+    }
+
+    /// What became of request `id` ([`WorkspaceEvent::ActOnPullRequest`]),
+    /// on pull request `key`.
+    pub fn pull_request_acted(
+        &mut self,
+        key: PullRequestKey,
+        id: u64,
+        outcome: CommandOutcome,
+        cx: &mut Context<Self>,
+    ) {
+        self.model.pull_request_panel_mut().acted(key, id, outcome);
+        cx.notify();
+    }
+
+    /// What request `id` ([`WorkspaceEvent::ReadPullRequestOptions`]) can
+    /// be set to, or why that is not known.
+    pub fn pull_request_options(
+        &mut self,
+        id: u64,
+        options: Result<oneiric_protocol::pull_requests::WireDetailOptions, CommandOutcome>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // An answer for a list closed since says nothing of the one open.
+        let open = self.model.pull_request_panel_mut().set_options(id, options);
+        if let Some(picker) = self.pull_request_picker.as_ref().filter(|_| open) {
+            picker.update(cx, |picker, cx| picker.set_loading(false, window, cx));
+        }
+        cx.notify();
+    }
+
+    /// What the open pull request's comment box holds, for tests and
+    /// automation.
+    pub fn pull_request_comment_text(&self, cx: &App) -> String {
+        self.pull_request_comment.text(cx)
     }
 
     /// The followed thread's tasks came.
@@ -1591,6 +1726,24 @@ impl WorkspaceView {
         }))
     }
 
+    /// The status bar's button that shows the Pull requests panel (or
+    /// hides the pane while it shows it).
+    fn pull_requests_toggle(&self, cx: &mut Context<Self>) -> IconButton {
+        IconButton::new(
+            Tag::new(
+                selector::PULL_REQUESTS_TOGGLE,
+                Role::Button,
+                crate::view_model::pull_request_panel::PULL_REQUESTS_LABEL,
+            ),
+            Icon::empty().path(pull_requests::PULL_REQUEST_ICON),
+        )
+        .toggle_state(self.model.shows_panel(RightPanel::PullRequests))
+        .on_click(cx.listener(|this, _, _window, cx| {
+            this.model.toggle_panel(RightPanel::PullRequests);
+            cx.notify();
+        }))
+    }
+
     fn render_sidebar(&self, cx: &mut Context<Self>) -> Pane {
         let add_project = |id: &'static str, cx: &mut Context<Self>| {
             IconButton::new(
@@ -1874,8 +2027,10 @@ impl WorkspaceView {
     /// (`commits`); with no thread selected they say they have
     /// nothing yet, as Zed's empty panels do.
     fn render_right(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Pane {
-        if self.model.right_panel() == RightPanel::Subagents {
-            return self.render_subagents(cx);
+        match self.model.right_panel() {
+            RightPanel::Subagents => return self.render_subagents(cx),
+            RightPanel::PullRequests => return self.render_pull_requests(window, cx),
+            RightPanel::Review => {}
         }
         let open = self.model.right_tab();
         let changed = self
@@ -1896,6 +2051,21 @@ impl WorkspaceView {
                     RightTab::History => tabs,
                 }
             });
+        let (full_screen, more) = self.panel_buttons(cx);
+        let body = match open {
+            _ if self.model.selected_thread().is_none() => {
+                EmptyState::new(open.placeholder()).into_any_element()
+            }
+            RightTab::Changes => self.render_changes(window, cx),
+            RightTab::History => self.render_commits(cx),
+        };
+        Pane::new().body(tabs.end(full_screen).end(more)).body(body)
+    }
+
+    /// What every panel of the right pane ends its header with: the button
+    /// that lets the pane fill the window (or gives the rest back) and the
+    /// "More" menu.
+    fn panel_buttons(&self, cx: &mut Context<Self>) -> (IconButton, AnyElement) {
         let full_screen = self.model.full_screen_toggle();
         let full_screen_icon = match full_screen {
             FullScreenToggle::Enter => MAXIMIZE_ICON,
@@ -1923,14 +2093,7 @@ impl WorkspaceView {
                 }),
             )
         });
-        let body = match open {
-            _ if self.model.selected_thread().is_none() => {
-                EmptyState::new(open.placeholder()).into_any_element()
-            }
-            RightTab::Changes => self.render_changes(window, cx),
-            RightTab::History => self.render_commits(cx),
-        };
-        Pane::new().body(tabs.end(toggle).end(more)).body(body)
+        (toggle, more.into_any_element())
     }
 
     fn toggle_right_panel_full_screen(&mut self, cx: &mut Context<Self>) {
@@ -1979,8 +2142,13 @@ impl WorkspaceView {
             Some(meter) => bar.end(UsageIndicator::new(meter)),
             None => bar,
         };
-        bar.end(self.subagents_toggle(cx))
-            .end(self.right_panel_toggle(cx))
+        let bar = bar.end(self.subagents_toggle(cx));
+        let bar = if self.model.offers_pull_requests() {
+            bar.end(self.pull_requests_toggle(cx))
+        } else {
+            bar
+        };
+        bar.end(self.right_panel_toggle(cx))
     }
 
     /// Open the command palette over the window: the threads not archived

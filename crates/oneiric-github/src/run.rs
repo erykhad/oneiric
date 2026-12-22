@@ -4,7 +4,7 @@
 //! colour, and killed if it takes too long.
 
 use std::future::Future;
-use std::io::Read;
+use std::io::{Read, Write as _};
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::time::Duration;
@@ -49,7 +49,13 @@ pub trait Gh: Send + Sync + 'static {
     fn locate(&self) -> Result<PathBuf, ResolveError>;
 
     /// Run `gh` with `args` to the end.
-    fn run(&self, args: Vec<String>) -> Running;
+    fn run(&self, args: Vec<String>) -> Running {
+        self.run_with_input(args, String::new())
+    }
+
+    /// The same, with `input` on its standard input: text of any length
+    /// (a comment's), which an argument could not carry on Windows.
+    fn run_with_input(&self, args: Vec<String>, input: String) -> Running;
 }
 
 /// The user's own `gh`, on `PATH`. Its login is the user's: oneiric never
@@ -62,7 +68,7 @@ impl Gh for UsersGh {
         oneiric_process::resolve_program("gh")
     }
 
-    fn run(&self, args: Vec<String>) -> Running {
+    fn run_with_input(&self, args: Vec<String>, input: String) -> Running {
         let located = self.locate();
         Box::pin(async move {
             let program = located.map_err(|err| RunError::NotFound(err.to_string()))?;
@@ -74,18 +80,28 @@ impl Gh for UsersGh {
                 .env("GH_SPINNER_DISABLED", "1")
                 .env("NO_COLOR", "1")
                 .env("CLICOLOR", "0");
-            run_tree(spawn, GH_TIMEOUT).await
+            run_tree(spawn, input, GH_TIMEOUT).await
         })
     }
 }
 
-/// Run `spawn` in a process tree to the end and return what it printed,
-/// or kill the tree after `timeout`.
-pub(crate) async fn run_tree(spawn: Spawn, timeout: Duration) -> Result<Ran, RunError> {
+/// Run `spawn` in a process tree to the end, `input` on its standard
+/// input, and return what it printed, or kill the tree after `timeout`.
+pub(crate) async fn run_tree(
+    spawn: Spawn,
+    input: String,
+    timeout: Duration,
+) -> Result<Ran, RunError> {
     let io = |err: std::io::Error| RunError::Io(err.to_string());
     let mut tree = spawn.start_tree().map_err(io)?;
-    // Nothing is written to it: closing it at once keeps gh from waiting.
-    drop(tree.take_stdin());
+    // Closed once written (at once with no input), so gh never waits for
+    // more. A gh that exits without reading it breaks the pipe: its own
+    // message says why.
+    if let Some(mut stdin) = tree.take_stdin() {
+        tokio::task::spawn_blocking(move || {
+            let _ = stdin.write_all(input.as_bytes());
+        });
+    }
     let read = |pipe: Option<Box<dyn Read + Send>>| {
         tokio::task::spawn_blocking(move || {
             let mut bytes = Vec::new();
@@ -132,8 +148,6 @@ pub(crate) async fn run_tree(spawn: Spawn, timeout: Duration) -> Result<Ran, Run
 
 #[cfg(test)]
 mod tests {
-    use std::io::Write as _;
-
     use super::*;
 
     /// Helper process: prints like a `gh` that answers and one that fails.
@@ -156,6 +170,14 @@ mod tests {
         std::thread::sleep(Duration::from_secs(60));
     }
 
+    #[test]
+    #[ignore = "helper process for the run tests"]
+    fn helper_echoes() {
+        let mut text = String::new();
+        std::io::stdin().read_to_string(&mut text).unwrap();
+        println!("read {} bytes: {}", text.len(), &text[..5]);
+    }
+
     fn helper(name: &str) -> Spawn {
         let exe = std::env::current_exe().unwrap();
         Spawn::background(exe).args(["--ignored", "--exact", name, "--nocapture"])
@@ -163,12 +185,33 @@ mod tests {
 
     #[tokio::test]
     async fn what_it_printed_and_how_it_ended_come_back() {
-        let ran = run_tree(helper("run::tests::helper_prints"), Duration::from_secs(30))
-            .await
-            .unwrap();
+        let ran = run_tree(
+            helper("run::tests::helper_prints"),
+            String::new(),
+            Duration::from_secs(30),
+        )
+        .await
+        .unwrap();
         assert!(ran.stdout.contains("on stdout"), "{ran:?}");
         assert!(ran.stderr.contains("on stderr"), "{ran:?}");
         assert!(!ran.success);
+    }
+
+    /// More than a pipe holds, so it is written while gh reads.
+    #[tokio::test]
+    async fn its_input_arrives_whole_and_ends() {
+        let ran = run_tree(
+            helper("run::tests::helper_echoes"),
+            "hello".repeat(40_000),
+            Duration::from_secs(30),
+        )
+        .await
+        .unwrap();
+        assert!(
+            ran.stdout.contains("read 200000 bytes: hello"),
+            "{}",
+            ran.stdout
+        );
     }
 
     #[tokio::test]
@@ -176,6 +219,7 @@ mod tests {
         let started = std::time::Instant::now();
         let ran = run_tree(
             helper("run::tests::helper_hangs"),
+            String::new(),
             Duration::from_millis(500),
         )
         .await;

@@ -24,7 +24,7 @@ use std::time::Duration;
 
 use oneiric_core::{Effect, ThreadId, Timestamp};
 use oneiric_engine::{Clock, EffectContext, EffectFuture, EngineHandle, Executor};
-pub use oneiric_github::testing::FakeGh;
+pub use oneiric_github::testing::{FakeGh, recorded};
 pub use oneiric_github::{Checks, IssueText, OpenPull, PrState, PullRequest, Review};
 use oneiric_protocol::settings::SettingOverride;
 pub use oneiric_provider_claude::testing::{
