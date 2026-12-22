@@ -29,5 +29,5 @@ mod screen;
 pub mod shell;
 
 pub use env::{EnvSources, environment, find_venv};
-pub use pty::{Launch, Pty, PtyEvent};
+pub use pty::{Launch, Pty, PtyEvent, Runs};
 pub use screen::{Block, BlockState, Fed, PROMPT_LINK, Restored, Screen, Size, is_on_the_network};

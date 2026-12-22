@@ -287,10 +287,13 @@ impl Screen {
                 // After the command may come a nonce, which the shells
                 // oneiric starts do not send.
                 let command = unescape(rest.split(';').next().unwrap_or_default());
+                // Some shells say that it started first.
                 if let Some(block) = self.blocks.last_mut()
-                    && block.state == BlockState::Prompt
+                    && (block.state == BlockState::Prompt
+                        || block.state == BlockState::Running && block.command.is_none())
                     && !command.trim().is_empty()
                 {
+                    self.unnamed = false;
                     block.command = Some(cut(command.trim(), LONGEST_COMMAND));
                     self.changed(fed);
                 }
@@ -301,10 +304,22 @@ impl Screen {
                     && block.state == BlockState::Prompt
                 {
                     block.state = BlockState::Running;
+                    // As fish says it.
+                    let said = rest
+                        .split(';')
+                        .find_map(|part| part.strip_prefix("cmdline_url="))
+                        .and_then(percent_decoded);
+                    if let Some(command) = said
+                        && block.command.is_none()
+                        && !command.trim().is_empty()
+                    {
+                        block.command = Some(cut(command.trim(), LONGEST_COMMAND));
+                    }
                     self.unnamed = block.command.is_none();
                     self.changed(fed);
                 }
-                None
+                // A shell may not have said where its prompt ended.
+                Some("\x1b]8;;\x1b\\".to_owned())
             }
             "D" => {
                 // It may have ended in the output it started in.
@@ -604,9 +619,26 @@ pub fn is_on_the_network(path: &str) -> bool {
 /// The folder of a `file:` URL (`OSC 7`).
 fn folder_of(url: &str) -> Option<String> {
     let path = url.strip_prefix("file://")?;
-    let path = &path[path.find('/')?..];
-    let mut bytes = Vec::with_capacity(path.len());
-    let mut rest = path.bytes();
+    let path = percent_decoded(&path[path.find('/')?..])?;
+    // `/C:/project` names a folder of a drive, and so does an MSYS2 shell's
+    // `/c/project`.
+    let named = path.strip_prefix('/').unwrap_or(&path);
+    Some(match named.as_bytes() {
+        [_, b':', ..] => named.to_owned(),
+        [drive, rest @ ..]
+            if cfg!(windows) && drive.is_ascii_alphabetic() && matches!(rest, [] | [b'/', ..]) =>
+        {
+            let rest = if rest.is_empty() { "/" } else { &named[1..] };
+            format!("{}:{rest}", char::from(drive.to_ascii_uppercase()))
+        }
+        _ => path,
+    })
+}
+
+/// `text` with each `%AB` the byte it stands for.
+fn percent_decoded(text: &str) -> Option<String> {
+    let mut bytes = Vec::with_capacity(text.len());
+    let mut rest = text.bytes();
     while let Some(byte) = rest.next() {
         let hex = |byte: Option<u8>| char::from(byte?).to_digit(16);
         if byte == b'%' {
@@ -616,13 +648,7 @@ fn folder_of(url: &str) -> Option<String> {
             bytes.push(byte);
         }
     }
-    let path = String::from_utf8(bytes).ok()?;
-    // `/C:/project` names a folder of a drive.
-    let drive = path
-        .strip_prefix('/')
-        .filter(|path| path.as_bytes().get(1) == Some(&b':'))
-        .map(str::to_owned);
-    Some(drive.unwrap_or(path))
+    String::from_utf8(bytes).ok()
 }
 
 /// A command as the mark spells it: `\\` for a backslash and `\xAB` for a
@@ -998,5 +1024,28 @@ mod tests {
         }
         assert_eq!(screen.term.history_size(), 3);
         assert_eq!(text(&screen.term).lines().next(), Some("13"));
+    }
+
+    /// fish says the command as it starts, and may not say where its prompt
+    /// ends; another says that it started first, then what.
+    #[test]
+    fn a_command_is_named_in_whatever_order_its_shell_says_it() {
+        let mut screen = Screen::new(Size::new(40, 5), 100);
+        screen.feed(b"\x1b]133;A;click_events=1\x1b\\> ls");
+        let fed = screen.feed(b"\r\n\x1b]133;C;cmdline_url=ls%20%27a%3Bb%27\x1b\\out");
+        assert_eq!(fed.blocks[0].command.as_deref(), Some("ls 'a;b'"));
+        assert!(fed.text.contains("\x1b]8;;\x1b\\out"), "{:?}", fed.text);
+        screen.feed(b"\x1b]133;D;0\x07\x1b]133;A\x07> \x1b]133;C\x07");
+        let named = screen.feed(b"\x1b]633;E;make\x07");
+        assert_eq!(named.blocks[0].command.as_deref(), Some("make"));
+        assert_eq!(named.blocks[0].state, BlockState::Running);
+    }
+
+    #[test]
+    fn a_folder_is_named_as_this_system_does() {
+        assert_eq!(folder_of("file://h/C:/a%20b").as_deref(), Some("C:/a b"));
+        let msys = if cfg!(windows) { "C:/work" } else { "/c/work" };
+        assert_eq!(folder_of("file://h/c/work").as_deref(), Some(msys));
+        assert_eq!(folder_of("file://h/home/me").as_deref(), Some("/home/me"));
     }
 }

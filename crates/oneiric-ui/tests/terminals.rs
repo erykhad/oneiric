@@ -12,7 +12,7 @@ use oneiric_protocol::terminal::{TerminalId, WireBlockState, WireOpenTerminal};
 use oneiric_protocol::transcript::WireEntry;
 use oneiric_protocol::{ThreadId, WireCommand};
 use oneiric_ui::elements::selector;
-use oneiric_ui::terminal::{TerminalView, set_preferences};
+use oneiric_ui::terminal::{TerminalEvent, TerminalView, set_preferences};
 use oneiric_ui::test_support::{Recorder, click, open};
 use oneiric_ui::view_model::WorkspaceModel;
 use oneiric_ui::view_model::terminal_preferences::TerminalPreferences;
@@ -255,6 +255,44 @@ fn closing_what_runs_asks_first(cx: &mut TestAppContext) {
     cx.run_until_parked();
     click(cx, "terminal-tab-close-2");
     assert!(recorder.take_terminal().contains(&close(false)));
+}
+
+/// What takes a closed terminal's place gets the keyboard, once the daemon
+/// lists what is left: that comes after it said that it closed.
+#[gpui::test]
+fn the_next_terminal_has_the_keyboard_after_a_close(cx: &mut TestAppContext) {
+    let (view, recorder, thread, cx) = showing(cx, "terminal-panel");
+    let listed = cx.update(|_, cx| view.read(cx).model().terminals().terminals().to_vec());
+    assert!(listed.len() > 1);
+    click(cx, "terminal-tab-2");
+    let id = TerminalId::new(2);
+    view.update_in(cx, |view, window, cx| {
+        let reply = TerminalReply::Closed {
+            terminal_ids: vec![id],
+            running: Vec::new(),
+        };
+        view.terminal_reply(thread, Ok(reply), window, cx);
+    });
+    cx.run_until_parked();
+    let left = listed.into_iter().filter(|t| t.terminal_id != id).collect();
+    view.update_in(cx, |view, window, cx| {
+        view.terminals(thread, left, window, cx);
+    });
+    cx.run_until_parked();
+    recorder.take_terminal();
+    cx.simulate_input("x");
+    assert_eq!(typed(&recorder), "x");
+}
+
+/// Files dropped on a terminal are typed there, not attached to a message.
+#[gpui::test]
+fn a_dropped_files_path_is_typed(cx: &mut TestAppContext) {
+    let (view, recorder, _, cx) = showing(cx, "terminal-panel");
+    let shell = terminal(&view, 1, cx);
+    let paths = vec!["/work/a.rs".into(), "/work/b c.rs".into()];
+    shell.update(cx, |_, cx| cx.emit(TerminalEvent::Dropped(paths)));
+    cx.run_until_parked();
+    assert_eq!(typed(&recorder), "/work/a.rs '/work/b c.rs' ");
 }
 
 /// Opened again, the panel is typed into, though the daemon lists its

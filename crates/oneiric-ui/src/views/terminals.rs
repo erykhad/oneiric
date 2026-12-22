@@ -1,5 +1,5 @@
 //! The terminal panel (canvas boards 1 to 4, ADR 0027): the selected
-//! thread's terminals in tabs under (or beside) its conversation, the
+//! thread's terminals in tabs under its conversation, the
 //! commands its agent ran in a tab of their own, the project's scripts
 //! behind Run, and a terminal thread's own terminal in the conversation's
 //! place.
@@ -38,7 +38,7 @@ use crate::theme::{
 };
 use crate::view_model::terminal_preferences::Bell;
 use crate::view_model::terminals::{
-    ClosePrompt, PaneHeader, Tab, TabId, TabMark, TerminalReply, TerminalRequest,
+    ClosePrompt, PaneHeader, Tab, TabId, TabMark, TerminalReply, TerminalRequest, typed_path,
 };
 use crate::view_model::{AgentKind, RightTab, TerminalFixture, Tone};
 
@@ -129,6 +129,9 @@ pub(super) struct TerminalViews {
     agent: Option<(Entity<TerminalView>, Subscription)>,
     /// The terminal to give the keyboard to once it is listed.
     focus: Option<TerminalId>,
+    /// Closed, and still listed: what takes their place gets the keyboard
+    /// once they are not.
+    closing: Vec<TerminalId>,
     /// The panel of this thread was opened by the user, who types into what
     /// it shows once that is listed.
     opened: Option<ThreadId>,
@@ -209,6 +212,7 @@ impl WorkspaceView {
         if self.terminal_views.opened.take().is_some() && first.is_none() {
             self.focus_panel(window, cx);
         }
+        self.focus_after_closing(window, cx);
         self.request_terminal(first, cx);
         cx.notify();
     }
@@ -475,12 +479,24 @@ impl WorkspaceView {
     fn closed(&mut self, ids: &[TerminalId], window: &mut Window, cx: &mut Context<Self>) {
         // The one that had the keyboard goes.
         window.focus(&self.focus, cx);
-        // The next one in its place gets it, once the list says which.
-        let preferences = terminal::preferences(cx);
-        let next = self.model.terminals().focused(&preferences);
-        self.terminal_views.focus = next.filter(|id| !ids.contains(id));
-        self.focus_terminal(window, cx);
+        self.terminal_views.closing = ids.to_vec();
+        self.focus_after_closing(window, cx);
         cx.notify();
+    }
+
+    /// Give the keyboard to what the panel shows now in place of what was
+    /// closed, once the list says what that is.
+    fn focus_after_closing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let closing = &self.terminal_views.closing;
+        let terminals = self.model.terminals();
+        if closing.is_empty() || closing.iter().any(|id| terminals.terminal(*id).is_some()) {
+            return;
+        }
+        self.terminal_views.closing.clear();
+        // The user may have gone elsewhere since.
+        if self.focus.is_focused(window) {
+            self.focus_panel(window, cx);
+        }
     }
 
     fn confirm_close(
@@ -576,6 +592,22 @@ impl WorkspaceView {
                 terminal_id: id,
                 text: text.clone(),
             },
+            TerminalEvent::Dropped(paths) => {
+                let Some(terminal) = self.model.terminals().terminal(id) else {
+                    return;
+                };
+                let typed = paths
+                    .iter()
+                    .filter_map(|path| typed_path(&path.to_string_lossy(), &terminal.shell));
+                let text: String = typed.map(|path| path + " ").collect();
+                if text.is_empty() {
+                    return;
+                }
+                TerminalRequest::Input {
+                    terminal_id: id,
+                    text,
+                }
+            }
             TerminalEvent::Resized(size) => TerminalRequest::Resize {
                 terminal_id: id,
                 columns: size.columns,
@@ -1180,6 +1212,7 @@ impl WorkspaceView {
                     this.send_excerpt(event, window, cx);
                 }
                 TerminalEvent::Input(_)
+                | TerminalEvent::Dropped(_)
                 | TerminalEvent::Clear
                 | TerminalEvent::Resized(_)
                 | TerminalEvent::Focused => cx.notify(),

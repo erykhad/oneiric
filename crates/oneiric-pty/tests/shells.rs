@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use oneiric_pty::shell::{self, ShellKind, Start};
 use oneiric_pty::{
-    Block, BlockState, EnvSources, Launch, Pty, PtyEvent, Screen, Size, environment,
+    Block, BlockState, EnvSources, Launch, Pty, PtyEvent, Runs, Screen, Size, environment,
 };
 
 /// How long a shell may take to answer: starting PowerShell on a busy
@@ -49,7 +49,7 @@ impl Terminal {
             folder: folder.to_owned(),
             env,
             without: Vec::new(),
-            watched: !start.marks,
+            watched: true,
         };
         let pty = Pty::start(&launch, size, move |event| {
             let _ = sender.send(event);
@@ -377,6 +377,83 @@ fn a_zsh_with_a_theme_is_marked_and_reads_the_users_files() {
     }
 }
 
+/// A plugin may take over what runs as zsh's line editor starts, at the
+/// first prompt, which is when the marks of that prompt are made up for: it
+/// still runs at every prompt, and so does what it wraps.
+#[test]
+fn what_hooks_zshs_line_editor_later_stays() {
+    let scripts = tempfile::tempdir().unwrap();
+    shell::write_scripts(scripts.path()).unwrap();
+    let own = "own() { (( ++owns )) }\nzle -N zle-line-init own\n";
+    let wraps = "later() { (( once++ )) && return\n\
+                 zle -A zle-line-init saved; zle -N zle-line-init mine }\n\
+                 mine() { (( ++lines )); zle saved }\nprecmd_functions+=(later)\n";
+    let hooks = "autoload -Uz add-zle-hook-widget\nmine() { (( ++lines )) }\n\
+                 later() { (( once++ )) || add-zle-hook-widget line-init mine }\n\
+                 precmd_functions+=(later)\n";
+    for program in shells() {
+        if ShellKind::of(&program) != ShellKind::Zsh {
+            continue;
+        }
+        for (rc, counted) in [(format!("{own}{wraps}"), "3-3"), (hooks.to_owned(), "3-")] {
+            let home = tempfile::tempdir().unwrap();
+            std::fs::write(home.path().join(".zshrc"), &rc).unwrap();
+            let start = ShellKind::Zsh.interactive(&[], scripts.path());
+            let users = home.path().to_string_lossy().replace('\\', "/");
+            let users = vec![("ZDOTDIR".to_owned(), users)];
+            let mut terminal = Terminal::start_with(&program, start, scripts.path(), users);
+            terminal.run("true");
+            terminal.run("true");
+            terminal.run("echo counted $lines-$owns.");
+            let expected = format!("counted {counted}");
+            assert!(
+                terminal.plain().contains(&expected),
+                "{rc}: {:?}",
+                terminal.plain()
+            );
+        }
+    }
+}
+
+/// fish's prompt is the user's own: it sees how the last command went, and
+/// can be wrapped as a virtual environment does.
+#[test]
+fn fishs_prompt_is_left_as_it_is() {
+    let scripts = tempfile::tempdir().unwrap();
+    shell::write_scripts(scripts.path()).unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let config = home.path().join("fish");
+    std::fs::create_dir(&config).unwrap();
+    let prompt = "function fish_prompt\n  set -l went $status $pipestatus\n  \
+                  echo -n \"went $went > \"\nend\n";
+    std::fs::write(config.join("config.fish"), prompt).unwrap();
+    for program in shells() {
+        if ShellKind::of(&program) != ShellKind::Fish {
+            continue;
+        }
+        let start = ShellKind::Fish.interactive(&[], scripts.path());
+        let folder = home.path().to_string_lossy().replace('\\', "/");
+        let users =
+            ["XDG_CONFIG_HOME", "XDG_DATA_HOME"].map(|name| (name.to_owned(), folder.clone()));
+        let mut terminal = Terminal::start_with(&program, start, scripts.path(), users.into());
+        terminal.run("true | false");
+        terminal.until("how it went", |terminal| {
+            terminal.plain().contains("went 1 0 1 >")
+        });
+        let venv = "functions -c fish_prompt _old_fish_prompt; \
+                    function fish_prompt; echo -n '(venv) '; _old_fish_prompt; end";
+        let ran = terminal.run(venv);
+        assert_eq!(ran.command.as_deref(), Some(venv));
+        let ran = terminal.run("true");
+        assert_eq!(ran.state, BlockState::Finished { exit_code: Some(0) });
+        let plain = terminal.plain();
+        assert!(plain.contains("(venv) went"), "{plain:?}");
+        assert!(!plain.contains("call stack"), "{plain:?}");
+        let ours = terminal.run("functions fish_prompt | string match -q '*oneiric*'");
+        assert_eq!(ours.state, BlockState::Finished { exit_code: Some(1) });
+    }
+}
+
 /// The history may leave a command out; it is still told by its own name.
 #[test]
 fn a_command_the_history_leaves_out_has_its_name() {
@@ -437,7 +514,7 @@ fn what_an_unknown_shell_runs_is_seen() {
     terminal.until("a prompt", |terminal| terminal.drawn.contains("ready"));
     let until = |terminal: &Terminal, runs| {
         let deadline = Instant::now() + PATIENCE;
-        while terminal.pty.runs_a_program() != runs {
+        while (terminal.pty.runs() != Runs::Nothing) != runs {
             assert!(Instant::now() < deadline, "it never was {runs}");
             std::thread::sleep(Duration::from_millis(50));
         }
@@ -450,7 +527,7 @@ fn what_an_unknown_shell_runs_is_seen() {
     until(&terminal, false);
     terminal.pty.close();
     assert!(
-        !terminal.pty.runs_a_program(),
+        terminal.pty.runs() == Runs::Nothing,
         "nothing runs once it closed"
     );
 }

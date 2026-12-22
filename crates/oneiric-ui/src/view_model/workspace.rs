@@ -70,8 +70,9 @@ use super::{CommandOutcome, ConnectionStatus, NOT_CONNECTED, SubmissionId, compo
 /// The draft's composer's placeholder: what is typed is the new thread's
 /// first message.
 pub const TASK_PLACEHOLDER: &str = "Describe a task, paste an error, or drop a file…";
-/// A composer's placeholder while there is no daemon to send to.
+/// The same for a draft whose thread runs a program in a terminal.
 const TERMINAL_PLACEHOLDER: &str = "A command to run, like codex, or nothing for a shell…";
+/// A composer's placeholder while there is no daemon to send to.
 pub const OFFLINE_PLACEHOLDER: &str = "Can’t send while disconnected";
 /// What "Open pull request" sends the thread's agent.
 const OPEN_PULL_REQUEST: &str = "Open a pull request for these changes.";
@@ -1172,13 +1173,15 @@ impl WorkspaceModel {
         if self.terminals.agent_terminal().is_some() {
             return None;
         }
-        let worktree = thread.worktree.as_ref().map(|worktree| &worktree.status);
-        Some(match worktree {
+        let worktree = thread.worktree.as_ref();
+        let failed = worktree.is_some_and(|worktree| worktree.setup_failure.is_some());
+        Some(match worktree.map(|worktree| &worktree.status) {
             Some(WireWorktreeStatus::Failed { message, .. }) => {
                 format!("The worktree could not be made: {message}")
             }
             Some(WireWorktreeStatus::Creating) => "Making the worktree…".to_owned(),
             Some(WireWorktreeStatus::SettingUp { .. }) => "Setting up the worktree…".to_owned(),
+            _ if failed => "It starts once its setup script ran, or was skipped".to_owned(),
             _ if self.status != ConnectionStatus::Connected => NOT_CONNECTED.to_owned(),
             _ if self.terminals.listed() => "Its terminal is closed".to_owned(),
             _ => "Opening the terminal…".to_owned(),
@@ -1443,6 +1446,15 @@ impl WorkspaceModel {
             .is_some_and(|id| !self.terminals.attached(id).is_empty());
         !self.composer.saving(of)
             && (composer_ready(text) || output || self.composer.has_attachments(of))
+    }
+
+    /// Whether what is shown takes attachments: an agent's composer, not a
+    /// program in a terminal.
+    pub fn takes_attachments(&self) -> bool {
+        match self.selection {
+            Selection::Thread(id) => self.can_message(id),
+            Selection::Draft(_) => !self.draft_in_terminal,
+        }
     }
 
     /// Choose whether the draft's thread works in a worktree of its own
@@ -1819,13 +1831,19 @@ impl WorkspaceModel {
             start: worktree.then(|| self.start.worktree_start()),
             command: command.to_owned(),
         };
+        // What was attached before it was to run in a terminal has nowhere
+        // to go; it comes back if the thread does not start.
+        let attachments = self.composer.take(self.selection);
         let pending = Pending::Thread {
             text: text.to_owned(),
-            attachments: Vec::new(),
+            attachments: attachments.clone(),
             draft: group,
             issue: None,
         };
         let submitted = self.submit(pending, command);
+        if submitted.is_none() {
+            self.composer.put_back(self.selection, attachments);
+        }
         if submitted.is_some() && self.archived_open {
             self.archived_open = false;
             self.rebuild();

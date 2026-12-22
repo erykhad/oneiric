@@ -7,7 +7,7 @@
 //! execution policy is in the way), bash (as its init file, which then
 //! reads the profile bash would have), zsh (as the `.zshenv` of a folder of
 //! its own, which then hands back to the user's), fish (as a command it
-//! starts with) and cmd (its `PROMPT`, which cannot say how a command
+//! starts with; newer ones mark most themselves) and cmd (its `PROMPT`, which cannot say how a command
 //! went). Any other shell runs as it is: its terminal
 //! works, without its commands told apart.
 
@@ -155,12 +155,8 @@ impl ShellKind {
                 }
                 let file = as_msys_reads(&scripts.join(FISH_FILE));
                 let file = file.replace('\\', "\\\\").replace('\'', "\\'");
-                start.args.extend([
-                    "--features".into(),
-                    "no-mark-prompt".into(),
-                    "--init-command".into(),
-                    format!("source '{file}'"),
-                ]);
+                start.args.push("--init-command".into());
+                start.args.push(format!("source '{file}'"));
                 start.marks = true;
             }
             Self::Cmd => {
@@ -203,6 +199,12 @@ impl ShellKind {
     /// without running the first ones.
     pub fn takes_lines(self) -> bool {
         self != Self::Cmd
+    }
+
+    /// Whether it asks for pastes to be marked while it waits at its prompt
+    /// ([`crate::Screen::takes_pastes`]), so what does not is no prompt.
+    pub fn asks_for_pastes(self) -> bool {
+        matches!(self, Self::Bash | Self::Zsh | Self::Fish)
     }
 
     /// Whether, of a shell that marks its prompts, it says when a command

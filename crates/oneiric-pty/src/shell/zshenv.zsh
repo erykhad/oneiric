@@ -7,6 +7,14 @@ if [[ -n "${ONEIRIC_ZDOTDIR+set}" ]]; then
   builtin unset ONEIRIC_ZDOTDIR
 else
   builtin unset ZDOTDIR
+  # The system's file may choose a folder where none is set, which one was
+  # as it was read.
+  for __oneiric_file in /etc/zshenv /etc/zsh/zshenv; do
+    if [[ -r $__oneiric_file && "$(<$__oneiric_file)" == *ZDOTDIR* ]]; then
+      builtin source $__oneiric_file
+    fi
+  done
+  builtin unset __oneiric_file
 fi
 if [[ -r "${ZDOTDIR-$HOME}/.zshenv" ]]; then
   builtin source "${ZDOTDIR-$HOME}/.zshenv"
@@ -65,14 +73,21 @@ if [[ -o interactive && -z "$__oneiric_marked" ]]; then
     builtin return 0
   }
 
-  # Once, then the user's own again.
+  # Once, then the user's own again; or, wrapped by a widget that came
+  # later, from within it, where the user's own still has to run each time.
   __oneiric_line_init() {
-    if (( $+widgets[__oneiric_users_line_init] )); then
-      builtin zle -A __oneiric_users_line_init zle-line-init
-      builtin zle -D __oneiric_users_line_init
-      builtin zle zle-line-init -- "$@"
-    else
-      builtin zle -D zle-line-init
+    local users=__oneiric_users_line_init
+    if [[ "$widgets[zle-line-init]" == user:__oneiric_line_init ]]; then
+      if (( $+widgets[$users] )); then
+        builtin zle -A $users zle-line-init
+        builtin zle -D $users
+        users=zle-line-init
+      else
+        builtin zle -D zle-line-init
+      fi
+    fi
+    if (( $+widgets[$users] )); then
+      builtin zle $users -- "$@"
     fi
     __oneiric_wrap && builtin zle reset-prompt
     builtin return 0

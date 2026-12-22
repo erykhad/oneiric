@@ -9,13 +9,13 @@
 //! window asks. What a click asks for comes from the model
 //! ([`SettingsChange`]); the view only passes it on.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 
 use gpui::{
     AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, Hsla, IntoElement,
-    KeyBinding, ParentElement, PathPromptOptions, Pixels, Render, Role, ScrollAnchor, ScrollHandle,
-    SharedString, Size, Styled, Subscription, Window, WindowControlArea, actions, div, prelude::*,
-    px, svg,
+    KeyBinding, ParentElement, PathPromptOptions, Pixels, Render, Role, ScrollHandle, SharedString,
+    Size, Styled, Subscription, Window, WindowControlArea, actions, div, prelude::*, px, svg,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
@@ -31,10 +31,9 @@ use crate::theme::{
     RowHeight, StyledTypography as _, TextSize, active_theme, colors_of,
 };
 use crate::view_model::settings::card::{CardList, CardMark, StatusCard};
-use crate::view_model::settings::source_control::SourceControl;
 use crate::view_model::settings::{
     ChoiceOption, ClientPreferences, GroupItem, OWN_VARIABLES, PROVIDERS_SETUP, Page, PathValue,
-    Row, RowControl, SECTIONS, SOURCE_CONTROL_PROVIDERS, SectionId, SectionItem, SettingsChange,
+    Row, RowControl, SOURCE_CONTROL_PROVIDERS, SectionId, SectionItem, SettingsChange,
     SettingsModel, ThemeOption, VERSION_CONTROL,
 };
 use crate::view_model::{AgentKind, CommandOutcome, SubmissionId};
@@ -120,11 +119,15 @@ pub struct SettingsView {
     /// The fields of the rows that take text, by what each is for
     /// ([`Self::sync_fields`]).
     fields: HashMap<FieldId, Field>,
-    /// Where the page is scrolled to, and its headings.
+    /// Where the page is scrolled to, and the heading to scroll it to as it
+    /// is drawn next.
     scroll: ScrollHandle,
-    headings: HashMap<&'static str, ScrollAnchor>,
+    go_to: Cell<Option<&'static str>>,
     _subscriptions: Vec<Subscription>,
 }
+
+/// A part of a page, and its name if it is a heading.
+type Part = (Option<&'static str>, AnyElement);
 
 /// What a field on the page is for.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -179,7 +182,7 @@ impl SettingsView {
             expanded: HashSet::new(),
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
-            headings: HashMap::new(),
+            go_to: Cell::new(None),
             _subscriptions: subscriptions,
         };
         view.sync_fields(window, cx);
@@ -221,18 +224,10 @@ impl SettingsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let drawn = self.section == id && self.query(cx).trim().is_empty();
         self.select(id, window, cx);
         self.group = Some(group);
         self.expanded.insert(id);
-        if drawn {
-            self.go_to(group, window, cx);
-        } else {
-            // Its headings have a place once they were drawn.
-            cx.on_next_frame(window, move |this, window, cx| {
-                this.go_to(group, window, cx)
-            });
-        }
+        self.go_to.set(Some(group));
     }
 
     /// List section `id`'s headings in the sidebar, or stop listing them.
@@ -428,10 +423,8 @@ impl SettingsView {
 
     /// A group's heading within a section, as Zed's settings head theirs:
     /// small, muted, above its rows, and where the sidebar goes to.
-    fn heading(&self, label: &'static str, colors: &OneiricColors, cx: &App) -> AnyElement {
-        div()
-            .id(label)
-            .anchor_scroll(self.headings.get(label).cloned())
+    fn heading(label: &'static str, colors: &OneiricColors, cx: &App) -> Part {
+        let heading = div()
             .h(ControlSize::Field.height())
             .mt_5()
             .mb_1()
@@ -440,16 +433,8 @@ impl SettingsView {
             .typography(TextSize::Meta, cx)
             .font_weight(HEADING_WEIGHT)
             .text_color(colors.text_muted)
-            .child(label)
-            .into_any_element()
-    }
-
-    /// Scroll the page to the heading `group`.
-    fn go_to(&mut self, group: &'static str, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(heading) = self.headings.get(group) {
-            heading.scroll_to(window, cx);
-            cx.notify();
-        }
+            .child(label);
+        (Some(label), heading.into_any_element())
     }
 
     /// Pick a program with the platform's dialog and set the path setting
@@ -592,8 +577,14 @@ impl SettingsView {
             .border_r_1()
             .border_color(colors.border)
             .child(search)
-            .children(items)
-            .child(div().flex_1())
+            .child(
+                div()
+                    .id("settings-sidebar")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .children(items),
+            )
             .child(
                 div()
                     .flex()
@@ -724,52 +715,71 @@ impl SettingsView {
                     .text_color(colors.text_muted)
                     .child(intro),
             );
-        let rows: Vec<AnyElement> = rows
+        let plain = |element: AnyElement| -> Part { (None, element) };
+        let mut parts = vec![plain(header.into_any_element())];
+        if !problems.is_empty() {
+            parts.push(plain(
+                problem_banner(&problems, colors, cx).into_any_element(),
+            ));
+        }
+        if let Some(notice) = notice {
+            let shown = div()
+                .pb_2()
+                .typography(TextSize::Ui, cx)
+                .text_color(colors.error)
+                .child(notice.clone())
+                .tagged(Tag::new(selector::SETTINGS_NOTICE, Role::Status, notice));
+            parts.push(plain(shown.into_any_element()));
+        }
+        if let Some(list) = providers {
+            parts.push(Self::heading(PROVIDERS_SETUP, colors, cx));
+            let cards = self.cards(list, selector::SETTINGS_PROVIDERS, colors, cx);
+            parts.extend(cards.into_iter().map(plain));
+        }
+        for row in rows {
+            parts.extend(row.group.map(|group| Self::heading(group, colors, cx)));
+            parts.push(plain(self.row(row, colors, cx)));
+        }
+        if let Some(found) = source_control {
+            let lists = [
+                (
+                    VERSION_CONTROL,
+                    found.version_control,
+                    selector::SETTINGS_VERSION_CONTROL,
+                ),
+                (
+                    SOURCE_CONTROL_PROVIDERS,
+                    found.providers,
+                    selector::SETTINGS_SOURCE_CONTROL_PROVIDERS,
+                ),
+            ];
+            for (heading, list, placeholder) in lists {
+                parts.push(Self::heading(heading, colors, cx));
+                let cards = self.cards(list, placeholder, colors, cx);
+                parts.extend(cards.into_iter().map(plain));
+            }
+        }
+        if let Some(group) = self.go_to.take()
+            && let Some(index) = parts.iter().position(|(label, _)| *label == Some(group))
+        {
+            self.scroll.scroll_to_top_of_item(index);
+        }
+        // Each a child of what scrolls, which goes to one by its index.
+        let parts = parts
             .into_iter()
-            .map(|row| self.row(row, colors, cx))
-            .collect();
-        let providers: Vec<AnyElement> = providers
-            .map(|list| {
-                let mut elements = vec![self.heading(PROVIDERS_SETUP, colors, cx)];
-                elements.extend(self.cards(list, selector::SETTINGS_PROVIDERS, colors, cx));
-                elements
-            })
-            .unwrap_or_default();
-        let found = source_control
-            .map(|found| self.source_control(found, colors, cx))
-            .unwrap_or_default();
+            .map(|(_, part)| div().w_full().max_w(CONTENT_WIDTH).flex_none().child(part));
         div()
             .id("settings-content")
             .track_scroll(&self.scroll)
             .flex_1()
             .min_w_0()
             .overflow_y_scroll()
+            .flex()
+            .flex_col()
             .px_8()
             .pt_5()
             .pb_8()
-            .child(
-                div()
-                    .max_w(CONTENT_WIDTH)
-                    .flex()
-                    .flex_col()
-                    .child(header)
-                    .when(!problems.is_empty(), |page| {
-                        page.child(problem_banner(&problems, colors, cx))
-                    })
-                    .when_some(notice, |page, notice| {
-                        page.child(
-                            div()
-                                .pb_2()
-                                .typography(TextSize::Ui, cx)
-                                .text_color(colors.error)
-                                .child(notice.clone())
-                                .tagged(Tag::new(selector::SETTINGS_NOTICE, Role::Status, notice)),
-                        )
-                    })
-                    .children(providers)
-                    .children(rows)
-                    .children(found),
-            )
+            .children(parts)
             .into_any_element()
     }
 
@@ -884,30 +894,6 @@ impl SettingsView {
             .into_any_element()
     }
 
-    /// The Source Control section's lists, each under its heading.
-    fn source_control(
-        &self,
-        found: SourceControl,
-        colors: &OneiricColors,
-        cx: &mut Context<Self>,
-    ) -> Vec<AnyElement> {
-        let mut elements = vec![self.heading(VERSION_CONTROL, colors, cx)];
-        elements.extend(self.cards(
-            found.version_control,
-            selector::SETTINGS_VERSION_CONTROL,
-            colors,
-            cx,
-        ));
-        elements.push(self.heading(SOURCE_CONTROL_PROVIDERS, colors, cx));
-        elements.extend(self.cards(
-            found.providers,
-            selector::SETTINGS_SOURCE_CONTROL_PROVIDERS,
-            colors,
-            cx,
-        ));
-        elements
-    }
-
     /// A row: its text and Reset, and its control: a choice beside them,
     /// or the theme cards under them, across the row.
     fn row(&self, row: Row, colors: &OneiricColors, cx: &mut Context<Self>) -> AnyElement {
@@ -985,7 +971,6 @@ impl SettingsView {
                 controls.child(self.reset_button(&row.key, row.enabled, colors, cx))
             })
             .children(beside);
-        let heading = row.group.map(|group| self.heading(group, colors, cx));
         let line = div()
             .flex()
             .flex_wrap()
@@ -1008,7 +993,7 @@ impl SettingsView {
             .child(about(&row, colors, cx))
             .child(controls)
             .when_some(below, |line, below| line.child(div().w_full().child(below)));
-        div().children(heading).child(line).into_any_element()
+        line.into_any_element()
     }
 
     /// One of a few, chosen from a menu.
@@ -1832,12 +1817,6 @@ fn problem_banner(problems: &[String], colors: &OneiricColors, cx: &App) -> AnyE
 impl Render for SettingsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_fields(window, cx);
-        for (group, _) in SECTIONS.iter().flat_map(|section| section.groups) {
-            let scroll = &self.scroll;
-            self.headings
-                .entry(group)
-                .or_insert_with(|| ScrollAnchor::for_handle(scroll.clone()));
-        }
         let colors = cx.colors().clone();
         let query = self.query(cx);
         let title_bar = self.title_bar(&colors, cx).into_any_element();

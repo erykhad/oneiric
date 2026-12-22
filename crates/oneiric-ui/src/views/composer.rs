@@ -475,6 +475,9 @@ impl WorkspaceView {
     /// Attach the files and folders `paths` to the shown composer: they
     /// were dropped on it, or copied and pasted.
     pub fn attach_paths(&mut self, paths: &ExternalPaths, cx: &mut Context<Self>) {
+        if !self.model.takes_attachments() {
+            return;
+        }
         let of = self.model.selection();
         for path in paths.paths() {
             let path = path.to_string_lossy();
@@ -488,6 +491,9 @@ impl WorkspaceView {
     /// field takes itself (a copied cell is words and a picture of them).
     pub(super) fn paste(&mut self, item: &ClipboardItem, cx: &mut Context<Self>) -> bool {
         let entries = item.entries();
+        if !self.model.takes_attachments() {
+            return false;
+        }
         if entries
             .iter()
             .any(|entry| matches!(entry, ClipboardEntry::String(_)))

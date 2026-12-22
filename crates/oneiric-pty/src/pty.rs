@@ -31,9 +31,20 @@ pub struct Launch {
     pub env: Vec<(String, String)>,
     /// Taken out of the daemon's own variables.
     pub without: Vec<String>,
-    /// It is a shell that does not say what it runs, to be asked of the
-    /// system ([`Pty::runs_a_program`]).
+    /// It is a shell, to ask the system what it runs
+    /// ([`Pty::runs`]) until it says so itself
+    /// ([`Pty::says_what_it_runs`]).
     pub watched: bool,
+}
+
+/// What a shell runs ([`Pty::runs`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Runs {
+    Nothing,
+    /// Only another shell, which may be one it became and waits at its
+    /// prompt, or one that works through a script.
+    AShell,
+    AProgram,
 }
 
 /// What comes from a program on a pseudo-terminal, on threads of its own.
@@ -184,37 +195,61 @@ impl Pty {
         })
     }
 
-    /// Whether the program, a shell, runs another now, for one that does
-    /// not say so itself. Asks the system.
+    /// What the program, a shell, runs now, for one that does not say so
+    /// itself. Asks the system.
     ///
     /// On Unix that is whether the terminal's foreground is another's, so
     /// what runs in the background does not count. Windows has no
-    /// foreground: there it is whether anything but the shell itself was
-    /// started from it and runs, if it is [`Launch::watched`].
-    pub fn runs_a_program(&self) -> bool {
+    /// foreground: there it is what was started from the shell and still
+    /// runs, if it is [`Launch::watched`].
+    pub fn runs(&self) -> Runs {
         let Some(process) = self.process else {
-            return false;
+            return Runs::Nothing;
         };
         // Held, so the id is the program's for as long as it is asked about.
         let master = self.master.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(master) = &*master else {
-            return false;
+            return Runs::Nothing;
         };
         #[cfg(unix)]
-        let runs = master
-            .process_group_leader()
-            .and_then(|group| u32::try_from(group).ok())
-            .is_some_and(|group| group != 0 && group != process);
+        let runs = {
+            let front = master
+                .process_group_leader()
+                .and_then(|group| u32::try_from(group).ok());
+            match front.is_some_and(|group| group != 0 && group != process) {
+                true => Runs::AProgram,
+                false => Runs::Nothing,
+            }
+        };
         #[cfg(windows)]
         let runs = {
             let _ = (master, process);
-            // A shell may start itself again to run a program.
             let names = self.programs.as_ref().map(oneiric_process::Programs::names);
+            let names = names.and_then(Result::ok).unwrap_or_default();
+            // A shell may start itself again to run a program, and what draws
+            // a console is none.
             names
-                .and_then(Result::ok)
-                .is_some_and(|names| names.iter().any(|name| stem(name) != self.name))
+                .iter()
+                .map(|name| stem(name))
+                .filter(|name| *name != self.name && name != "conhost")
+                .map(|name| match SHELLS.contains(&name.as_str()) {
+                    true => Runs::AShell,
+                    false => Runs::AProgram,
+                })
+                .max()
+                .unwrap_or(Runs::Nothing)
         };
         runs
+    }
+
+    /// The program, a shell, marks its commands: the system is not asked any
+    /// more, and what it runs may leave the job that told of it.
+    pub fn says_what_it_runs(&self) -> io::Result<()> {
+        #[cfg(windows)]
+        if let Some(programs) = &self.programs {
+            programs.let_go()?;
+        }
+        Ok(())
     }
 
     /// Type `bytes` into it. Nothing happens once it has ended.
@@ -265,6 +300,20 @@ fn as_the_system_writes(program: &Path) -> PathBuf {
         program.to_owned()
     }
 }
+
+#[cfg(windows)]
+const SHELLS: [&str; 10] = [
+    "ash",
+    "bash",
+    "cmd",
+    "dash",
+    "fish",
+    "nu",
+    "powershell",
+    "pwsh",
+    "sh",
+    "zsh",
+];
 
 /// The name of a program's file, as Windows compares it.
 #[cfg(windows)]

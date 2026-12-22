@@ -2,6 +2,7 @@
 
 use std::cell::Cell;
 use std::ops::{Range, RangeInclusive};
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -10,11 +11,11 @@ use alacritty_terminal::index::{Point as GridPoint, Side};
 use alacritty_terminal::term::TermMode;
 use gpui::{
     Action, App, Bounds, ClipboardItem, Context, CursorStyle, EntityInputHandler, EventEmitter,
-    FocusHandle, Focusable, InteractiveElement as _, IntoElement, KeyContext, KeyDownEvent,
-    Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ParentElement as _, Pixels, Point, Render, Role, ScrollDelta, ScrollEvent, Size,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, UTF16Selection, Window, div,
-    point, prelude::FluentBuilder as _, px, size,
+    ExternalPaths, FocusHandle, Focusable, InteractiveElement as _, IntoElement, KeyContext,
+    KeyDownEvent, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Point, Render, Role, ScrollDelta,
+    ScrollEvent, Size, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
+    UTF16Selection, Window, div, point, prelude::FluentBuilder as _, px, size,
 };
 use gpui_component::Icon;
 use gpui_component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
@@ -58,6 +59,8 @@ pub struct SendKey(pub &'static str);
 /// What the user did in a terminal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TerminalEvent {
+    /// Files were dropped on it, to type their paths.
+    Dropped(Vec<PathBuf>),
     /// Typed this, as the program is to read it.
     Input(String),
     /// Gave it another size.
@@ -825,6 +828,12 @@ impl Render for TerminalView {
             .on_mouse_up(MouseButton::Right, cx.listener(Self::mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::mouse_up))
             .on_scroll(cx.listener(Self::wheel))
+            .when(!self.read_only, |surface| {
+                surface.on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                    window.focus(&this.focus, cx);
+                    cx.emit(TerminalEvent::Dropped(paths.paths().to_vec()));
+                }))
+            })
             .child(TerminalElement::new(view.clone()));
         let surface = if own_menu {
             surface

@@ -805,9 +805,9 @@ async fn a_shell_that_marks_nothing_still_shows_that_it_runs_something() {
 #[tokio::test]
 async fn a_shell_kept_from_marking_is_typed_into_all_the_same() {
     let (shell, other) = if cfg!(windows) {
-        ("C:/Program Files/Git/bin/bash.exe", "/usr/bin/dash")
+        ("C:/Program Files/Git/bin/bash.exe", "/usr/bin/bash --norc")
     } else {
-        ("/bin/bash", "/bin/sh")
+        ("/bin/bash", "/bin/bash --norc")
     };
     if !Path::new(shell).exists() {
         return;
@@ -843,6 +843,49 @@ async fn a_shell_kept_from_marking_is_typed_into_all_the_same() {
                 .is_some_and(|drawn| drawn.contains("echo typed"))
         })
         .await;
+}
+
+/// A shell that was to mark its commands and was kept from it runs things all
+/// the same, which closing its terminal asks about.
+#[tokio::test]
+async fn a_shell_kept_from_marking_is_not_closed_unasked() {
+    let (shell, other) = if cfg!(windows) {
+        ("C:/Program Files/Git/bin/bash.exe", "/usr/bin/dash")
+    } else {
+        ("/bin/bash", "/bin/sh")
+    };
+    if !Path::new(shell).exists() {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let becomes = format!("exec {other} -i\n");
+    std::fs::write(home.path().join(".bashrc"), becomes).unwrap();
+    let daemon = TestDaemon::start().await;
+    settings(
+        &daemon,
+        serde_json::json!({
+            "shell": "withArguments",
+            "program": shell,
+            "arguments": ["-i"],
+            "env": { "HOME": home.path().to_str().unwrap() },
+        }),
+    )
+    .await;
+    let root = tempfile::tempdir().unwrap();
+    let mut viewer = Viewer::connect(&daemon).await;
+    viewer.project(root.path()).await;
+    let thread = viewer.thread().await;
+    viewer.watch(thread).await;
+    let id = viewer.opened(thread, SHELL).await;
+    let sh = if cfg!(windows) { "/usr/bin/" } else { "" };
+    let long = format!("{sh}sh -c \"echo ru''ns; {sh}sleep 100\"\r");
+    viewer.client.terminal_input(id, long).await.unwrap();
+    viewer
+        .until("the command", |viewer| {
+            viewer.drawn.get(&id).is_some_and(|d| d.contains("runs"))
+        })
+        .await;
+    assert!(!viewer.close(id, true).await, "it runs something");
 }
 
 #[tokio::test]

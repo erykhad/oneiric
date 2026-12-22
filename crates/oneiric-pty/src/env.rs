@@ -120,16 +120,34 @@ fn steers(name: &str) -> bool {
         "WINDIR",
         "ZDOTDIR",
     ];
+    // The folders shells, prompts, git and version managers read their
+    // configuration from are here too.
     const STARTS: &[&str] = &[
+        "ANTI",
+        "ASDF_",
+        "ATUIN_",
         "BASH_FUNC_",
+        "DIRENV_",
         "DYLD_",
+        "FISH",
         "GIT_",
         "LD_",
+        "MISE_",
         "NPM_CONFIG_",
+        "NVM_DIR",
         "ONEIRIC_",
         "PERL5",
+        "POSH_",
+        "PYENV_",
         "PYTHON",
         "RUBY",
+        "STARSHIP_",
+        "XDG_",
+        "ZGEN",
+        "ZIM_",
+        "ZINIT",
+        "ZPLUG",
+        "ZSH",
     ];
     let name = name.to_ascii_uppercase();
     NAMES.contains(&name.as_str()) || STARTS.iter().any(|start| name.starts_with(start))
@@ -271,7 +289,8 @@ mod tests {
         std::fs::write(
             &file,
             "PROMPT_COMMAND=x\nPath=x\nBASH_ENV=x\nNODE_OPTIONS=x\nGIT_SSH_COMMAND=x\n\
-             LD_PRELOAD=x\nDATABASE_URL=ok\nNODE_ENV=ok\n",
+             LD_PRELOAD=x\nXDG_CONFIG_HOME=x\nSTARSHIP_CONFIG=x\nZSH_CUSTOM=x\n\
+             DATABASE_URL=ok\nNODE_ENV=ok\n",
         )
         .unwrap();
         let sources = EnvSources {

@@ -61,8 +61,9 @@ draws anything.
   policy is in the way), bash (as its init file, which then reads the
   user's), zsh (as the `.zshenv` of a folder `ZDOTDIR` names, which puts
   the user's back at once, so zsh reads every other file by itself), fish
-  (as a command it starts with, its own marks turned off: they do not say
-  where a prompt ends), cmd (its `PROMPT`, which cannot say how a command
+  (which marks them itself since version 4; a command it starts with adds
+  what it does not say, and marks an older one's from its events, without
+  touching the user's prompt), cmd (its `PROMPT`, which cannot say how a command
   went, or that one started: that is taken from what is typed). A command
   the shell does not name is read off the screen. A mark becomes a hyperlink
   (`oneiric-prompt:<n>`) on the prompt's cells, so where a command
@@ -78,9 +79,10 @@ draws anything.
   whether anything started from the shell still runs. A job object tells
   that, since a Git for Windows shell's own tools lose their parent, which
   is why VS Code misses them. Those shells have their tools leave any job
-  they may, so this one lets none: in such a shell, a program that insists
-  on leaving a job does not start. Shells that mark their commands have no
-  job. For the list, the system is asked half a second after something is
+  they may, so this one lets none, until the shell first marks a prompt:
+  what it runs is known from its marks then, and may leave. In a shell that
+  never does, a program that insists on leaving a job does not start.
+  For the list, the system is asked half a second after something is
   typed or drawn. Marks alone (Ghostty) would ask about every idle shell
   that has none.
 - **Observed, not logged.** Terminals are no events: no decision reads
@@ -116,7 +118,8 @@ draws anything.
   code run (`PATH`, `PROMPT_COMMAND`, `NODE_OPTIONS`, `GIT_*`, …), and a
   virtual environment that git tracks is not activated. The user is not
   asked whether they trust a project; one that did not come through git
-  could still bring an environment along.
+  could still bring an environment along. Those variables are a list
+  (`steers`), so it can miss one: asking first is issue #78.
 - **Scripts are in `oneiric.json`** at the project's root (JSONC, a
   `scripts` object of names and commands, as `package.json` has), so a
   repository can share them. A thread in a worktree uses its branch's
@@ -184,7 +187,8 @@ draws anything.
   call started, or its turn for one recorded before that was kept.
 - A terminal thread may work in a worktree of its own, from any start point
   (ADR 0022) and with the user's setup script (ADR 0021), whose steps show
-  over its terminal: it has no composer. An issue is not offered to one, as
+  over its terminal: it has no composer. Its command waits while the script
+  failed, as messages do, until it is retried or skipped. An issue is not offered to one, as
   it goes with a first message.
 - A client that falls behind gets the screens again rather than what it
   missed.

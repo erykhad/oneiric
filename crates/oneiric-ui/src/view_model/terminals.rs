@@ -803,6 +803,31 @@ fn is_the_shells(title: &str, terminal: &WireTerminal) -> bool {
     title.contains(['/', '\\']) && (program == shell || program == "pwsh")
 }
 
+/// `path` as `shell` (what a terminal says it runs) reads one typed at its
+/// prompt, quoted if it has to be; `None` for one that would do more than
+/// name a file as it is typed.
+pub fn typed_path(path: &str, shell: &str) -> Option<String> {
+    if path.is_empty() || path.contains(char::is_control) {
+        return None;
+    }
+    let plain = |c: char| c.is_alphanumeric() || "/\\:._-+,@".contains(c);
+    let windows = matches!(shell, "PowerShell" | "cmd");
+    // To the others a backslash is a quote of its own.
+    if path.chars().all(|c| plain(c) && (windows || c != '\\')) {
+        return Some(path.to_owned());
+    }
+    Some(match shell {
+        "PowerShell" => format!("'{}'", path.replace('\'', "''")),
+        // No quote can be in a name there, but it reads `%NAME%` in quotes.
+        "cmd" => format!("\"{path}\""),
+        "fish" => {
+            let path = path.replace('\\', "\\\\").replace('\'', "\\'");
+            format!("'{path}'")
+        }
+        _ => format!("'{}'", path.replace('\'', "'\\''")),
+    })
+}
+
 /// A label's text, cut where a tab would grow too wide.
 fn shortened(label: &str) -> String {
     const LONGEST: usize = 32;
@@ -1260,5 +1285,84 @@ mod tests {
             assert_eq!(drawable(text, true), drawn, "{text:?}");
         }
         assert_eq!(drawable("a\x1b[1mb", false), "ab");
+    }
+
+    #[test]
+    fn output_goes_along_with_a_message_as_a_quote() {
+        let lint = Excerpt {
+            command: Some("pnpm lint".into()),
+            exit_code: Some(1),
+            output: "a\n```\nb".into(),
+        };
+        assert_eq!(lint.label(), "pnpm lint · 3 lines");
+        assert!(lint.failed());
+        let selection = Excerpt {
+            command: None,
+            exit_code: None,
+            output: "one".into(),
+        };
+        assert_eq!(selection.label(), "Terminal · 1 line");
+        assert_eq!(
+            message_with("Why?", &[lint.clone(), selection]),
+            "Why?\n\nOutput of `pnpm lint` (exit code 1):\n````\na\n```\nb\n````\n\nFrom my \
+             terminal:\n```\none\n```"
+        );
+        assert!(message_with(" ", std::slice::from_ref(&lint)).starts_with("Output of"));
+        assert!(
+            lint.fix_request()
+                .starts_with("`pnpm lint` failed with exit code 1. Fix it.\n\nOutput of")
+        );
+        let long = Excerpt {
+            output: "é".repeat(LONGEST_EXCERPT),
+            ..lint.clone()
+        };
+        let sent = message_with("", &[long]);
+        assert!(sent.contains("[the start is left out]") && sent.len() < LONGEST_EXCERPT + 200);
+
+        let mut model = TerminalsModel::default();
+        model.attach(THREAD, lint.clone());
+        model.attach(THREAD, lint);
+        assert_eq!(model.attached(THREAD).len(), 1);
+        assert!(model.attached(ThreadId::new(8)).is_empty());
+        model.detach(THREAD, 0);
+        assert!(model.attached(THREAD).is_empty());
+    }
+
+    #[test]
+    fn a_running_script_says_so_in_the_menu() {
+        let mut model = showing(vec![script(2, "dev")]);
+        let listed = ["dev", "test"].map(|name| WireScript {
+            name: name.into(),
+            command: format!("pnpm {name}"),
+        });
+        model.show_scripts(THREAD, listed.into(), None);
+        let running: Vec<bool> = model.scripts().iter().map(|row| row.running).collect();
+        assert_eq!(running, [true, false]);
+        model.refused(THREAD, "no".into());
+        assert_eq!(model.problem(), Some("no"));
+        model.opened(THREAD, TerminalId::new(2));
+        assert_eq!(model.problem(), None);
+    }
+
+    #[test]
+    fn a_dropped_files_path_is_typed_as_its_shell_reads_it() {
+        for (path, shell, typed) in [
+            ("/a/b.rs", "zsh", "/a/b.rs"),
+            ("/it's here", "bash", r"'/it'\''s here'"),
+            ("/it's here", "fish", r"'/it\'s here'"),
+            (r"C:\a\b.rs", "PowerShell", r"C:\a\b.rs"),
+            (r"C:\it's", "PowerShell", r"'C:\it''s'"),
+            (r"C:\a b", "cmd", "\"C:\\a b\""),
+            (r"C:\a\b.rs", "bash", r"'C:\a\b.rs'"),
+            ("/$(x)", "zsh", "'/$(x)'"),
+        ] {
+            assert_eq!(
+                typed_path(path, shell).as_deref(),
+                Some(typed),
+                "{path} {shell}"
+            );
+        }
+        // Enter is in it.
+        assert_eq!(typed_path("/a\nrm", "zsh"), None);
     }
 }

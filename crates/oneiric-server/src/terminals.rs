@@ -34,8 +34,8 @@ use oneiric_protocol::terminal::{
 };
 use oneiric_pty::shell::{self, ShellKind};
 use oneiric_pty::{
-    Block, BlockState, EnvSources, Launch, Pty, PtyEvent, Restored, Screen, Size, environment,
-    find_venv,
+    Block, BlockState, EnvSources, Launch, Pty, PtyEvent, Restored, Runs, Screen, Size,
+    environment, find_venv,
 };
 use oneiric_settings::Loaded;
 use tokio::sync::{Notify, broadcast, watch};
@@ -190,6 +190,9 @@ struct Live {
     marks: bool,
     /// It did so: what it runs is known from its marks alone.
     marked: bool,
+    /// The system is set to tell what it runs, until it says so itself
+    /// ([`Pty::says_what_it_runs`]).
+    watched: bool,
     /// Something happened in it since it was looked at, and it marked
     /// nothing ([`Terminals::look`]).
     stirred: bool,
@@ -502,7 +505,7 @@ impl Terminals {
             Ok(start) => start,
             Err(why) => {
                 tracing::warn!(%thread_id, ?why, "a terminal's shell cannot start");
-                let program = PathBuf::from(self.settings().program.unwrap_or_default());
+                let program = named_shell(&self.settings()).unwrap_or_default().into();
                 let terminal = Terminal::ended(names, purpose, program, screen);
                 lock(&terminal.about.live).say(why.why());
                 return terminal;
@@ -750,7 +753,7 @@ impl Terminals {
     /// Something happened in a terminal: if its shell does not say what it
     /// runs, it is looked at soon.
     fn stir(&self, live: &mut Live) {
-        if !live.marked {
+        if !live.marked || live.watched {
             live.stirred = true;
             self.inner.stirred.notify_one();
         }
@@ -777,17 +780,36 @@ impl Terminals {
 
     fn look_at(&self, thread_id: ThreadId, about: &About, pty: &Pty) {
         // A command's own terminal runs for as long as it is open.
-        if matches!(about.kind, WireTerminalKind::Command { .. }) || lock(&about.live).marked {
+        if matches!(about.kind, WireTerminalKind::Command { .. }) {
             return;
         }
-        let runs = pty.runs_a_program();
+        let (marked, watched) = {
+            let mut live = lock(&about.live);
+            let marked = live.marked;
+            (marked, marked && std::mem::take(&mut live.watched))
+        };
+        if watched && let Err(err) = pty.says_what_it_runs() {
+            tracing::debug!(terminal = about.id, %err, "a shell's programs are still watched");
+        }
+        if marked {
+            return;
+        }
+        let runs = pty.runs();
         let mut live = lock(&about.live);
+        // A shell that asks for pastes waits at its prompt, whichever it is.
+        let waits = live.screen.takes_pastes();
+        let runs = match runs {
+            Runs::Nothing => false,
+            Runs::AShell => !waits,
+            Runs::AProgram => true,
+        };
         // What is to be typed waits for a prompt. One that should have been
-        // marked by now never will be.
+        // marked by now never will be; but the shell may ask something as it
+        // starts, which this is no answer to.
         if live.marks && !live.marked && !runs && live.typed.is_some() {
             if live.started.elapsed() < MARKS_WITHIN {
                 self.stir(&mut live);
-            } else {
+            } else if waits || !live.shell.asks_for_pastes() {
                 live.marks = false;
                 if let Some((keys, _)) = live.type_what_waits() {
                     pty.write(keys);
@@ -1008,7 +1030,7 @@ impl Terminals {
                 .iter()
                 .map(|name| (*name).to_owned())
                 .collect(),
-            watched: !start.marks && !matches!(purpose.kind, WireTerminalKind::Command { .. }),
+            watched: !matches!(purpose.kind, WireTerminalKind::Command { .. }),
         };
         Ok(Start {
             launch,
@@ -1040,6 +1062,7 @@ impl Terminals {
             live.run += 1;
             live.started = Instant::now();
             live.marked = false;
+            live.watched = launch.watched;
             live.busy = false;
             (live.run, live.screen.size())
         };
@@ -1089,10 +1112,18 @@ impl Terminals {
                 live.clearing = None;
             }
         }
+        let prompted = fed.blocks.iter().any(|b| b.state == BlockState::Prompt);
+        if prompted {
+            // Maybe later than it was given ([`MARKS_WITHIN`]), or though
+            // nobody had it do so.
+            live.marks = true;
+            live.marked = true;
+            live.busy = false;
+        }
         // One that does not mark its prompt is taken to be at it once it
         // writes anything.
         let waits = match live.marks {
-            true => fed.blocks.iter().any(|b| b.state == BlockState::Prompt),
+            true => prompted,
             false => !fed.text.trim().is_empty(),
         };
         if waits {
@@ -1104,10 +1135,6 @@ impl Terminals {
                 }
                 fed.replies.push(keys);
             }
-        }
-        if fed.blocks.iter().any(|b| b.state == BlockState::Prompt) {
-            live.marked = true;
-            live.busy = false;
         }
         self.stir(&mut live);
         let listed = fed.about || !fed.blocks.is_empty();
@@ -1286,6 +1313,7 @@ impl Terminal {
                     shell: start.shell,
                     marks: start.marks,
                     marked: false,
+                    watched: false,
                     stirred: false,
                     busy: false,
                     typed: purpose.typed,
@@ -1471,15 +1499,16 @@ fn came_with_the_repository(folder: &Path, venv: &Path) -> bool {
     tracked
 }
 
+/// The shell the settings name, if they do.
+fn named_shell(settings: &TerminalSettings) -> Option<&str> {
+    let program = settings.program.as_deref().map(str::trim)?;
+    (settings.shell != TerminalShell::System && !program.is_empty()).then_some(program)
+}
+
 /// The shell the settings name, or the system's.
 fn users_shell(settings: &TerminalSettings) -> Result<PathBuf, Refusal> {
     let find = |name: &str| oneiric_process::resolve_program(name).ok();
-    let chosen = settings.program.as_deref();
-    let Some(program) = chosen
-        .filter(|_| settings.shell != TerminalShell::System)
-        .map(str::trim)
-        .filter(|program| !program.is_empty())
-    else {
+    let Some(program) = named_shell(settings) else {
         return Ok(shell::system_default(find));
     };
     oneiric_process::resolve_program(program).map_err(|err| {

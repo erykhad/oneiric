@@ -91,6 +91,8 @@ pub enum DecideError {
     GitActionRunning(ThreadId),
     #[error("{0} is archived; unarchive it to run git in it")]
     Archived(ThreadId),
+    #[error("{0}'s setup script failed; retry it, or go on without it")]
+    SetupFailed(ThreadId),
     #[error("{0} runs a program in a terminal; type to it there")]
     TerminalThread(ThreadId),
     #[error("{0} is archived; unarchive it to open a terminal in it")]
@@ -1185,6 +1187,12 @@ pub(crate) fn terminal_place(
         return Err(DecideError::ArchivedTerminals(thread_id));
     }
     worktree_there(thread)?;
+    // Its agent waits as another's messages do (ADR 0021): it does not run
+    // in a half-prepared checkout unasked.
+    let failed = |worktree: &Worktree| worktree.setup_failure.is_some();
+    if thread.terminal.is_some() && thread.worktree.as_ref().is_some_and(failed) {
+        return Err(DecideError::SetupFailed(thread_id));
+    }
     Ok(TerminalPlace {
         folder: working_folder(state, thread),
         project: thread
@@ -5375,6 +5383,30 @@ mod tests {
         let thread = &state.threads[&ThreadId::new(2)];
         assert!(!thread.queue_paused);
         assert_eq!(thread.worktree.as_ref().unwrap().setup_failure, None);
+    }
+
+    /// A terminal thread's program waits for the setup as another's messages
+    /// do: it runs once the script did, or was skipped.
+    #[test]
+    fn a_terminal_thread_does_not_run_in_a_half_prepared_worktree() {
+        let path = abs("worktrees/app/thread-2");
+        let create = Command::CreateTerminalThread {
+            title: "codex".into(),
+            project_id: Some(ProjectId::new(1)),
+            worktree: Some(StartFrom::CurrentCommit),
+            setup_script: Some("pnpm i".into()),
+            command: "codex".into(),
+        };
+        let state = applied(after(&[create_project(&abs("work/app"))]), &create, 2);
+        let state = applied(state, &start_setup(2, &path), 3);
+        let failed = applied(state, &end_setup(2, Some("exit code 1")), 4);
+        let thread_id = ThreadId::new(2);
+        assert_eq!(
+            failed.terminal_place(thread_id),
+            Err(DecideError::SetupFailed(thread_id))
+        );
+        let skipped = applied(failed, &Command::SkipWorktreeSetup { thread_id }, 5);
+        assert!(skipped.terminal_place(thread_id).is_ok());
     }
 
     /// A daemon that stops while the setup script runs fails the setup,

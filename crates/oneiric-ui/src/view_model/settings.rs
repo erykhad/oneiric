@@ -595,6 +595,9 @@ pub struct SettingsModel {
     status: ConnectionStatus,
     /// `None` until the daemon has sent its settings on this connection.
     shown: Option<Shown>,
+    /// The values it sent last, on this connection or an earlier one: rows
+    /// that go with one stay while there is none.
+    last: serde_json::Value,
     /// Every setting the schema defines.
     definitions: Vec<SettingDefinition>,
     /// The write sent and not yet answered.
@@ -617,6 +620,7 @@ impl Default for SettingsModel {
         Self {
             status: ConnectionStatus::Connecting,
             shown: None,
+            last: serde_json::Value::Null,
             definitions: definitions(),
             pending: None,
             notice: None,
@@ -626,6 +630,12 @@ impl Default for SettingsModel {
             next_submission: 1,
         }
     }
+}
+
+/// The value at dotted `key` in `values`.
+fn value_in<'a>(values: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+    key.split('.')
+        .try_fold(values, |node, name| node.as_object()?.get(name))
 }
 
 impl SettingsModel {
@@ -654,6 +664,7 @@ impl SettingsModel {
         problems: Vec<String>,
     ) {
         let values = serde_json::to_value(&settings).unwrap_or_default();
+        self.last.clone_from(&values);
         self.shown = Some(Shown {
             settings,
             values,
@@ -724,10 +735,7 @@ impl SettingsModel {
 
     /// The value of the setting at dotted `key`, once the daemon has sent it.
     fn value_of(&self, key: &str) -> Option<&serde_json::Value> {
-        key.split('.')
-            .try_fold(&self.shown.as_ref()?.values, |node, name| {
-                node.as_object()?.get(name)
-            })
+        value_in(&self.shown.as_ref()?.values, key)
     }
 
     fn definition(&self, key: &str) -> Option<&SettingDefinition> {
@@ -850,8 +858,15 @@ impl SettingsModel {
             .flat_map(|section| section.keys.iter().map(move |key| (section, key)))
             .filter_map(|(section, key)| self.row(key, Some(section.label), &current))
             .filter(|row| {
+                // One stands for those that would show under it.
+                let under = self.definitions.iter().filter(|def| {
+                    let under = def.under.as_ref();
+                    under.is_some_and(|under| under.setting == row.key)
+                });
+                let texts = under.flat_map(|def| [&def.title, &def.description, &def.key]);
                 [&row.title, &row.description, &row.key]
-                    .iter()
+                    .into_iter()
+                    .chain(texts)
                     .any(|text| text.to_lowercase().contains(&query))
             })
             .collect();
@@ -923,7 +938,7 @@ impl SettingsModel {
         let def = self.definition(key).cloned()?;
         // One that means nothing now is not there.
         if let Some(under) = &def.under {
-            let other = self.value_of(&under.setting)?.as_str()?;
+            let other = value_in(&self.last, &under.setting)?.as_str()?;
             if !under.values.iter().any(|value| value == other) {
                 return None;
             }
@@ -2402,6 +2417,23 @@ mod tests {
         let labels: Vec<&str> = options.iter().map(|option| &*option.label).collect();
         assert_eq!(labels, ["System", "Program", "With arguments"]);
         assert!(options[0].selected);
+    }
+
+    /// Found though it does not show, by the row it would show under; and
+    /// one that shows stays while the daemon is gone, as every other does.
+    #[test]
+    fn a_shells_own_rows_are_found_and_do_not_come_and_go() {
+        let model = SettingsModel::fixture_with_terminal(Default::default());
+        let found = page(&model, SectionId::Terminal, "arguments");
+        assert!(found.rows.iter().any(|row| row.key == "terminal.shell"));
+        let mut model = SettingsModel::fixture_with_terminal(TerminalSettings {
+            shell: TerminalShell::Program,
+            ..Default::default()
+        });
+        model.set_status(ConnectionStatus::Disconnected(String::new()));
+        let page = page(&model, SectionId::Terminal, "");
+        let program = page.rows.iter().find(|row| row.key == "terminal.program");
+        assert!(program.is_some_and(|row| !row.enabled));
     }
 
     #[test]

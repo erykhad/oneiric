@@ -355,3 +355,28 @@ fn the_shell_is_chosen_under_the_terminals_headings(cx: &mut TestAppContext) {
     let arguments = selector::settings_field("terminal.arguments");
     assert!(!shows(&mut settings, arguments));
 }
+
+/// A heading of a page that is not open yet: the page opens there, and is
+/// drawn there without anything else happening.
+#[gpui::test]
+fn a_heading_far_down_another_page_is_scrolled_to(cx: &mut TestAppContext) {
+    let daemon = Daemon::start();
+    let (app, cx) = open_root(cx, &daemon);
+    wait_for_app(cx, &app, "the settings", |app, cx| {
+        shown_level(app, cx).is_some()
+    });
+    cx.simulate_keystrokes(OPEN_SETTINGS_KEY);
+    let mut settings = settings_window(cx, &app);
+    let toggle = selector::settings_section_toggle("terminal");
+    click(&mut settings, leak(toggle));
+    settings.run_until_parked();
+    click(
+        &mut settings,
+        leak(selector::settings_group("Advanced settings")),
+    );
+    settings.run_until_parked();
+    let field = leak(selector::settings_field("terminal.maxScrollHistoryLines"));
+    let height = settings.update(|window, _| window.viewport_size().height);
+    let at = settings.debug_bounds(field).unwrap();
+    assert!(at.bottom() < height, "{at:?} in {height:?}");
+}
