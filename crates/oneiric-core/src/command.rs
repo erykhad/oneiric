@@ -172,10 +172,11 @@ pub enum Command {
         project_id: ProjectId,
         thread_ids: Vec<ThreadId>,
     },
-    /// Delete a thread; its provider process, if one runs, is stopped.
-    /// `child_ids` are the threads started for it that the user was shown
-    /// when they confirmed it. Nothing starts one yet, so nothing is
-    /// checked.
+    /// Delete a thread and the threads started for it (its reviews); their
+    /// provider processes, if any run, are stopped. `child_ids` are the
+    /// ones started for it that the user was shown when they confirmed it:
+    /// one that is not among them refuses the delete. Deleting a review
+    /// leaves its parent as it is, findings already there too.
     DeleteThread {
         thread_id: ThreadId,
         child_ids: Vec<ThreadId>,

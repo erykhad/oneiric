@@ -92,6 +92,14 @@ pub(crate) fn parent<'a>(state: &'a State, thread: &Thread) -> Option<&'a Thread
     state.threads.get(&thread.parent.as_ref()?.thread_id)
 }
 
+/// The threads started for `thread_id`, oldest first.
+pub(crate) fn children(state: &State, thread_id: ThreadId) -> impl Iterator<Item = &Thread> {
+    state.threads.values().filter(move |thread| {
+        let parent = thread.parent.as_ref();
+        parent.is_some_and(|parent| parent.thread_id == thread_id)
+    })
+}
+
 /// Start a review of `parent_id`'s changes from `source` (see
 /// [`crate::Command::StartReview`]).
 pub(crate) fn start(
@@ -1342,5 +1350,123 @@ mod tests {
                 title: "Second look".into(),
             }
         );
+    }
+
+    // Deleting, and a restart.
+
+    fn delete(thread_id: ThreadId, child_ids: &[ThreadId]) -> Command {
+        Command::DeleteThread {
+            thread_id,
+            child_ids: child_ids.to_vec(),
+        }
+    }
+
+    fn unseen() -> DecideError {
+        DecideError::ThreadHasUnseenReviews {
+            title: "Add export".into(),
+        }
+    }
+
+    /// A thread's reviews go with it, in one commit, their processes
+    /// stopped before the worktree they run in is removed.
+    #[test]
+    fn deleting_a_thread_deletes_its_reviews_first() {
+        let mut log = in_worktree()
+            .then(&start_review(PARENT))
+            .then(&start_review(PARENT));
+        log.finds(FIRST, FINDINGS);
+        let ran = [FIRST, SECOND, PARENT];
+        let stopped: Vec<Effect> = ran
+            .iter()
+            .map(|id| Effect::EndRun { thread_id: *id })
+            .collect();
+        let gone: Vec<Event> = ran
+            .iter()
+            .map(|id| Event::ThreadDeleted { thread_id: *id })
+            .collect();
+
+        // One of them gone since, or a thread that is no review of it, is
+        // harmless to name.
+        let named = [SECOND, FIRST, ThreadId::new(1), ThreadId::new(9)];
+        let deleted = log.decide(&delete(PARENT, &named)).unwrap();
+        assert_eq!(deleted.events, gone);
+        assert_eq!(deleted.effects[..3], stopped);
+        assert!(matches!(
+            deleted.effects[3..],
+            [Effect::RemoveWorktree {
+                thread_id: PARENT,
+                ..
+            }]
+        ));
+
+        // The project's delete takes them the same way.
+        let project = Command::DeleteProject {
+            project_id: ProjectId::new(1),
+            thread_ids: ran.to_vec(),
+        };
+        let deleted = log.decide(&project).unwrap();
+        assert_eq!(deleted.events[..3], gone);
+        assert_eq!(deleted.effects[..3], stopped);
+
+        log.run(&delete(PARENT, &named));
+        assert_eq!(
+            log.decide(&delete(PARENT, &[])),
+            Ok(Decision::default()),
+            "a retry of a delete that went through changes nothing"
+        );
+        // The review was still running: what its process says of it since
+        // is refused, and wakes nobody.
+        let late = Command::EndTurn {
+            thread_id: SECOND,
+            turn: 1,
+            outcome: TurnOutcome::Completed,
+            reply: Some(FINDINGS.into()),
+            usage: None,
+        };
+        assert_eq!(log.decide(&late), Err(DecideError::UnknownThread(SECOND)));
+    }
+
+    /// A review the user was not shown, such as one started since, refuses
+    /// the delete; so nothing unseen is deleted.
+    #[test]
+    fn a_thread_with_reviews_the_user_was_not_shown_is_not_deleted() {
+        let log = reviewed().then(&start_review(PARENT));
+        assert_eq!(log.decide(&delete(PARENT, &[])), Err(unseen()));
+        assert_eq!(log.decide(&delete(PARENT, &[FIRST])), Err(unseen()));
+        assert_eq!(
+            unseen().to_string(),
+            "the thread \"Add export\" has reviews that were not shown when deleting it was confirmed"
+        );
+        // Deleting a review names nobody, and leaves its parent.
+        let log = log.then(&delete(FIRST, &[])).then(&delete(SECOND, &[]));
+        assert!(log.decide(&delete(PARENT, &[])).is_ok());
+    }
+
+    /// A review that waited for a usage limit goes on after a restart
+    /// where it was, and reports.
+    #[test]
+    fn a_waiting_review_is_taken_up_in_the_parents_worktree() {
+        let mut log = in_worktree()
+            .then(&start_review(PARENT))
+            .then(&Command::RecordProviderSession {
+                thread_id: FIRST,
+                session_id: "s2".into(),
+            })
+            .then(&Command::WaitForUsageLimit {
+                thread_id: FIRST,
+                turn: 1,
+                resets_at: Some(at(9)),
+            });
+        let restarted = log.run(&Command::EndInterruptedTurn { thread_id: FIRST });
+        assert!(
+            matches!(
+                &restarted.effects[..],
+                [Effect::ResumeTurn { folder: WorkingFolder::Worktree(path), .. }]
+                    if *path == worktree()
+            ),
+            "{restarted:?}"
+        );
+        log.finds(FIRST, FINDINGS);
+        assert_eq!(log.asked(), Some(FINDINGS));
     }
 }

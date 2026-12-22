@@ -91,6 +91,8 @@ pub enum DecideError {
     ReviewOfReview(ThreadId),
     #[error("{0} is a review; git runs in the thread it reviews")]
     ReviewThread(ThreadId),
+    #[error("the thread {title:?} has reviews that were not shown when deleting it was confirmed")]
+    ThreadHasUnseenReviews { title: String },
     #[error("queued message {message_id} is not the user's; it can be sent or removed, not edited")]
     FindingsNotEditable { message_id: u64 },
 }
@@ -472,19 +474,10 @@ fn decide_command(
             project_id,
             thread_ids,
         } => delete_project(state, *project_id, thread_ids),
-        Command::DeleteThread { thread_id, .. } => {
-            // A retry of a delete that went through changes nothing.
-            if state.thread_deleted(*thread_id) {
-                return Ok(Decision::default());
-            }
-            let thread = existing_thread(state, *thread_id)?;
-            Ok(Decision {
-                events: vec![Event::ThreadDeleted {
-                    thread_id: *thread_id,
-                }],
-                effects: deleted_effects(state, thread).collect(),
-            })
-        }
+        Command::DeleteThread {
+            thread_id,
+            child_ids,
+        } => delete_thread(state, *thread_id, child_ids),
         Command::SendMessage { thread_id, text } => {
             send_message(state, *thread_id, text, &MessageOrigin::User, ctx)
         }
@@ -1806,6 +1799,46 @@ fn clear_queue(thread: &Thread) -> Vec<Event> {
     events
 }
 
+/// `threads` deleted, stopping their provider processes: reviews first, so
+/// a review's process is stopped before the worktree it runs in, its
+/// parent's, is removed.
+fn deleted(state: &State, mut threads: Vec<&Thread>) -> Decision {
+    threads.sort_by_key(|thread| !thread.is_review());
+    Decision {
+        events: threads
+            .iter()
+            .map(|thread| Event::ThreadDeleted {
+                thread_id: thread.id,
+            })
+            .collect(),
+        effects: threads
+            .iter()
+            .flat_map(|thread| deleted_effects(state, thread))
+            .collect(),
+    }
+}
+
+/// Delete `thread_id` and its reviews (see [`Command::DeleteThread`]).
+fn delete_thread(
+    state: &State,
+    thread_id: ThreadId,
+    shown: &[ThreadId],
+) -> Result<Decision, DecideError> {
+    // A retry of a delete that went through changes nothing.
+    if state.thread_deleted(thread_id) {
+        return Ok(Decision::default());
+    }
+    let thread = existing_thread(state, thread_id)?;
+    let mut threads: Vec<&Thread> = review::children(state, thread_id).collect();
+    if threads.iter().any(|child| !shown.contains(&child.id)) {
+        return Err(DecideError::ThreadHasUnseenReviews {
+            title: thread.title.clone(),
+        });
+    }
+    threads.push(thread);
+    Ok(deleted(state, threads))
+}
+
 /// Delete `project_id` and its threads (see [`Command::DeleteProject`]),
 /// stopping their provider processes.
 fn delete_project(
@@ -1831,19 +1864,9 @@ fn delete_project(
             name: project.name.clone(),
         });
     }
-    Ok(Decision {
-        events: threads
-            .iter()
-            .map(|thread| Event::ThreadDeleted {
-                thread_id: thread.id,
-            })
-            .chain([Event::ProjectDeleted { project_id }])
-            .collect(),
-        effects: threads
-            .iter()
-            .flat_map(|thread| deleted_effects(state, thread))
-            .collect(),
-    })
+    let mut decision = deleted(state, threads);
+    decision.events.push(Event::ProjectDeleted { project_id });
+    Ok(decision)
 }
 
 /// `event()`, unless `already` holds: then nothing happens.
