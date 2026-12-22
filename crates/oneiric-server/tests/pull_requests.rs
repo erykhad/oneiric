@@ -342,7 +342,7 @@ async fn changes_of(client: &mut Client<()>, thread: ThreadId) -> WirePullReques
 }
 
 /// The diffs come to a client that asks for them, and are read again only
-/// when it refreshes: the commits stay the same.
+/// when it refreshes or a branch moves: else they stay the same.
 #[tokio::test]
 async fn a_pull_requests_diffs_come_when_asked_for_and_once() {
     let folder = tempfile::tempdir().unwrap();
@@ -400,6 +400,65 @@ async fn a_pull_requests_diffs_come_when_asked_for_and_once() {
     client.refresh_pull_requests().await.unwrap();
     changes_of(&mut client, thread).await;
     assert_eq!(gh.file_reads(), 2);
+
+    // Refreshed from another tab, they are read once theirs shows again.
+    client
+        .watch_pull_requests(Some(thread), Some(75), false)
+        .await
+        .unwrap();
+    client.refresh_pull_requests().await.unwrap();
+    view_of(&mut client, thread, 75).await;
+    view_of(&mut client, thread, 75).await;
+    assert_eq!(gh.file_reads(), 2);
+    client
+        .watch_pull_requests(Some(thread), Some(75), true)
+        .await
+        .unwrap();
+    changes_of(&mut client, thread).await;
+    assert_eq!(gh.file_reads(), 3);
+
+    // The branch it is based on was pushed to.
+    let mut answer: serde_json::Value = serde_json::from_str(recorded::OVERVIEW_75).unwrap();
+    answer["data"]["repository"]["pullRequest"]["baseRef"] =
+        serde_json::json!({ "target": { "oid": "moved" } });
+    gh.set_overview_answer("erykhad", "oneiric", 75, &answer.to_string());
+    changes_of(&mut client, thread).await;
+    assert_eq!(gh.file_reads(), 4);
+}
+
+/// Marks reach GitHub in the order they were made, however quickly.
+#[tokio::test]
+async fn a_files_viewed_marks_are_made_in_order() {
+    let folder = tempfile::tempdir().unwrap();
+    let ours = repository(folder.path(), "ours", REMOTE, BRANCH);
+    let gh = recorded_gh();
+    let daemon = TestDaemon::start_with_github(gh.clone()).await;
+    let mut client = connect(&daemon).await;
+    let thread = thread_in(&mut client, &ours, 1).await;
+    let marks = [true, false, true, false, true, false];
+    for viewed in marks {
+        let repository = WireGithubRepository {
+            owner: "erykhad".into(),
+            name: "oneiric".into(),
+        };
+        let mark = WirePullRequestAction::MarkViewed {
+            path: "src/export.ts".into(),
+            viewed,
+        };
+        client
+            .act_on_pull_request(thread, repository, 75, mark, ())
+            .await
+            .unwrap();
+    }
+    for _ in marks {
+        assert_eq!(reply(&mut client).await, Reply::Accepted);
+    }
+    let made: Vec<bool> = gh
+        .actions()
+        .iter()
+        .map(|(_, input)| input.contains("markFileAsViewed(") && !input.contains("unmark"))
+        .collect();
+    assert_eq!(made, marks);
 }
 
 /// What a detail can be set to is read when asked, and setting it names

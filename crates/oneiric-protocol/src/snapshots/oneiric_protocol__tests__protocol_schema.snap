@@ -3697,6 +3697,7 @@ expression: json_schema()
             "type": "integer"
           },
           "title": {
+            "description": "Empty while GitHub has not linked it.",
             "type": "string"
           },
           "url": {
@@ -4292,12 +4293,20 @@ expression: json_schema()
               "string",
               "null"
             ]
+          },
+          "viewed": {
+            "description": "Those of them the user has marked as viewed, by path, when there are\nmore than the pull request itself lists; for those it lists, its\nown `viewed` is newer.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           }
         },
         "required": [
           "head_oid",
           "files",
-          "more"
+          "more",
+          "viewed"
         ],
         "type": "object"
       },
@@ -4444,11 +4453,18 @@ expression: json_schema()
             "description": "Its head commit's checks, rolled up; left out with no checks."
           },
           "closing_issues": {
-            "description": "The issues it closes when it merges.",
+            "description": "The issues it closes when it merges, those its description names\nbefore GitHub has linked them among them.",
             "items": {
               "$ref": "#/$defs/WireIssueRef"
             },
             "type": "array"
+          },
+          "closing_waits_for": {
+            "description": "The branch it must be based on before all of those are closed, when\nthat is not the one it is based on.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "comments": {
             "description": "How many comments it has, its reviews' included, as GitHub counts\nthem.",
@@ -5047,6 +5063,10 @@ expression: json_schema()
             "minimum": 0,
             "type": "integer"
           },
+          "on_file": {
+            "description": "It is about the whole file, so it has no line.",
+            "type": "boolean"
+          },
           "path": {
             "type": "string"
           },
@@ -5075,6 +5095,7 @@ expression: json_schema()
         "required": [
           "id",
           "path",
+          "on_file",
           "side",
           "resolved",
           "can_reply",

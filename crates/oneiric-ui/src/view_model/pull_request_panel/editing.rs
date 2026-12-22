@@ -44,6 +44,9 @@ pub struct EditorBox {
     pub also: Option<&'static str>,
     /// It is on its way: neither the text nor the buttons can be used.
     pub busy: bool,
+    /// Something else is being done to the pull request: it can be written,
+    /// and sent once that is done.
+    pub waits: bool,
 }
 
 /// Text written somewhere, with what was there when it was begun.
@@ -215,6 +218,7 @@ impl PullRequestPanel {
             return None;
         }
         let busy = self.running_edit() == Some(target);
+        let waits = !busy && self.running().is_some();
         let reviewing = self.read()?.pending_review.is_some();
         let (placeholder, save, also) = match target {
             EditTarget::Description => ("Describe the change", "Save", None),
@@ -234,6 +238,7 @@ impl PullRequestPanel {
             save: if busy { "Sending…" } else { save },
             also,
             busy,
+            waits,
         })
     }
 
@@ -243,7 +248,6 @@ impl PullRequestPanel {
     pub fn submit_edit(&mut self, text: &str, also: bool) -> Option<PullRequestRequest> {
         let target = self.editing.clone()?;
         let body = text.trim().to_owned();
-        let head_oid = self.read()?.merging.head_oid.clone();
         let action = match &target {
             EditTarget::Description => {
                 let origin = self.acts.editor.on.as_ref()?.1.clone();
@@ -271,10 +275,8 @@ impl PullRequestPanel {
                 comment: comment.clone(),
                 body,
             },
-            EditTarget::Summary => {
-                debug_assert!(!head_oid.is_empty());
-                return None;
-            }
+            // The review bar's buttons submit it.
+            EditTarget::Summary => return None,
         };
         self.start(action, Some(target))
     }
@@ -328,12 +330,26 @@ impl PullRequestPanel {
 
     // The details' lists.
 
+    /// Whether `field` has to wait: while something is being done to the
+    /// pull request, and for the issues also while its description is being
+    /// written, which linking one changes on GitHub.
+    pub(super) fn is_locked(&self, field: WireDetailField) -> bool {
+        let describing = || {
+            self.editing == Some(EditTarget::Description)
+                || self.open_key().is_some_and(|key| {
+                    let place = (key, EditTarget::Description);
+                    self.acts.editor.drafts.contains_key(&place)
+                })
+        };
+        self.running().is_some() || (field == WireDetailField::Issues && describing())
+    }
+
     /// Open `field`'s list: what to ask the daemon for it. `None` while
-    /// something else is being done to the pull request.
+    /// it has to wait.
     pub fn open_picker(&mut self, field: WireDetailField) -> Option<OptionsRequest> {
         let key = self.open_key()?;
         let repository = self.read()?.repository.clone();
-        if self.running().is_some() {
+        if self.is_locked(field) {
             return None;
         }
         let id = self.acts.next_id();
@@ -351,10 +367,15 @@ impl PullRequestPanel {
         })
     }
 
-    /// The options asked for as `id` came, or why they did not.
-    pub fn set_options(&mut self, id: u64, options: Result<WireDetailOptions, CommandOutcome>) {
+    /// The options asked for as `id` came, or why they did not: whether
+    /// they are those of the list that is open.
+    pub fn set_options(
+        &mut self,
+        id: u64,
+        options: Result<WireDetailOptions, CommandOutcome>,
+    ) -> bool {
         let Some(picker) = self.picker.as_mut().filter(|picker| picker.id == id) else {
-            return;
+            return false;
         };
         if let Ok(options) = &options {
             picker.picked = options
@@ -366,6 +387,7 @@ impl PullRequestPanel {
         }
         picker.options =
             Some(options.map_err(|outcome| super::problem_of(outcome).unwrap_or_default()));
+        true
     }
 
     /// The list that is open.
@@ -557,13 +579,13 @@ mod tests {
         let mut panel = fixture_open(THREAD, NOW);
         let asked = panel.open_picker(WireDetailField::Labels).unwrap();
         assert_eq!(panel.picker().unwrap().body, PickerBody::Loading);
-        panel.set_options(asked.id + 1, Ok(offered()));
+        assert!(!panel.set_options(asked.id + 1, Ok(offered())));
         assert_eq!(
             panel.picker().unwrap().body,
             PickerBody::Loading,
             "another's"
         );
-        panel.set_options(asked.id, Ok(offered()));
+        assert!(panel.set_options(asked.id, Ok(offered())));
         let PickerBody::Options(options) = panel.picker().unwrap().body else {
             panic!("expected options");
         };
@@ -583,6 +605,40 @@ mod tests {
             None,
             "one at a time"
         );
+    }
+
+    /// Linking an issue edits the description on GitHub, which one being
+    /// written here would then no longer replace.
+    #[test]
+    fn issues_wait_for_the_description_being_written() {
+        let mut panel = fixture_open(THREAD, NOW);
+        assert!(!panel.is_locked(WireDetailField::Issues));
+        panel.edit(EditTarget::Description);
+        panel.follow_editor("");
+        assert!(panel.is_locked(WireDetailField::Issues));
+        assert!(!panel.is_locked(WireDetailField::Labels));
+        panel.edit(EditTarget::Reply("T1".into()));
+        panel.follow_editor("Half");
+        assert_eq!(panel.open_picker(WireDetailField::Issues), None, "kept");
+        panel.edit(EditTarget::Description);
+        panel.follow_editor("");
+        panel.cancel_edit();
+        panel.follow_editor("Half");
+        assert!(panel.open_picker(WireDetailField::Issues).is_some());
+    }
+
+    /// Text can be written while something else is on its way, and waits to
+    /// be sent.
+    #[test]
+    fn a_reply_waits_for_what_is_being_done() {
+        let mut panel = fixture_open(THREAD, NOW);
+        assert!(panel.resolve("PRRT_2", true).is_some());
+        panel.edit(EditTarget::Reply("PRRT_1".into()));
+        let editor = panel
+            .editor_at(&EditTarget::Reply("PRRT_1".into()))
+            .unwrap();
+        assert!(editor.waits && !editor.busy);
+        assert!(panel.is_locked(WireDetailField::Labels));
     }
 
     #[test]

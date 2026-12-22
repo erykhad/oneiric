@@ -1,7 +1,9 @@
 //! What a pull request changes, line by line, for the Pull requests
 //! panel's Changes tab (ADR 0022). GraphQL has no patches, so this is the
 //! REST API's list of its files, a hundred a page; read only while the tab
-//! shows, and again only when the pull request's commits change.
+//! shows, and again only when the pull request's commits change. Which
+//! files the user has viewed only GraphQL knows; the overview has it for the
+//! first hundred, so it is read here when there are more.
 
 use serde::Deserialize;
 
@@ -24,6 +26,9 @@ pub struct PullChanges {
     pub files: Vec<FileDiff>,
     /// It may change more files than were read.
     pub more: bool,
+    /// Those of them the user has marked as viewed, by path, when there are
+    /// more files than the overview covers.
+    pub viewed: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,7 +77,102 @@ pub async fn pull_request_changes(
             break;
         }
     }
+    if changes.files.len() > PER_PAGE {
+        // Without them the files only show as not viewed.
+        changes.viewed = viewed(gh, repo, number).await.unwrap_or_default();
+    }
     Ok(changes)
+}
+
+/// The files of pull request `number` the user has marked as viewed, of
+/// those the diffs have.
+async fn viewed(gh: &dyn Gh, repo: &Repo, number: u64) -> Option<Vec<String>> {
+    let mut viewed = Vec::new();
+    let mut after: Option<String> = None;
+    for _ in 0..PAGES {
+        let ran = gh.run(viewed_args(repo, number, after.as_deref())).await;
+        let answer: ViewedAnswer = serde_json::from_str(ran.ok()?.stdout.trim()).ok()?;
+        let files = answer.data?.repository?.pull_request?.files?;
+        viewed.extend(
+            files
+                .nodes
+                .into_iter()
+                .flatten()
+                .filter(|file| file.viewer_viewed_state.as_deref() == Some("VIEWED"))
+                .map(|file| file.path),
+        );
+        after = files.page_info.end_cursor;
+        if !files.page_info.has_next_page || after.is_none() {
+            break;
+        }
+    }
+    Some(viewed)
+}
+
+fn viewed_args(repo: &Repo, number: u64, after: Option<&str>) -> Vec<String> {
+    let mut args = vec![
+        "api".to_owned(),
+        "graphql".to_owned(),
+        "-f".to_owned(),
+        format!(
+            "query=query($o: String!, $n: String!, $viewed: Int!, $after: String) {{ \
+             repository(owner: $o, name: $n) {{ pullRequest(number: $viewed) {{ \
+             files(first: {PER_PAGE}, after: $after) {{ pageInfo {{ hasNextPage endCursor }} \
+             nodes {{ path viewerViewedState }} }} }} }} }}"
+        ),
+        "-f".to_owned(),
+        format!("o={}", repo.owner),
+        "-f".to_owned(),
+        format!("n={}", repo.name),
+        "-F".to_owned(),
+        format!("viewed={number}"),
+    ];
+    if let Some(after) = after {
+        args.extend(["-f".to_owned(), format!("after={after}")]);
+    }
+    args
+}
+
+#[derive(Deserialize)]
+struct ViewedAnswer {
+    data: Option<ViewedData>,
+}
+
+#[derive(Deserialize)]
+struct ViewedData {
+    repository: Option<ViewedRepository>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ViewedRepository {
+    pull_request: Option<ViewedPull>,
+}
+
+#[derive(Deserialize)]
+struct ViewedPull {
+    files: Option<ViewedFiles>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ViewedFiles {
+    page_info: PageInfo,
+    nodes: Vec<Option<ViewedFile>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PageInfo {
+    has_next_page: bool,
+    end_cursor: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ViewedFile {
+    path: String,
+    viewer_viewed_state: Option<String>,
 }
 
 fn args(repo: &Repo, number: u64, page: usize) -> Vec<String> {
@@ -163,6 +263,59 @@ mod tests {
             args(&Repo::new("octo", "app"), 31, 2),
             ["api", "repos/octo/app/pulls/31/files?per_page=100&page=2"]
         );
+    }
+
+    /// Two pages of files, and what the user has viewed of each.
+    #[derive(Default)]
+    struct TwoPages(std::sync::Mutex<Vec<String>>);
+
+    impl Gh for TwoPages {
+        fn locate(&self) -> Result<std::path::PathBuf, oneiric_process::ResolveError> {
+            Ok("gh".into())
+        }
+
+        fn run_with_input(&self, args: Vec<String>, _: String) -> crate::run::Running {
+            let files = |range: std::ops::Range<usize>| -> String {
+                let files: Vec<serde_json::Value> = range
+                    .map(|n| serde_json::json!({ "filename": format!("f{n}"), "status": "added" }))
+                    .collect();
+                serde_json::Value::from(files).to_string()
+            };
+            let viewed = |path: &str, next: bool| {
+                serde_json::json!({ "data": { "repository": { "pullRequest": { "files": {
+                    "pageInfo": { "hasNextPage": next, "endCursor": "C1" },
+                    "nodes": [{ "path": path, "viewerViewedState": "VIEWED" },
+                              { "path": "no", "viewerViewedState": "DISMISSED" }],
+                } } } } })
+                .to_string()
+            };
+            let last = args.last().cloned().unwrap_or_default();
+            let stdout = match last.as_str() {
+                last if last.ends_with("&page=1") => files(0..PER_PAGE),
+                last if last.ends_with("&page=2") => files(PER_PAGE..PER_PAGE + 1),
+                "after=C1" => viewed("f100", false),
+                _ => viewed("f3", true),
+            };
+            self.0.lock().unwrap().push(last);
+            Box::pin(async move {
+                Ok(crate::run::Ran {
+                    stdout,
+                    stderr: String::new(),
+                    success: true,
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn past_a_hundred_files_what_was_viewed_is_read_too() {
+        let gh = TwoPages::default();
+        let changes = pull_request_changes(&gh, &Repo::new("octo", "app"), 31)
+            .await
+            .unwrap();
+        assert_eq!((changes.files.len(), changes.more), (PER_PAGE + 1, false));
+        assert_eq!(changes.viewed, ["f3", "f100"]);
+        assert_eq!(gh.0.lock().unwrap().len(), 4);
     }
 
     #[test]

@@ -78,9 +78,16 @@ unless they are the thread's too.
   request's are the REST API's (`pull_request_changes`), at most three
   hundred files and twenty thousand lines. `watch_pull_requests` with
   `changes`, which the desktop app sets while the Changes tab shows, has
-  the follower read them once, and again only when the head commit or the
-  base changes or the user refreshes. The daemon parses them into numbered
-  lines; the client draws only those in sight.
+  the follower read them once, and again only when the head commit, the
+  base branch or its newest commit changes or the user refreshes. The
+  daemon parses them into numbered lines; the client draws only those in
+  sight. Lines being commented on are found again in newer diffs by their
+  numbers and text, or let go of; what was written is kept. A thread none
+  of the lines shown is on (about a whole file, on lines gone since, in a
+  file too large) is listed under its file.
+- **Viewed files.** The overview says which of the first hundred files the
+  user has viewed; past those, it comes with the diffs. Marks reach GitHub
+  one after another, in the order they were made.
 - **Whether it can be merged is the daemon's to say** (`merging`): not once
   merged or closed, not without write access, as a draft, before the pull request it is based
   on, with conflicts, behind its base where the repository minds, or with
@@ -92,7 +99,7 @@ unless they are the thread's too.
 - **Actions run `gh`, unlogged.** `act_on_pull_request { request_id,
   thread_id, repository, number, action }` comments (the text on standard
   input), closes (then comments, so trying again never comments twice),
-    merges by a method the repository allows, or turns GitHub's auto-merge on or
+  merges by a method the repository allows, or turns GitHub's auto-merge on or
   off ("Merge when ready"), with `gh pr`; and edits and reviews it with
   GraphQL mutations, their values as JSON on standard input: the description
   (refused if it is no longer the one the client showed, since an agent may
@@ -111,7 +118,14 @@ unless they are the thread's too.
   changed (`set_details`). GitHub links an issue to a pull request by a
   closing keyword in its description and has no call to link one otherwise,
   so an issue added is a "Closes #12" line there, and one removed is its
-  keyword taken out.
+  keyword taken out (the line too, if that is all it said). It does so only
+  for a pull request based on the default branch, which a stacked one is
+  not until those under it merge; so the panel also lists what an open one's
+  description says it closes, with the branch it waits for. While the
+  description is being written here the issues cannot be changed, as that
+  would change it on GitHub. Reviewers are added with GraphQL and taken out
+  with the REST API: GraphQL can only replace them all, those the user
+  cannot see too.
 - **A review is GitHub's own pending review.** Comments added to it are on
   GitHub at once, seen only by the user until submitted, so they outlive
   the app and show on GitHub's page too; nothing of it is kept here. GitHub

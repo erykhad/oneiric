@@ -767,6 +767,7 @@ fn main() {
         ));
     };
     let tall = name.starts_with("pull-request-");
+    let replying = name == "pull-request-replying";
     gpui_platform::application()
         .with_assets(oneiric_ui::assets::Assets)
         .run(move |cx: &mut App| {
@@ -832,6 +833,11 @@ fn main() {
                                     view.set_message_text(composer_text, window, cx);
                                 } else {
                                     view.set_composer_text(composer_text, window, cx);
+                                }
+                                if replying {
+                                    // Its last block: where the answer is
+                                    // being written is below the fold.
+                                    view.scroll_pull_request_to(usize::MAX, cx);
                                 }
                                 view
                             });

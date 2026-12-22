@@ -11,6 +11,7 @@ use gpui_component::Sizable as _;
 use gpui_component::input::{InputEvent, Textarea, TextareaState};
 
 use super::super::WorkspaceView;
+use super::put;
 use crate::components::ActionButton;
 use crate::elements::{Accessible as _, Tag, selector};
 use crate::theme::{
@@ -66,12 +67,13 @@ impl WorkspaceView {
         };
         let moved = self.pull_request_editor.placeholder != placeholder;
         self.pull_request_editor.placeholder = placeholder;
-        self.pull_request_editor.input.update(cx, |input, cx| {
+        let field = self.pull_request_editor.input.clone();
+        put(&field, &text, window, cx);
+        field.update(cx, |field, cx| {
             if moved {
-                input.set_placeholder(placeholder, window, cx);
+                field.set_placeholder(placeholder, window, cx);
             }
-            input.set_value(text, window, cx);
-            input.focus(window, cx);
+            field.focus(window, cx);
         });
     }
 
@@ -122,7 +124,7 @@ impl WorkspaceView {
             ))
             .control_size(ControlSize::Chip)
             // A description may be emptied.
-            .disabled(editor.busy || (blank && !whole))
+            .disabled(editor.busy || editor.waits || (blank && !whole))
             .on_click(cx.listener(|this, _, _window, cx| this.submit_inline_editor(false, cx)))
         });
         let also = editor.also.map(|also| {
@@ -133,7 +135,7 @@ impl WorkspaceView {
             ))
             .control_size(ControlSize::Chip)
             .subtle()
-            .disabled(editor.busy || blank)
+            .disabled(editor.busy || editor.waits || blank)
             .on_click(cx.listener(|this, _, _window, cx| this.submit_inline_editor(true, cx)))
         });
         let cancel = ActionButton::new(Tag::new(
@@ -159,8 +161,10 @@ impl WorkspaceView {
             .children(title)
             .child(div().pt_1().px_1().child(field))
             .child(
+                // Three buttons are wider than the narrowest panel.
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .gap_1()
                     .px(px(10.))

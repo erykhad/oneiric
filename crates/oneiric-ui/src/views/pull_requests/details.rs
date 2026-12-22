@@ -1,7 +1,8 @@
 //! The open pull request's details (reviewers, assignees, labels,
 //! milestone, issues), as the design canvas's board 6 draws them, each with
 //! a button that opens a searchable list to pick from. What changed is sent
-//! when the list closes, as on GitHub's page.
+//! when the list closes, as on GitHub's page: also when its row is scrolled
+//! out of sight.
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -15,12 +16,12 @@ use oneiric_protocol::pull_requests::WireDetailField;
 
 use super::super::{WorkspaceEvent, WorkspaceView};
 use super::{CHECK_ICON, LEFT, avatar};
-use crate::components::{MenuTrigger, TriggerFace};
+use crate::components::{IconButton, MenuTrigger, TriggerFace};
 use crate::elements::{Tag, selector};
 use crate::theme::{ActiveColors as _, Color, Radius, StyledTypography as _, TextSize};
 use crate::view_model::Tone;
 use crate::view_model::pull_request_panel::editing::{PickerBody, PickerOption, PickerView};
-use crate::view_model::pull_request_panel::{Chip, ChipKind, Standing};
+use crate::view_model::pull_request_panel::{Chip, ChipKind, OverviewItem, Standing};
 
 const PLUS_ICON: &str = "icons/plus.svg";
 /// A detail's row, and its label's column.
@@ -32,16 +33,25 @@ const PICKER_HEIGHT: Pixels = px(260.);
 
 impl WorkspaceView {
     /// A detail's label and its values, wrapping, and the button that
-    /// opens its list.
+    /// opens its list, by its name and whether it has to wait.
     pub(super) fn render_detail(
         &self,
         field: WireDetailField,
         label: &'static str,
         values: Vec<Chip>,
-        edit: Option<&'static str>,
+        edit: Option<(&'static str, bool)>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let button = edit.map(|edit| self.render_picker(field, edit, cx));
+        let button = edit.map(|(edit, locked)| {
+            if locked {
+                let tag = Tag::new(selector::pull_request_detail(field), Role::Button, edit);
+                IconButton::new(tag, Icon::empty().path(PLUS_ICON))
+                    .disabled(true)
+                    .into_any_element()
+            } else {
+                self.render_picker(field, edit, cx)
+            }
+        });
         let colors = cx.colors();
         div()
             .min_h(DETAIL_HEIGHT)
@@ -141,6 +151,26 @@ impl WorkspaceView {
         self.pull_request_picker = None;
         let request = self.model.pull_request_panel_mut().close_picker();
         self.act_on_pull_request(request, cx);
+    }
+
+    /// The open pull request's list was scrolled, and shows nothing from
+    /// row `end` on: a detail's list whose row went out of sight went with
+    /// it, so it is closed, and what was picked sent.
+    pub(in crate::views) fn close_scrolled_detail_picker(
+        &mut self,
+        end: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(open) = self.model.pull_request_panel().picker() else {
+            return;
+        };
+        let row = self.pull_request_rows.iter().position(
+            |item| matches!(item, OverviewItem::Detail { field, .. } if *field == open.field),
+        );
+        let top = self.pull_request_list.logical_scroll_top().item_ix;
+        if row.is_none_or(|row| row < top || row >= end) {
+            self.close_detail_picker(cx);
+        }
     }
 }
 

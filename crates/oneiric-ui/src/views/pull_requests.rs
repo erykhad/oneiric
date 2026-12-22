@@ -29,6 +29,7 @@ use gpui::{
 };
 use gpui_component::input::{InputEvent, Textarea, TextareaState};
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_component::spinner::Spinner;
 use gpui_component::switch::Switch;
 use gpui_component::text::{TextView, TextViewStyle};
 use gpui_component::tooltip::Tooltip;
@@ -72,6 +73,7 @@ const SPINNER_ICON: &str = "icons/loader-circle.svg";
 const COMMENT_ICON: &str = "icons/message-square.svg";
 const MAXIMIZE_ICON: &str = "icons/maximize-2.svg";
 const MINIMIZE_ICON: &str = "icons/minimize-2.svg";
+const REFRESHING_LABEL: &str = "Reading it again";
 const COMMENT_MENU_LABEL: &str = "More comment actions";
 const MERGE_MENU_LABEL: &str = "Merge method";
 const EXPAND_LABEL: &str = "Expand comment editor";
@@ -128,9 +130,17 @@ impl CommentBox {
     }
 
     fn set_text(&self, text: &str, window: &mut Window, cx: &mut App) {
-        self.input
-            .update(cx, |input, cx| input.set_value(text, window, cx));
+        put(&self.input, text, window, cx);
     }
+}
+
+/// Put `text` in `field`, the cursor after it: what is there is there to be
+/// added to.
+fn put(field: &Entity<TextareaState>, text: &str, window: &mut Window, cx: &mut App) {
+    field.update(cx, |field, cx| {
+        field.set_value(text, window, cx);
+        field.set_selected_range(text.len()..text.len(), cx);
+    });
 }
 
 impl WorkspaceView {
@@ -145,13 +155,7 @@ impl WorkspaceView {
         if self.model.pull_request_panel().opened().is_some() {
             return self.render_open_pull_request(cx);
         }
-        let refresh = IconButton::new(
-            Tag::new(selector::PULL_REQUESTS_REFRESH, Role::Button, REFRESH_LABEL),
-            Icon::empty().path(REFRESH_ICON),
-        )
-        .on_click(cx.listener(|_this, _, _window, cx| {
-            cx.emit(WorkspaceEvent::RefreshPullRequests);
-        }));
+        let refresh = self.refresh_button(selector::PULL_REQUESTS_REFRESH, cx);
         let (full_screen, more) = self.panel_buttons(cx);
         // Board 5's "New" goes after refresh, with the slice that opens
         // pull requests.
@@ -223,6 +227,37 @@ impl WorkspaceView {
         )
     }
 
+    /// The headers' refresh button, turning until what is shown was read
+    /// again.
+    fn refresh_button(&self, selector: &'static str, cx: &mut Context<Self>) -> AnyElement {
+        if self.model.pull_request_panel().is_refreshing() {
+            return div()
+                .flex_none()
+                .size(ControlSize::Small.height())
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    Spinner::new()
+                        .icon(Icon::empty().path(REFRESH_ICON))
+                        .with_size(gpui_component::Size::Size(IconSize::Small.px()))
+                        .color(cx.colors().color(Color::Muted)),
+                )
+                .tagged(Tag::new(selector, Role::Button, REFRESHING_LABEL))
+                .into_any_element();
+        }
+        IconButton::new(
+            Tag::new(selector, Role::Button, REFRESH_LABEL),
+            Icon::empty().path(REFRESH_ICON),
+        )
+        .on_click(cx.listener(|this, _, _window, cx| {
+            this.model.pull_request_panel_mut().refresh();
+            cx.emit(WorkspaceEvent::RefreshPullRequests);
+            cx.notify();
+        }))
+        .into_any_element()
+    }
+
     /// The open pull request: a back chevron and its title, its overview in
     /// a list whose blocks differ in height, then the comment box and the
     /// merge bar, which stay in sight.
@@ -241,13 +276,7 @@ impl WorkspaceView {
             this.model.pull_request_panel_mut().back();
             cx.notify();
         }));
-        let refresh = IconButton::new(
-            Tag::new(selector::PULL_REQUEST_REFRESH, Role::Button, REFRESH_LABEL),
-            Icon::empty().path(REFRESH_ICON),
-        )
-        .on_click(cx.listener(|_this, _, _window, cx| {
-            cx.emit(WorkspaceEvent::RefreshPullRequests);
-        }));
+        let refresh = self.refresh_button(selector::PULL_REQUEST_REFRESH, cx);
         let (full_screen, more) = self.panel_buttons(cx);
         let bar = Bar::header()
             .child(
@@ -371,8 +400,11 @@ impl WorkspaceView {
         self.pull_request_rows = items;
     }
 
-    /// Bring block `index` of the open pull request to the top.
+    /// Bring block `index` of the open pull request to the top, or as far
+    /// up as what is under it allows.
     pub fn scroll_pull_request_to(&mut self, index: usize, cx: &mut Context<Self>) {
+        // One not drawn yet would start at its top.
+        self.sync_pull_request();
         self.pull_request_list.scroll_to(ListOffset {
             item_ix: index,
             offset_in_item: px(0.),
@@ -814,7 +846,8 @@ impl WorkspaceView {
                 label,
                 values,
                 edit,
-            } => self.render_detail(field, label, values, edit, cx),
+                locked,
+            } => self.render_detail(field, label, values, edit.map(|edit| (edit, locked)), cx),
             OverviewItem::Markdown { key, text } => div()
                 .px(LEFT)
                 .pt(px(2.))
@@ -850,7 +883,7 @@ impl WorkspaceView {
                     .into_any_element()
             }
             OverviewItem::Commit(commit) => commit_row(commit, cx),
-            OverviewItem::ReviewBanner(text) => changes::review_banner(text, cx),
+            OverviewItem::ReviewBanner { text, busy } => changes::review_banner(text, busy, cx),
             OverviewItem::Files { count, open } => changes::files_header(count, open, cx),
             OverviewItem::DiffFile(row) => changes::diff_file(row, cx),
             OverviewItem::HunkGap(context) => changes::hunk_gap(&context, cx),

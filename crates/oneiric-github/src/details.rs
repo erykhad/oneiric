@@ -10,7 +10,8 @@
 use serde::Deserialize;
 use serde_json::json;
 
-use crate::actions::graphql;
+use crate::actions::{delete, graphql};
+use crate::closing::{Issue, closed_by, with_closing, without_closing};
 use crate::pulls::QueryError;
 use crate::remote::Repo;
 use crate::run::Gh;
@@ -41,7 +42,8 @@ pub struct DetailOptions {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DetailOption {
-    /// What setting it names: GitHub's id, or an issue's number.
+    /// What setting it names: GitHub's id, or an issue in full
+    /// ("octo/app#12").
     pub id: String,
     /// A login, a team's or label's name, a title.
     pub name: String,
@@ -49,7 +51,8 @@ pub struct DetailOption {
     pub detail: Option<String>,
     /// A label's colour: six hex digits.
     pub color: Option<String>,
-    /// It is set now.
+    /// It is set now; an issue also when the description names it and
+    /// GitHub has not linked it.
     pub chosen: bool,
 }
 
@@ -60,7 +63,7 @@ pub async fn pull_request_options(
     number: u64,
     field: DetailField,
 ) -> Result<DetailOptions, QueryError> {
-    Ok(read(gh, repo, number).await?.options(field))
+    Ok(read(gh, repo, number).await?.options(repo, field))
 }
 
 /// Add `add` to `field` of pull request `number`, and take `remove` out;
@@ -79,34 +82,41 @@ pub(crate) async fn set_details(
     let id = &details.pull.id;
     match field {
         DetailField::Reviewers => {
-            // Replaces who is asked: GitHub has no call that takes one out.
-            let mut asked: Vec<Reviewer> = details
-                .requested()
-                .filter(|reviewer| !remove.contains(&reviewer.id))
-                .cloned()
-                .collect();
-            for id in add {
-                if !asked.iter().any(|reviewer| reviewer.id == *id) {
-                    asked.push(Reviewer {
-                        id: id.clone(),
-                        ..Reviewer::default()
-                    });
+            if !add.is_empty() {
+                // Only people are offered.
+                graphql(
+                    gh,
+                    "mutation($input: RequestReviewsInput!) { requestReviews(input: $input) { clientMutationId } }",
+                    json!({ "input": { "pullRequestId": id, "userIds": add, "union": true } }),
+                )
+                .await?;
+            }
+            // GraphQL can only replace everyone asked, among them those the
+            // user cannot see; the REST API takes out who it is given.
+            let (mut people, mut teams) = (Vec::new(), Vec::new());
+            for asked in details.requested() {
+                if !remove.contains(&asked.id) {
+                    continue;
+                }
+                match (&asked.login, &asked.combined_slug) {
+                    (Some(login), _) if asked.is_bot() => people.push(format!("{login}[bot]")),
+                    (Some(login), _) => people.push(login.clone()),
+                    (None, Some(slug)) => {
+                        teams.push(slug.rsplit('/').next().unwrap_or(slug).to_owned());
+                    }
+                    (None, None) => {}
                 }
             }
-            let of = |kind: &str| -> Vec<&str> {
-                asked
-                    .iter()
-                    .filter(|reviewer| reviewer.kind() == kind)
-                    .map(|reviewer| reviewer.id.as_str())
-                    .collect()
-            };
-            graphql(
+            if people.is_empty() && teams.is_empty() {
+                return Ok(());
+            }
+            delete(
                 gh,
-                "mutation($input: RequestReviewsInput!) { requestReviews(input: $input) { clientMutationId } }",
-                json!({ "input": {
-                    "pullRequestId": id, "userIds": of("User"), "teamIds": of("Team"),
-                    "botIds": of("Bot"), "union": false,
-                } }),
+                format!(
+                    "repos/{}/{}/pulls/{number}/requested_reviewers",
+                    repo.owner, repo.name
+                ),
+                json!({ "reviewers": people, "team_reviewers": teams }),
             )
             .await
         }
@@ -157,20 +167,22 @@ pub(crate) async fn set_details(
         }
         DetailField::Issues => {
             let mut body = details.pull.body.clone();
-            for issue in remove {
-                body = without_closing(&body, repo, issue).ok_or_else(|| {
-                    format!("#{issue} was linked on its GitHub page, not in the description: unlink it there.")
+            let issues = |ids: &[String]| -> Result<Vec<Issue>, String> {
+                ids.iter()
+                    .map(|id| Issue::from_full(id).ok_or_else(|| format!("{id} is no issue.")))
+                    .collect()
+            };
+            for issue in issues(remove)? {
+                body = without_closing(&body, repo, &issue).ok_or_else(|| {
+                    format!(
+                        "{} was linked on its GitHub page, not in the description: unlink it there.",
+                        issue.short(repo)
+                    )
                 })?;
             }
-            if !add.is_empty() {
-                let lines: Vec<String> =
-                    add.iter().map(|issue| format!("Closes #{issue}")).collect();
-                let kept = body.trim_end();
-                body = if kept.is_empty() {
-                    lines.join("\n")
-                } else {
-                    format!("{kept}\n\n{}", lines.join("\n"))
-                };
+            body = with_closing(&body, repo, &issues(add)?);
+            if body == details.pull.body {
+                return Ok(());
             }
             update(gh, json!({ "pullRequestId": id, "body": body })).await
         }
@@ -185,70 +197,6 @@ pub(crate) async fn update(gh: &dyn Gh, input: serde_json::Value) -> Result<(), 
         json!({ "input": input }),
     )
     .await
-}
-
-/// The words that make GitHub close an issue when a pull request merges.
-const CLOSING: [&str; 9] = [
-    "close", "closes", "closed", "fix", "fixes", "fixed", "resolve", "resolves", "resolved",
-];
-
-/// `body` without its closing references to `issue` ("Closes #12",
-/// "fixes: octo/app#12"), and without a line that held nothing else;
-/// `None` if it has none.
-fn without_closing(body: &str, repo: &Repo, issue: &str) -> Option<String> {
-    let full = format!("{}/{}", repo.owner, repo.name).to_lowercase();
-    let mark = format!("#{issue}");
-    let mut found = false;
-    let mut lines: Vec<String> = Vec::new();
-    for line in body.lines() {
-        let mut line = line.to_owned();
-        let mut changed = false;
-        let mut from = 0;
-        while let Some(at) = line[from..].find(&mark).map(|at| at + from) {
-            let end = at + mark.len();
-            from = end;
-            if line[end..].starts_with(|next: char| next.is_ascii_digit()) {
-                continue;
-            }
-            let before = &line[..at];
-            // Lower-casing ASCII keeps every byte where it was.
-            let named = before.to_ascii_lowercase();
-            let before = &before[..before.len()
-                - if named.ends_with(&full) {
-                    full.len()
-                } else {
-                    0
-                }];
-            let spaced = before.trim_end();
-            if spaced.len() == before.len() {
-                continue;
-            }
-            let word_end = spaced.strip_suffix(':').unwrap_or(spaced);
-            let start = word_end
-                .rfind(|c: char| !c.is_ascii_alphabetic())
-                .map_or(0, |at| {
-                    at + word_end[at..].chars().next().map_or(1, char::len_utf8)
-                });
-            if CLOSING.contains(&word_end[start..].to_ascii_lowercase().as_str()) {
-                line.replace_range(start..end, "");
-                if start == 0 {
-                    line = line.trim_start_matches([' ', ',', ';']).to_owned();
-                }
-                from = start;
-                changed = true;
-            }
-        }
-        if changed {
-            found = true;
-            let left = line.trim_matches([' ', ',', ';', '.', '-', '*']);
-            if left.is_empty() {
-                continue;
-            }
-            line = line.trim_end_matches([' ', ',', ';']).to_owned();
-        }
-        lines.push(line);
-    }
-    found.then(|| lines.join("\n").trim_end().to_owned())
 }
 
 async fn read(gh: &dyn Gh, repo: &Repo, number: u64) -> Result<Details, QueryError> {
@@ -277,7 +225,7 @@ fn args(repo: &Repo, number: u64) -> Vec<String> {
          pullRequest(number: $pull) {{ id body author {{ login }} milestone {{ id title }} \
          labels(first: {OFFERED}) {{ nodes {{ id name color description }} }} \
          assignees(first: {OFFERED}) {{ nodes {{ id login name }} }} \
-         closingIssuesReferences(first: {OFFERED}) {{ nodes {{ number title }} }} \
+         closingIssuesReferences(first: {OFFERED}) {{ nodes {{ number title repository {{ nameWithOwner }} }} }} \
          reviewRequests(first: {OFFERED}) {{ nodes {{ requestedReviewer {{ {person} }} }} }} }} }} }}"
     );
     vec![
@@ -320,7 +268,32 @@ impl Details {
             .filter_map(|request| request.requested_reviewer.as_ref())
     }
 
-    fn options(&self, field: DetailField) -> DetailOptions {
+    /// The issues linked, and those the description closes that are not.
+    fn issues(&self, repo: &Repo) -> Vec<DetailOption> {
+        let mut issues: Vec<(Issue, &str)> = self
+            .pull
+            .closing_issues_references
+            .all()
+            .map(|node| (node.issue(repo), node.title.as_str()))
+            .collect();
+        for named in closed_by(&self.pull.body, repo) {
+            if !issues.iter().any(|(issue, _)| *issue == named) {
+                let title = self
+                    .offered
+                    .issues
+                    .all()
+                    .find(|node| node.issue(repo) == named)
+                    .map_or("", |node| node.title.as_str());
+                issues.push((named, title));
+            }
+        }
+        issues
+            .into_iter()
+            .map(|(issue, title)| issue_option(&issue, title, repo, true))
+            .collect()
+    }
+
+    fn options(&self, repo: &Repo, field: DetailField) -> DetailOptions {
         let person = |person: &Reviewer, chosen| DetailOption {
             id: person.id.clone(),
             name: person
@@ -344,13 +317,6 @@ impl Details {
             id: milestone.id.clone(),
             name: milestone.title.clone(),
             detail: None,
-            color: None,
-            chosen,
-        };
-        let issue = |issue: &IssueNode, chosen| DetailOption {
-            id: issue.number.to_string(),
-            name: issue.title.clone(),
-            detail: Some(format!("#{}", issue.number)),
             color: None,
             chosen,
         };
@@ -407,15 +373,11 @@ impl Details {
                 self.offered.milestones.total_count,
             ),
             DetailField::Issues => (
-                self.pull
-                    .closing_issues_references
-                    .all()
-                    .map(|one| issue(one, true))
-                    .collect(),
+                self.issues(repo),
                 self.offered
                     .issues
                     .all()
-                    .map(|one| issue(one, false))
+                    .map(|one| issue_option(&one.issue(repo), &one.title, repo, false))
                     .collect(),
                 self.offered.issues.total_count,
             ),
@@ -428,6 +390,21 @@ impl Details {
             }
         }
         DetailOptions { options, more }
+    }
+}
+
+fn issue_option(issue: &Issue, title: &str, repo: &Repo, chosen: bool) -> DetailOption {
+    let short = issue.short(repo);
+    DetailOption {
+        id: issue.full(),
+        name: if title.is_empty() {
+            short.clone()
+        } else {
+            title.to_owned()
+        },
+        detail: (!title.is_empty()).then_some(short),
+        color: None,
+        chosen,
     }
 }
 
@@ -529,11 +506,8 @@ struct Reviewer {
 }
 
 impl Reviewer {
-    fn kind(&self) -> &str {
-        match self.typename.as_deref() {
-            Some(kind @ ("Team" | "Bot")) => kind,
-            _ => "User",
-        }
+    fn is_bot(&self) -> bool {
+        self.typename.as_deref() == Some("Bot")
     }
 }
 
@@ -556,6 +530,27 @@ struct MilestoneNode {
 struct IssueNode {
     number: u64,
     title: String,
+    /// Read where it may be another than the pull request's.
+    repository: Option<RepositoryName>,
+}
+
+impl IssueNode {
+    fn issue(&self, home: &Repo) -> Issue {
+        let named = self
+            .repository
+            .as_ref()
+            .and_then(|repository| repository.name_with_owner.split_once('/'));
+        match named {
+            Some((owner, name)) => Issue::new(&Repo::new(owner, name), self.number),
+            None => Issue::new(home, self.number),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RepositoryName {
+    name_with_owner: String,
 }
 
 #[cfg(test)]
@@ -571,13 +566,14 @@ mod tests {
         "pullRequest":{"id":"PR1","body":"Adds it.\n\nCloses #12","author":{"login":"octocat"},"milestone":null,
           "labels":{"nodes":[{"id":"L2","name":"db","color":"0075ca","description":null}]},
           "assignees":{"nodes":[{"id":"U1","login":"octocat","name":"Octo"}]},
-          "closingIssuesReferences":{"nodes":[{"number":12,"title":"Limit exports"}]},
-          "reviewRequests":{"nodes":[{"requestedReviewer":{"__typename":"Team","id":"T1","name":"Backend","combinedSlug":"octo/backend"}}]}}}}}"#;
+          "closingIssuesReferences":{"nodes":[{"number":12,"title":"Theirs","repository":{"nameWithOwner":"octo/lib"}}]},
+          "reviewRequests":{"nodes":[{"requestedReviewer":null},{"requestedReviewer":{"__typename":"Team","id":"T1","name":"Backend","combinedSlug":"octo/backend"}},
+            {"requestedReviewer":{"__typename":"Bot","id":"B1","login":"copilot"}}]}}}}}"#;
 
     fn names(field: DetailField) -> Vec<(String, bool)> {
         parse(ANSWER)
             .unwrap()
-            .options(field)
+            .options(&Repo::new("octo", "app"), field)
             .options
             .into_iter()
             .map(|option| (option.name, option.chosen))
@@ -594,7 +590,7 @@ mod tests {
         };
         assert_eq!(
             names(DetailField::Reviewers),
-            is(&[("octo/backend", true), ("ana-r", false)])
+            is(&[("octo/backend", true), ("copilot", true), ("ana-r", false)])
         );
         assert_eq!(
             names(DetailField::Assignees),
@@ -605,8 +601,18 @@ mod tests {
             is(&[("db", true), ("bug", false)])
         );
         assert_eq!(names(DetailField::Milestone), is(&[("Q1", false)]));
-        assert_eq!(names(DetailField::Issues), is(&[("Limit exports", true)]));
-        assert!(parse(ANSWER).unwrap().options(DetailField::Labels).more);
+        // Another repository's #12 is not this one's, which the
+        // description closes though GitHub has not linked it.
+        assert_eq!(
+            names(DetailField::Issues),
+            is(&[("Theirs", true), ("Limit exports", true)])
+        );
+        let repo = Repo::new("octo", "app");
+        let offered = |field| parse(ANSWER).unwrap().options(&repo, field);
+        assert!(offered(DetailField::Labels).more);
+        let issues = offered(DetailField::Issues).options;
+        assert_eq!(issues[0].detail.as_deref(), Some("octo/lib#12"));
+        assert_eq!(issues[1].id, "octo/app#12");
     }
 
     async fn set(field: DetailField, add: &[&str], remove: &[&str]) -> Vec<serde_json::Value> {
@@ -626,18 +632,29 @@ mod tests {
         gh.inputs()
     }
 
-    /// Asking one more keeps the team already asked, in its own list.
+    /// Asking one more leaves the others asked, those the user cannot see
+    /// among them; taking one out names only them.
     #[tokio::test]
-    async fn reviewers_are_set_as_a_whole() {
-        let inputs = set(DetailField::Reviewers, &["U2"], &[]).await;
+    async fn only_the_reviewers_that_changed_are_named() {
         assert_eq!(
-            inputs,
-            [
-                json!({ "pullRequestId": "PR1", "userIds": ["U2"], "teamIds": ["T1"], "botIds": [], "union": false })
-            ]
+            set(DetailField::Reviewers, &["U2"], &[]).await,
+            [json!({ "pullRequestId": "PR1", "userIds": ["U2"], "union": true })]
         );
-        let inputs = set(DetailField::Reviewers, &[], &["T1"]).await;
-        assert_eq!(inputs[0]["teamIds"], json!([]));
+        let gh = Recorder::answering(ANSWER);
+        let gone = ["T1".to_owned(), "B1".to_owned(), "elsewhere".to_owned()];
+        let repo = Repo::new("octo", "app");
+        set_details(&gh, &repo, 31, DetailField::Reviewers, &[], &gone)
+            .await
+            .unwrap();
+        let (args, input) = gh.calls().remove(1);
+        assert_eq!(
+            args,
+            "api --method DELETE repos/octo/app/pulls/31/requested_reviewers --input -"
+        );
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&input).unwrap(),
+            json!({ "reviewers": ["copilot[bot]"], "team_reviewers": ["backend"] })
+        );
     }
 
     #[tokio::test]
@@ -662,30 +679,14 @@ mod tests {
             [json!({ "pullRequestId": "PR1", "milestoneId": null })]
         );
         assert_eq!(
-            set(DetailField::Issues, &["9"], &["12"]).await,
+            set(DetailField::Issues, &["octo/app#9"], &["octo/app#12"]).await,
             [json!({ "pullRequestId": "PR1", "body": "Adds it.\n\nCloses #9" })]
         );
-    }
-
-    #[test]
-    fn a_closing_keyword_is_taken_out_and_nothing_else() {
-        let repo = Repo::new("Octo", "app");
-        let without = |body: &str| without_closing(body, &repo, "12");
-        assert_eq!(without("A\n\nCloses #12").as_deref(), Some("A"));
-        assert_eq!(without("- Fixes: octo/app#12\nB").as_deref(), Some("B"));
-        assert_eq!(
-            without("Resolves #12, closes #13").as_deref(),
-            Some("closes #13")
+        assert!(
+            set(DetailField::Issues, &["octo/app#12"], &[])
+                .await
+                .is_empty(),
+            "it is there already"
         );
-        assert_eq!(without("żółć fixed #12.").as_deref(), Some("żółć ."));
-        for kept in [
-            "See #12",
-            "Closes #123",
-            "Encloses #12",
-            "Closes#12",
-            "Closes a/b#12",
-        ] {
-            assert_eq!(without(kept), None, "{kept}");
-        }
     }
 }

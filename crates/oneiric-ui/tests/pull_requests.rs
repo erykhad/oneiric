@@ -10,7 +10,7 @@
 // Test helpers may panic on setup failure; clippy only exempts #[test] fns.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use gpui::{Entity, TestAppContext, VisualTestContext};
+use gpui::{Entity, Modifiers, MouseButton, TestAppContext, VisualTestContext};
 use oneiric_protocol::ThreadId;
 use oneiric_protocol::pull_requests::{
     WireDetailField, WireDetailOption, WireDetailOptions, WireMergeMethod, WirePullRequestAction,
@@ -173,10 +173,128 @@ fn the_description_is_edited_in_place(cx: &mut TestAppContext) {
         matches!(
             &sent[..],
             [WirePullRequestAction::Describe { body, was }]
-                if body.contains("More.") && was.starts_with("## Summary")
+                if *body == format!("{was}More.") && was.starts_with("## Summary")
         ),
         "{sent:?}"
     );
+}
+
+/// A comment without a thread is quoted in the box, and answered after it.
+#[gpui::test]
+fn an_answer_goes_after_the_quote(cx: &mut TestAppContext) {
+    let (view, _recorder, cx) = open(cx, panel("pull-request-merged"));
+    let rows = cx.update(|_, cx| {
+        let model = view.read(cx).model();
+        model.pull_request_panel().overview(model.now_ms()).len()
+    });
+    reveal(&view, cx, rows - 3);
+    click(cx, "pr-31-activity-3-reply");
+    cx.simulate_input("Agreed");
+    assert_eq!(
+        comment(&view, cx),
+        "> Thanks, **merging** once CI is green.\n\nAgreed"
+    );
+}
+
+/// Buttons that would do nothing while something else is being done do not
+/// look as if they would.
+#[gpui::test]
+fn a_detail_waits_while_something_is_done(cx: &mut TestAppContext) {
+    let mut model = panel("pull-request-open");
+    assert!(
+        model
+            .pull_request_panel_mut()
+            .resolve("PRRT_1", true)
+            .is_some()
+    );
+    let (_view, recorder, cx) = open(cx, model);
+    click(cx, "pull-request-detail-labels");
+    assert!(recorder.options().is_empty());
+}
+
+/// A detail's list whose row is scrolled away closes, and what was picked
+/// is sent, not lost.
+#[gpui::test]
+fn a_list_scrolled_out_of_sight_sends_what_was_picked(cx: &mut TestAppContext) {
+    let (view, recorder, cx) = open(cx, panel("pull-request-open"));
+    click(cx, "pull-request-detail-labels");
+    let asked = recorder.options().remove(0);
+    offer(&view, cx, asked.id);
+    cx.simulate_input("bug");
+    cx.simulate_keystrokes("enter");
+    let list = cx
+        .debug_bounds(selector::PULL_REQUEST_OVERVIEW)
+        .expect("the pull request is drawn");
+    // Clear of the panel's edge, which resizes it, and of the open list.
+    let at = gpui::point(list.left() + gpui::px(30.), list.bottom() - gpui::px(20.));
+    let wheel = |lines: f32| gpui::ScrollEvent {
+        position: at,
+        delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(lines))),
+        ..Default::default()
+    };
+    cx.simulate_event(wheel(-1.));
+    cx.run_until_parked();
+    assert!(actions(&recorder).is_empty(), "its row is still there");
+    cx.simulate_event(wheel(-900.));
+    cx.run_until_parked();
+    assert!(matches!(
+        &actions(&recorder)[..],
+        [WirePullRequestAction::SetDetails { add, .. }] if *add == ["bug"]
+    ));
+}
+
+/// The narrowest panel has room for every button.
+#[gpui::test]
+fn the_buttons_fit_the_narrowest_panel(cx: &mut TestAppContext) {
+    for (fixture, buttons) in [
+        (
+            "pull-request-changes",
+            &[
+                selector::PULL_REQUEST_EDITOR_SAVE,
+                selector::PULL_REQUEST_EDITOR_ALSO,
+                selector::PULL_REQUEST_EDITOR_CANCEL,
+                selector::PULL_REQUEST_REVIEW,
+            ][..],
+        ),
+        (
+            "pull-request-reviewing",
+            &[
+                selector::PULL_REQUEST_REVIEW_SUMMARY,
+                selector::PULL_REQUEST_REVIEW,
+                selector::PULL_REQUEST_REVIEW_MENU,
+            ],
+        ),
+    ] {
+        let (view, _recorder, cx) = open(cx, panel(fixture));
+        // Drag its edge as far in as it goes.
+        let pane = cx
+            .debug_bounds(selector::PULL_REQUEST_OVERVIEW)
+            .expect("the pull request is drawn");
+        let edge = gpui::point(pane.left(), pane.center().y);
+        let far = gpui::point(pane.right(), pane.center().y);
+        cx.simulate_mouse_move(edge, None, Modifiers::default());
+        cx.simulate_mouse_down(edge, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_move(far, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_move(far, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_up(far, MouseButton::Left, Modifiers::default());
+        cx.run_until_parked();
+        if fixture == "pull-request-changes" {
+            reveal(&view, cx, 9);
+        }
+        let pane = cx
+            .debug_bounds(selector::PULL_REQUEST_OVERVIEW)
+            .expect("the pull request is drawn");
+        assert!(pane.size.width < gpui::px(290.), "{:?}", pane.size);
+        for button in buttons {
+            let bounds = cx
+                .debug_bounds(button)
+                .unwrap_or_else(|| panic!("{button} is not drawn"));
+            assert!(
+                bounds.left() >= pane.left() && bounds.right() <= pane.right(),
+                "{button} {bounds:?} leaves {pane:?}"
+            );
+        }
+    }
 }
 
 /// Scroll the open pull request's list so block `index` is at its top.
@@ -229,14 +347,8 @@ fn a_file_is_marked_as_viewed_and_folds(cx: &mut TestAppContext) {
     );
 }
 
-/// A detail's list opens from its button; what was picked goes out when it
-/// closes.
-#[gpui::test]
-fn labels_are_picked_from_a_list(cx: &mut TestAppContext) {
-    let (view, recorder, cx) = open(cx, panel("pull-request-open"));
-    click(cx, "pull-request-detail-labels");
-    let asked = recorder.options().remove(0);
-    assert_eq!(asked.field, WireDetailField::Labels);
+/// Two labels come for request `id`: "backend", which is set, and "bug".
+fn offer(view: &Entity<WorkspaceView>, cx: &mut VisualTestContext, id: u64) {
     let option = |id: &str, chosen| WireDetailOption {
         id: id.into(),
         name: id.into(),
@@ -250,10 +362,21 @@ fn labels_are_picked_from_a_list(cx: &mut TestAppContext) {
     };
     cx.update(|window, cx| {
         view.update(cx, |view, cx| {
-            view.pull_request_options(asked.id, Ok(options), window, cx);
+            view.pull_request_options(id, Ok(options), window, cx);
         });
     });
     cx.run_until_parked();
+}
+
+/// A detail's list opens from its button; what was picked goes out when it
+/// closes.
+#[gpui::test]
+fn labels_are_picked_from_a_list(cx: &mut TestAppContext) {
+    let (view, recorder, cx) = open(cx, panel("pull-request-open"));
+    click(cx, "pull-request-detail-labels");
+    let asked = recorder.options().remove(0);
+    assert_eq!(asked.field, WireDetailField::Labels);
+    offer(&view, cx, asked.id);
     // The search field has the cursor.
     cx.simulate_input("bug");
     cx.simulate_keystrokes("enter");

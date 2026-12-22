@@ -149,8 +149,13 @@ pub struct WirePullRequestOverview {
     pub labels: Vec<WireLabel>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub milestone: Option<String>,
-    /// The issues it closes when it merges.
+    /// The issues it closes when it merges, those its description names
+    /// before GitHub has linked them among them.
     pub closing_issues: Vec<WireIssueRef>,
+    /// The branch it must be based on before all of those are closed, when
+    /// that is not the one it is based on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closing_waits_for: Option<String>,
     /// Its description, in GitHub's Markdown.
     pub body: String,
     /// Its head commit's checks, rolled up; left out with no checks.
@@ -417,6 +422,10 @@ pub struct WirePullRequestChanges {
     pub files: Vec<WireFileDiff>,
     /// It may change more files than are listed.
     pub more: bool,
+    /// Those of them the user has marked as viewed, by path, when there are
+    /// more than the pull request itself lists; for those it lists, its
+    /// own `viewed` is newer.
+    pub viewed: Vec<String>,
     /// The last read failed, and why, for people; the rest is as read
     /// before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -490,6 +499,8 @@ pub struct WireReviewThread {
     /// What replying to it and resolving it name.
     pub id: String,
     pub path: String,
+    /// It is about the whole file, so it has no line.
+    pub on_file: bool,
     /// The last line it is on, in the file now; left out once that line is
     /// gone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -555,6 +566,7 @@ pub struct WireLabel {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct WireIssueRef {
     pub number: u64,
+    /// Empty while GitHub has not linked it.
     pub title: String,
     pub url: String,
 }

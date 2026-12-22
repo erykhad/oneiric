@@ -1,7 +1,8 @@
 //! Review threads, as the design canvas's board 8 draws them in the
 //! activity: a card with where it is and a way to its lines, the lines it
 //! is about, everything said in it, and its answer; and as board 13 draws
-//! them on their lines, without either. A resolved one is a line until it
+//! them on their lines, without either; under its file it has both. A
+//! resolved one is a line until it
 //! is unfolded.
 
 use gpui::prelude::FluentBuilder as _;
@@ -66,7 +67,7 @@ impl WorkspaceView {
 
     fn render_open_thread(&self, card: ThreadCard, cx: &mut Context<Self>) -> Div {
         let colors = cx.colors().clone();
-        let header = (!card.in_diff).then(|| thread_header(&card, cx));
+        let header = card.headed.then(|| thread_header(&card, cx));
         let excerpt = (!card.excerpt.is_empty()).then(|| excerpt(card.excerpt.clone(), cx));
         let comments: Vec<AnyElement> = card
             .comments
@@ -136,7 +137,10 @@ impl WorkspaceView {
             .children(excerpt)
             .children(comments)
             .children(more)
-            .child(div().px(px(10.)).py_2().children(foot))
+            .map(|card| match foot {
+                Some(foot) => card.child(div().px(px(10.)).py_2().child(foot)),
+                None => card.pb_2(),
+            })
     }
 
     /// A comment: who and when over what it says; the user's own, not yet

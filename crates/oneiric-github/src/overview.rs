@@ -2,17 +2,18 @@
 //! labels, description, checks and activity, read on demand for the one
 //! pull request open in the Pull requests panel (ADR 0022).
 //!
-//! One query, by number, costs one point (checked against GitHub when it
+//! One query, by number, costs two points (checked against GitHub when it
 //! was written). With the pull request come its repository's merge
 //! settings, which say how it may be merged, and its newest open pull
-//! requests, from which its stack is worked out ([`crate::Stack`]). Its activity is the newest [`ACTIVITY`] items of its
-//! timeline that the panel shows (comments, reviews, commits, review
+//! requests, from which its stack is worked out ([`crate::Stack`]). Its
+//! activity is the newest [`ACTIVITY`] items of its timeline that the panel shows (comments, reviews, commits, review
 //! requests and its merging, closing and reopening), oldest first;
 //! [`PullOverview::earlier_activity`] says whether older ones were left out.
 
 use serde::Deserialize;
 
 use crate::actions::{DiffSide, MergeMethod};
+use crate::closing::{Issue, closed_by, same_repo};
 use crate::diff::{DiffLine, last_lines};
 use crate::pulls::{Checks, PrState, QueryError, Review};
 use crate::remote::Repo;
@@ -56,6 +57,9 @@ pub struct PullOverview {
     /// them.
     pub comments: u64,
     pub base_branch: String,
+    /// The base branch's newest commit, unless it is gone. Not GitHub's
+    /// `baseRefOid`, which stays as it was when the head was last pushed.
+    pub base_oid: Option<String>,
     pub head_branch: String,
     /// The stack it sits in, while it is open and not alone.
     pub stack: Option<Stack>,
@@ -84,8 +88,14 @@ pub struct PullOverview {
     pub assignees: Vec<String>,
     pub labels: Vec<Label>,
     pub milestone: Option<String>,
-    /// The issues it closes when it merges.
+    /// The issues it closes when it merges: those GitHub links to it, and
+    /// while it is open those of its repository its description says it
+    /// closes, which GitHub links late, or not at all while it is based on
+    /// another branch than the default one.
     pub closing_issues: Vec<IssueRef>,
+    /// The branch it must be based on before some of those are linked, and
+    /// so closed, when that is not the one it is based on.
+    pub closing_waits_for: Option<String>,
     /// Its description, in GitHub's Markdown.
     pub body: String,
     /// Its head commit's checks, rolled up; `None` with no checks.
@@ -189,6 +199,8 @@ pub struct ReviewThread {
     /// GitHub's id, which replying to it and resolving it name.
     pub id: String,
     pub path: String,
+    /// It is about the whole file, so it has no line.
+    pub on_file: bool,
     /// The last line it is on, in the file now; `None` once that line is
     /// gone.
     pub line: Option<u32>,
@@ -255,6 +267,7 @@ pub struct Label {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IssueRef {
     pub number: u64,
+    /// Empty while GitHub has not linked it.
     pub title: String,
     pub url: String,
 }
@@ -354,13 +367,13 @@ fn query() -> String {
          nodes {{ number title baseRefName headRefName isCrossRepository }} }} \
          pullRequest(number: $number) {{ \
          number title url state isDraft createdAt author {{ login }} body totalCommentsCount \
-         additions deletions changedFiles baseRefName headRefName isCrossRepository headRefOid mergeable mergeStateStatus reviewDecision \
+         additions deletions changedFiles baseRefName baseRef {{ target {{ oid }} }} headRefName isCrossRepository headRefOid mergeable mergeStateStatus reviewDecision \
          autoMergeRequest {{ enabledAt }} viewerCanEnableAutoMerge \
          log: commits(last: {COMMITS}) {{ nodes {{ commit {{ ...line }} }} }} \
          files(first: {FILES}) {{ nodes {{ path additions deletions changeType viewerViewedState }} }} \
          viewerCanUpdate viewerDidAuthor \
          pending: reviews(states: PENDING, first: 1) {{ nodes {{ comments {{ totalCount }} }} }} \
-         reviewThreads(first: {THREADS}) {{ nodes {{ id isResolved path line startLine diffSide \
+         reviewThreads(first: {THREADS}) {{ nodes {{ id isResolved path subjectType line startLine diffSide \
          viewerCanReply viewerCanResolve viewerCanUnresolve resolvedBy {{ login }} \
          started: comments(first: 1) {{ nodes {{ diffHunk pullRequestReview {{ id }} }} }} \
          comments(first: {REPLIES}) {{ totalCount nodes {{ id author {{ login }} createdAt body state }} }} }} }} \
@@ -428,7 +441,7 @@ pub(crate) fn read(stdout: &str) -> Result<Option<PullOverview>, String> {
         let stack = node
             .as_open()
             .and_then(|ours| stack_of(&ours, &open, default_branch.as_deref()));
-        node.into_overview(stack, &rules)
+        node.into_overview(stack, &rules, default_branch.as_deref())
     }))
 }
 
@@ -539,6 +552,7 @@ struct Node {
     #[serde(default)]
     changed_files: u64,
     base_ref_name: String,
+    base_ref: Option<BaseRef>,
     head_ref_name: String,
     #[serde(default)]
     head_ref_oid: String,
@@ -566,6 +580,16 @@ struct Node {
     closing_issues_references: Option<Nodes<IssueNode>>,
     commits: Option<Commits>,
     timeline_items: Option<Timeline>,
+}
+
+#[derive(Deserialize)]
+struct BaseRef {
+    target: Option<Target>,
+}
+
+#[derive(Deserialize)]
+struct Target {
+    oid: String,
 }
 
 #[derive(Deserialize)]
@@ -643,6 +667,7 @@ struct ThreadNode {
     #[serde(default)]
     is_resolved: bool,
     path: String,
+    subject_type: Option<String>,
     line: Option<u32>,
     start_line: Option<u32>,
     #[serde(default)]
@@ -941,16 +966,24 @@ impl ThreadNode {
                 pending: comment.state == "PENDING",
             })
             .collect();
+        // GitHub puts one about the whole file on line 1.
+        let on_file = self.subject_type.as_deref() == Some("FILE");
+        let (start_line, line) = if on_file {
+            (None, None)
+        } else {
+            (self.start_line, self.line)
+        };
         // Every line it is on, up to a point.
-        let lines = match (self.start_line, self.line) {
+        let lines = match (start_line, line) {
             (Some(start), Some(end)) => end.saturating_sub(start) as usize + 1,
             _ => 1,
         };
         let thread = ReviewThread {
             id: self.id,
             path: self.path,
-            line: self.line,
-            start_line: self.start_line,
+            on_file,
+            line,
+            start_line,
             side: DiffSide::named(&self.diff_side),
             resolved: self.is_resolved,
             resolved_by: login(self.resolved_by),
@@ -1028,8 +1061,61 @@ impl Node {
         }
     }
 
-    fn into_overview(self, stack: Option<Stack>, rules: &MergeRules) -> PullOverview {
+    /// The issues it closes, and the branch it must be based on first for
+    /// all of them to be, if it is not.
+    fn closes(&mut self, default_branch: Option<&str>) -> (Vec<IssueRef>, Option<String>) {
+        let mut issues: Vec<IssueRef> = self
+            .closing_issues_references
+            .take()
+            .map(Nodes::into_iter)
+            .into_iter()
+            .flatten()
+            .map(|issue| IssueRef {
+                number: issue.number,
+                title: issue.title,
+                url: issue.url,
+            })
+            .collect();
+        let home = self
+            .url
+            .strip_suffix(&format!("/pull/{}", self.number))
+            .and_then(Repo::from_remote_url);
+        let (Some(home), "OPEN") = (home, self.state.as_str()) else {
+            return (issues, None);
+        };
+        let linked = issues.len();
+        for Issue { repo, number } in closed_by(&self.body, &home) {
+            // Another repository's is not known to be there at all.
+            let page = format!(
+                "https://github.com/{}/{}/issues/{number}",
+                home.owner, home.name
+            );
+            if same_repo(&repo, &home)
+                && !issues
+                    .iter()
+                    .any(|known| known.url.eq_ignore_ascii_case(&page))
+            {
+                issues.push(IssueRef {
+                    number,
+                    title: String::new(),
+                    url: page,
+                });
+            }
+        }
+        let waits = default_branch
+            .filter(|default| issues.len() > linked && *default != self.base_ref_name)
+            .map(str::to_owned);
+        (issues, waits)
+    }
+
+    fn into_overview(
+        mut self,
+        stack: Option<Stack>,
+        rules: &MergeRules,
+        default_branch: Option<&str>,
+    ) -> PullOverview {
         let state = pr_state(&self.state, self.is_draft);
+        let (closing_issues, closing_waits_for) = self.closes(default_branch);
         let merging = self.merging(state, stack.as_ref(), rules);
         let threads: Vec<(Option<String>, ReviewThread)> = self
             .review_threads
@@ -1142,6 +1228,10 @@ impl Node {
             commits,
             comments: self.total_comments_count.unwrap_or_default(),
             base_branch: self.base_ref_name,
+            base_oid: self
+                .base_ref
+                .and_then(|base| base.target)
+                .map(|target| target.oid),
             head_branch: self.head_ref_name,
             stack,
             merging,
@@ -1205,17 +1295,8 @@ impl Node {
                 })
                 .collect(),
             milestone: self.milestone.map(|milestone| milestone.title),
-            closing_issues: self
-                .closing_issues_references
-                .map(Nodes::into_iter)
-                .into_iter()
-                .flatten()
-                .map(|issue| IssueRef {
-                    number: issue.number,
-                    title: issue.title,
-                    url: issue.url,
-                })
-                .collect(),
+            closing_issues,
+            closing_waits_for,
             body: self.body,
             checks: checks_rollup,
             check_runs,
@@ -1633,6 +1714,7 @@ mod tests {
         );
         assert_eq!(pull.milestone.as_deref(), Some("Q1 hardening"));
         assert_eq!(pull.closing_issues[0].number, 12);
+        assert_eq!(pull.closing_waits_for, None, "GitHub links it");
         assert_eq!(pull.commits, 3);
         let states: Vec<(CheckState, Option<&str>)> = pull
             .check_runs
@@ -1656,6 +1738,47 @@ mod tests {
         assert!(
             matches!(&pull.activity[2], Activity::ReviewRequested { reviewer: Some(team), .. } if team == "backend")
         );
+    }
+
+    /// GitHub links an issue only once the pull request is based on the
+    /// default branch; until then its description says what it will close.
+    #[test]
+    fn an_issue_the_description_closes_shows_before_github_links_it() {
+        let closes = |change: &dyn Fn(&mut serde_json::Value)| {
+            let mut answer: serde_json::Value = serde_json::from_str(PEOPLE_AND_CHECKS).unwrap();
+            let pull = &mut answer["data"]["repository"]["pullRequest"];
+            pull["closingIssuesReferences"]["nodes"] = serde_json::json!([]);
+            pull["body"] = "Closes #12\n\nFixes a/b#3".into();
+            change(pull);
+            let pull = read(&answer.to_string()).unwrap().unwrap();
+            let issues: Vec<String> = pull.closing_issues.into_iter().map(|one| one.url).collect();
+            (issues, pull.closing_waits_for)
+        };
+        let page = "https://github.com/octo/app/issues/12".to_owned();
+        assert_eq!(
+            closes(&|_| {}),
+            (vec![page.clone()], Some("main".to_owned()))
+        );
+        assert_eq!(
+            closes(&|pull| pull["baseRefName"] = "main".into()),
+            (vec![page], None),
+            "soon"
+        );
+        assert_eq!(
+            closes(&|pull| pull["state"] = "MERGED".into()),
+            (Vec::new(), None)
+        );
+    }
+
+    /// GitHub says line 1 of a thread about a whole file.
+    #[test]
+    fn a_thread_about_a_file_is_on_no_line() {
+        let mut answer: serde_json::Value = serde_json::from_str(PEOPLE_AND_CHECKS).unwrap();
+        answer["data"]["repository"]["pullRequest"]["reviewThreads"]["nodes"][2]["subjectType"] =
+            "FILE".into();
+        let pull = read(&answer.to_string()).unwrap().unwrap();
+        assert!(pull.threads[2].on_file && pull.threads[2].line.is_none());
+        assert!(!pull.threads[1].on_file);
     }
 
     #[test]

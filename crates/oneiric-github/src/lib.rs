@@ -21,6 +21,7 @@
 mod actions;
 mod auth;
 mod changes;
+mod closing;
 mod details;
 mod diff;
 mod overview;

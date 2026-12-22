@@ -15,10 +15,11 @@ use gpui_component::dialog::DialogFooter;
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_component::tooltip::Tooltip;
 use gpui_component::{Icon, Sizable as _};
+use oneiric_protocol::pull_requests::WireReviewEvent;
 
 use super::super::{WorkspaceView, changes};
 use super::threads::{DIFF_LEFT, DIFF_RIGHT, line_colors};
-use super::{COMMENT_ICON, LEFT};
+use super::{CHECK_ICON, COMMENT_ICON, LEFT};
 use crate::components::{Checkbox, MenuTrigger, SplitButton, TriggerFace};
 use crate::elements::{Accessible as _, Tag, selector};
 use crate::theme::{ActiveColors as _, Color, IconSize, Radius, StyledTypography as _, TextSize};
@@ -128,6 +129,7 @@ pub(super) fn diff_file(row: DiffFileRow, cx: &mut Context<WorkspaceView>) -> An
             CheckState::Unchecked
         },
     )
+    .filled()
     .on_click(cx.listener(move |this, _, _window, cx| {
         let request = this.model.pull_request_panel_mut().toggle_viewed(index);
         this.act_on_pull_request(request, cx);
@@ -201,8 +203,10 @@ pub(super) fn diff_line(line: DiffLineRow, cx: &mut Context<WorkspaceView>) -> A
         .items_center()
         .justify_center()
         .bg(colors.accent)
-        .invisible()
-        .group_hover(group.clone(), |style| style.visible())
+        .when(!line.starts_selection, |add| {
+            add.invisible()
+                .group_hover(group.clone(), |style| style.visible())
+        })
         .child(
             svg()
                 .path(PLUS_ICON)
@@ -311,16 +315,26 @@ pub(super) fn diff_line(line: DiffLineRow, cx: &mut Context<WorkspaceView>) -> A
 }
 
 /// That a review is started, with a way out of it.
-pub(super) fn review_banner(text: String, cx: &mut Context<WorkspaceView>) -> AnyElement {
+pub(super) fn review_banner(
+    text: String,
+    busy: bool,
+    cx: &mut Context<WorkspaceView>,
+) -> AnyElement {
     let colors = cx.colors().clone();
     let accent = colors.accent;
     let discard = div()
         .id(selector::PULL_REQUEST_REVIEW_DISCARD)
         .flex_none()
-        .text_color(colors.color(Color::Muted))
-        .cursor_pointer()
-        .hover(move |style| style.text_color(colors.text))
-        .on_click(cx.listener(|this, _, window, cx| this.ask_to_discard_review(window, cx)))
+        .map(|discard| {
+            if busy {
+                return discard.text_color(colors.color(Color::Disabled));
+            }
+            discard
+                .text_color(colors.color(Color::Muted))
+                .cursor_pointer()
+                .hover(move |style| style.text_color(colors.text))
+                .on_click(cx.listener(|this, _, window, cx| this.ask_to_discard_review(window, cx)))
+        })
         .child("Discard")
         .tagged(Tag::new(
             selector::PULL_REQUEST_REVIEW_DISCARD,
@@ -441,6 +455,10 @@ impl WorkspaceView {
             SplitButton::new(tag, menu)
         }
         .fill(tone)
+        .when(
+            step == ReviewStep::Submit(WireReviewEvent::Approve),
+            |button| button.icon(Icon::empty().path(CHECK_ICON)),
+        )
         .disabled(bar.busy)
         .on_click(cx.listener(move |this, _, _window, cx| this.review_pull_request(step, cx)));
         let viewed = bar.viewed.map(|(said, (viewed, of))| {
@@ -509,6 +527,8 @@ impl WorkspaceView {
                 div()
                     .min_h(px(26.))
                     .flex()
+                    // In the narrowest panel the button goes under the rest.
+                    .flex_wrap()
                     .items_center()
                     .gap_2()
                     .children(viewed)

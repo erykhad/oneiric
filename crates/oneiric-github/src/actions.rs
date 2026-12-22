@@ -404,6 +404,16 @@ pub(crate) async fn graphql(
     said(gh.run_with_input(args.into(), input.to_string()).await)
 }
 
+/// Delete what is at `path` of the REST API, `body` saying which of it.
+pub(crate) async fn delete(
+    gh: &dyn Gh,
+    path: String,
+    body: serde_json::Value,
+) -> Result<(), String> {
+    let args = ["api", "--method", "DELETE", &path, "--input", "-"].map(str::to_owned);
+    said(gh.run_with_input(args.into(), body.to_string()).await)
+}
+
 /// Text as GitHub's page would show it: its line ends and last blank lines
 /// may change on the way.
 fn plain(text: &str) -> String {
@@ -556,7 +566,7 @@ pub(crate) mod tests {
                 .collect()
         }
 
-        fn calls(&self) -> Vec<(String, String)> {
+        pub(crate) fn calls(&self) -> Vec<(String, String)> {
             self.calls.lock().unwrap().clone()
         }
 

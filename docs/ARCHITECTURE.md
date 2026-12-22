@@ -1033,16 +1033,18 @@ connection that shows it, not by the monitor:
 - **Reads.** At once, every minute, on `refresh_pull_requests` and after
   an action: the thread's branches, then
   `oneiric_github::thread_pull_requests`, then, with a number,
-  `pull_request_overview` (one point each), which also works out its
+  `pull_request_overview` (one point, and two), which also works out its
   stack and whether it can be merged. A failed read keeps what came
   before, with the reason.
 - **Diffs.** With `changes` in `watch_pull_requests` (the Changes tab
   shows), also `pull_request_changes`, from the REST API: once, and again
-  when the commits change or on `refresh_pull_requests`.
+  when its commits or its base branch's change or on
+  `refresh_pull_requests`.
 - **Acting.** `act_on_pull_request { request_id, thread_id, repository,
   number, action }` comments on it, edits it, reviews it, closes it, merges
   it or turns auto-merge on or off, through `gh` in a task that outlives the
-  connection. Replied to as a command is; not logged.
+  connection (files marked as viewed one after another, in order). Replied
+  to as a command is; not logged.
   `read_pull_request_options` answers with what one of its details can be
   set to.
 - **Wire.** `pull_requests { thread_id, list }` and `pull_request

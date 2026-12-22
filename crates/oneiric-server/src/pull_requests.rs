@@ -12,8 +12,8 @@
 //! once, every [`crate::GithubServices::interval`] after, and at once when
 //! the client refreshes or has acted on one. Opening another pull request
 //! reads only it. Its diffs are read only for a client that asks for them,
-//! and again only when its commits change or the client refreshes. While
-//! GitHub works out whether the open one merges, it
+//! and again only when its commits or its base branch's change or the
+//! client refreshes. While GitHub works out whether the open one merges, it
 //! is read again sooner, a few times. A failed read keeps what was read
 //! before, with the reason. After an action, a read begun before it is not
 //! sent on: it may show the pull request as it was. Dropping the follower
@@ -93,7 +93,8 @@ pub(crate) struct Following {
     open: watch::Sender<Open>,
     refresh: Arc<Notify>,
     /// The client asked for everything again: the diffs too, though the
-    /// commits are the same.
+    /// commits are the same. It stays so until they are read, which they
+    /// are only while its Changes tab shows.
     all: Arc<AtomicBool>,
     /// How many times what is read was made out of date by an action.
     round: Arc<AtomicU64>,
@@ -215,7 +216,7 @@ async fn run(
     };
     let mut branches: Option<ThreadBranches> = None;
     // The pull request last read, and what was read of it.
-    let mut view: Option<(u64, WirePullRequestView)> = None;
+    let mut view: Option<Shown> = None;
     let mut read_list = true;
     // Whether to read the open pull request again, though it is the same.
     let mut read_view = true;
@@ -228,7 +229,6 @@ async fn run(
     let mut rechecks = Rechecks::default();
     loop {
         let round = asked.round.load(Ordering::SeqCst);
-        let all = asked.all.swap(false, Ordering::SeqCst);
         if read_list {
             next = Instant::now() + services.interval;
             match branches_of(&engine, thread_id).await {
@@ -255,17 +255,22 @@ async fn run(
         if let Some(number) = open.number
             && (read_view || open.opening != last.opening)
         {
-            let mut shown = match view.take() {
-                Some((was, shown)) if was == number => shown,
+            let mut now = match view.take() {
+                Some(was) if was.number == number => was,
                 _ => {
                     rechecks = Rechecks::default();
-                    WirePullRequestView {
-                        pull_request: None,
-                        read_at_ms: None,
-                        problem: None,
+                    Shown {
+                        number,
+                        view: WirePullRequestView {
+                            pull_request: None,
+                            read_at_ms: None,
+                            problem: None,
+                        },
+                        base_oid: None,
                     }
                 }
             };
+            let shown = &mut now.view;
             match &branches {
                 None => {
                     shown.pull_request = None;
@@ -281,6 +286,7 @@ async fn run(
                     {
                         Ok(Some(pull)) => {
                             shown.pull_request = Some(overview(repo, &pull));
+                            now.base_oid.clone_from(&pull.base_oid);
                             shown.problem = None;
                             shown.read_at_ms = Some((services.now_ms)());
                         }
@@ -307,19 +313,21 @@ async fn run(
             if out.send(Read { round, message }).is_err() {
                 return;
             }
-            view = Some((number, shown));
+            view = Some(now);
         }
         if open.changes
             && let Some(ThreadBranches { repo, .. }) = &branches
-            && let Some((number, shown)) = &view
-            && open.number == Some(*number)
-            && let Some(pull) = &shown.pull_request
+            && let Some(shown) = &view
+            && open.number == Some(shown.number)
+            && let Some(pull) = &shown.view.pull_request
         {
+            let all = asked.all.swap(false, Ordering::SeqCst);
             let of = DiffsOf {
                 repo: repo.clone(),
-                number: *number,
+                number: shown.number,
                 head_oid: pull.merging.head_oid.clone(),
                 base: pull.base_branch.clone(),
+                base_oid: shown.base_oid.clone(),
             };
             let (changes, fresh) = match diffs.take() {
                 Some((was, changes)) if was == of && changes.problem.is_none() && !all => {
@@ -335,7 +343,7 @@ async fn run(
             if fresh || open != last {
                 let message = ServerMessage::PullRequestChanges {
                     thread_id: wire_thread,
-                    number: *number,
+                    number: shown.number,
                     changes: Box::new(changes.clone()),
                 };
                 if out.send(Read { round, message }).is_err() {
@@ -345,7 +353,7 @@ async fn run(
             diffs = Some((of, changes));
         }
         last = open;
-        let recheck = rechecks.due(view.as_ref().is_some_and(|(_, view)| is_checking(view)));
+        let recheck = rechecks.due(view.as_ref().is_some_and(|shown| is_checking(&shown.view)));
         tokio::select! {
             () = tokio::time::sleep_until(next) => (read_list, read_view) = (true, true),
             () = tokio::time::sleep(services.interval / RECHECK_SHARE), if recheck => {
@@ -362,14 +370,23 @@ async fn run(
     }
 }
 
+/// The pull request a follower last read.
+struct Shown {
+    number: u64,
+    view: WirePullRequestView,
+    /// Its base branch's newest commit.
+    base_oid: Option<String>,
+}
+
 /// What a pull request's diffs were read of: they are the same while all
-/// of it is.
+/// of it is. A push to the branch it is based on changes them too.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct DiffsOf {
     repo: Repo,
     number: u64,
     head_oid: String,
     base: String,
+    base_oid: Option<String>,
 }
 
 /// Read the diffs of `of`; a failed read keeps `kept`, those read before,
@@ -386,6 +403,7 @@ async fn read_diffs(
             head_oid: of.head_oid.clone(),
             files: changes.files.into_iter().map(file_diff).collect(),
             more: changes.more,
+            viewed: changes.viewed,
             problem: None,
         },
         Err(err) => {
@@ -396,6 +414,7 @@ async fn read_diffs(
                     head_oid: of.head_oid.clone(),
                     files: Vec::new(),
                     more: false,
+                    viewed: Vec::new(),
                     problem: None,
                 })
             }
@@ -502,16 +521,67 @@ pub(crate) struct Act {
     pub(crate) action: WirePullRequestAction,
 }
 
+/// Where a connection's actions reply to, each with whether what the client
+/// follows is to be read again for it.
+pub(crate) type Done = mpsc::UnboundedSender<(ServerMessage, bool)>;
+
+/// Do what `act` says as `request_id`, and reply to `done`, in a task of
+/// its own that is not tied to the connection: a merge GitHub is making is
+/// not cut off because the window closed.
+pub(crate) fn act_apart(
+    feed: GithubFeed,
+    engine: EngineHandle,
+    request_id: u64,
+    what: Act,
+    done: Done,
+) {
+    tokio::spawn(async move {
+        let reread = !what.is_mark();
+        let reply = always_replying(request_id, act(feed, engine, request_id, what)).await;
+        let _ = done.send((reply, reread));
+    });
+}
+
+/// Do what is sent here one after another, as [`act_apart`] does each:
+/// marking a file as viewed and taking the mark back must reach GitHub in
+/// that order. What was sent is done after the sender is dropped, too.
+pub(crate) fn act_in_order(
+    feed: GithubFeed,
+    engine: EngineHandle,
+    done: Done,
+) -> mpsc::UnboundedSender<(u64, Act)> {
+    let (sender, mut asked) = mpsc::unbounded_channel::<(u64, Act)>();
+    tokio::spawn(async move {
+        while let Some((request_id, what)) = asked.recv().await {
+            let reread = !what.is_mark();
+            let acting = act(feed.clone(), engine.clone(), request_id, what);
+            let reply = always_replying(request_id, acting).await;
+            let _ = done.send((reply, reread));
+        }
+    });
+    sender
+}
+
+/// What `work` replies to `request_id`, or that it failed if it panicked: a
+/// client waits for every reply.
+pub(crate) async fn always_replying(
+    request_id: u64,
+    work: impl Future<Output = ServerMessage> + Send + 'static,
+) -> ServerMessage {
+    tokio::spawn(work).await.unwrap_or_else(|err| {
+        tracing::error!(%err, "what was asked of a pull request did not finish");
+        ServerMessage::Failed {
+            request_id,
+            reason: "it did not finish".into(),
+        }
+    })
+}
+
 /// Do what `act` says, and return the reply to `request_id`. Refused when
 /// the thread's branches are not pushed to the repository it names: its
 /// folder has moved to another since the client read the pull request,
 /// where the number is somebody else's.
-pub(crate) async fn act(
-    feed: GithubFeed,
-    engine: EngineHandle,
-    request_id: u64,
-    act: Act,
-) -> ServerMessage {
+async fn act(feed: GithubFeed, engine: EngineHandle, request_id: u64, act: Act) -> ServerMessage {
     let Act {
         thread_id,
         repository: named,
@@ -591,10 +661,12 @@ async fn named_repository(
     }
 }
 
-/// Whether `action` changes what a follower reads: a file marked as viewed
-/// shows at once in the client that marked it, and is marked often.
-pub(crate) fn rereads(action: &WirePullRequestAction) -> bool {
-    !matches!(action, WirePullRequestAction::MarkViewed { .. })
+impl Act {
+    /// It marks a file as viewed, or not. Marks are made often, and show at
+    /// once in the client that makes them, so nothing is read again for one.
+    pub(crate) fn is_mark(&self) -> bool {
+        matches!(self.action, WirePullRequestAction::MarkViewed { .. })
+    }
 }
 
 /// Read what detail `field` of a pull request can be set to, and return
@@ -835,6 +907,7 @@ fn thread(thread: &ReviewThread) -> WireReviewThread {
     WireReviewThread {
         id: thread.id.clone(),
         path: thread.path.clone(),
+        on_file: thread.on_file,
         line: thread.line,
         start_line: thread.start_line,
         side: match thread.side {
@@ -1015,6 +1088,7 @@ fn overview(repo: &Repo, pull: &PullOverview) -> WirePullRequestOverview {
                 url: issue.url.clone(),
             })
             .collect(),
+        closing_waits_for: pull.closing_waits_for.clone(),
         body: pull.body.clone(),
         checks: pull.checks.map(checks),
         check_runs: pull.check_runs.iter().map(check).collect(),
@@ -1039,5 +1113,11 @@ mod tests {
         assert_eq!(due, [true, true, true, false, false]);
         assert!(!rechecks.due(false));
         assert!(rechecks.due(true));
+    }
+
+    #[tokio::test]
+    async fn work_that_panics_still_replies() {
+        let reply = always_replying(7, async { panic!("on purpose") }).await;
+        assert!(matches!(reply, ServerMessage::Failed { request_id: 7, .. }));
     }
 }

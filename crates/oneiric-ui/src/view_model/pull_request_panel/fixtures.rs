@@ -137,6 +137,7 @@ pub fn fixture_open(thread: ThreadId, now: u64) -> PullRequestPanel {
         |id: &str, path: &str, excerpt: Vec<WireDiffLine>, comments| WireReviewThread {
             id: id.into(),
             path: path.into(),
+            on_file: false,
             line: excerpt.last().and_then(|line| line.new),
             start_line: None,
             side: WireDiffSide::New,
@@ -286,6 +287,7 @@ pub fn fixture_open(thread: ThreadId, now: u64) -> PullRequestPanel {
                     title: "Limit exports".into(),
                     url: "https://github.com/acme/web/issues/12".into(),
                 }],
+                closing_waits_for: None,
                 body: "## Summary\n\n- Redis-backed limiter, 10 requests per minute per org\n- 429 with `Retry-After` in seconds\n- Builds on the Redis client from #29\n\n## Testing\n\n`pnpm vitest rateLimit` · 6 passed".into(),
                 checks: Some(WireChecks::Failing),
                 check_runs: vec![
@@ -482,14 +484,15 @@ pub fn fixture_changes(thread: ThreadId, now: u64) -> PullRequestPanel {
             head_oid: "8d2b771e0c0f4b1f9b3c1c0d5a7e6f4b2a190817".into(),
             files,
             more: false,
+            viewed: Vec::new(),
             problem: None,
         },
     );
     panel
 }
 
-/// The same with a review of somebody else's pull request started, a
-/// comment of the user's waiting in it and another being written.
+/// The same with a review of somebody else's pull request started, and a
+/// comment of the user's waiting in it.
 pub fn fixture_reviewing(thread: ThreadId, now: u64) -> PullRequestPanel {
     let mut panel = fixture_changes(thread, now);
     if let Some((number, mut view)) = panel.view.clone()

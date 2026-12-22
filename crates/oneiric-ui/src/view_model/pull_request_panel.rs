@@ -223,6 +223,8 @@ pub enum OverviewItem {
         label: &'static str,
         values: Vec<Chip>,
         edit: Option<&'static str>,
+        /// It cannot be changed just now.
+        locked: bool,
     },
     /// Markdown, rendered as the conversation renders it.
     Markdown {
@@ -241,8 +243,12 @@ pub enum OverviewItem {
     /// Where text is being written.
     Editor(EditorBox),
     Commit(CommitRow),
-    /// That the user is reviewing it, and with how much.
-    ReviewBanner(String),
+    /// That the user is reviewing it, and with how much. While something is
+    /// being done to the pull request (`busy`) it cannot be discarded.
+    ReviewBanner {
+        text: String,
+        busy: bool,
+    },
     /// The Changes tab's "Files", how many, and whether they are listed.
     Files {
         count: u64,
@@ -355,8 +361,10 @@ pub struct ThreadCard {
     pub id: String,
     /// "export.ts:21".
     pub place: String,
-    /// It is drawn on its lines, which it need not show again.
+    /// It is in the Changes tab: on its lines, or under its file.
     pub in_diff: bool,
+    /// It says where it is: not on its lines, which say so.
+    pub headed: bool,
     pub excerpt: Vec<ExcerptLine>,
     pub comments: Vec<ThreadCommentRow>,
     /// "3 more on GitHub".
@@ -365,7 +373,7 @@ pub struct ThreadCard {
     pub resolved: Option<String>,
     /// A resolved one is unfolded; others always are.
     pub open: bool,
-    /// Its lines can be shown in the Changes tab: they are still there.
+    /// The Changes tab has it too, on its lines or under its file.
     pub in_changes: bool,
     pub can_reply: bool,
     pub can_resolve: bool,
@@ -373,6 +381,16 @@ pub struct ThreadCard {
     pub reply: Option<EditorBox>,
     /// Something is being done to the pull request.
     pub busy: bool,
+}
+
+/// Where a thread's card is drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CardIn {
+    Activity,
+    /// The Changes tab, under the line it is on.
+    Lines,
+    /// The Changes tab, under its file: none of the lines there is its.
+    File,
 }
 
 /// A line of the diff a thread is on.
@@ -535,6 +553,8 @@ pub struct PullRequestPanel {
     reveal: Option<String>,
     editing: Option<EditTarget>,
     picker: Option<Picker>,
+    /// The user asked for it to be read again, and it has not come.
+    refreshing: bool,
     /// The signed-in GitHub login, to say "you".
     login: Option<String>,
     acts: Acts,
@@ -578,6 +598,8 @@ impl PullRequestPanel {
     pub fn set_list(&mut self, thread_id: ThreadId, list: WirePullRequestList) {
         if self.thread_id == Some(thread_id) {
             self.list = Some(list);
+            // The open one is read after the list.
+            self.refreshing &= self.open.is_some();
         }
     }
 
@@ -594,7 +616,9 @@ impl PullRequestPanel {
         if let Some(pull) = &view.pull_request {
             // One read may have begun before GitHub took a mark.
             self.acts.viewed.retain(|(of, path), mark| {
-                if *of != key || mark.reads == 0 {
+                // It says nothing of files past those it lists.
+                let listed = pull.files.iter().any(|file| file.path == *path);
+                if *of != key || mark.reads == 0 || !listed {
                     return true;
                 }
                 mark.reads += 1;
@@ -603,7 +627,18 @@ impl PullRequestPanel {
         }
         if self.thread_id == Some(thread_id) && self.open == Some(number) {
             self.view = Some((number, view));
+            self.refreshing = false;
         }
+    }
+
+    /// The user asked for what is shown to be read again.
+    pub fn refresh(&mut self) {
+        self.refreshing = self.thread_id.is_some();
+    }
+
+    /// It is being read again because the user asked.
+    pub fn is_refreshing(&self) -> bool {
+        self.refreshing
     }
 
     /// Open pull request `number`.
@@ -629,6 +664,7 @@ impl PullRequestPanel {
         self.reveal = None;
         self.editing = None;
         self.picker = None;
+        self.refreshing = false;
     }
 
     pub fn opened(&self) -> Option<u64> {
@@ -914,7 +950,9 @@ impl PullRequestPanel {
                 pull.threads
                     .iter()
                     .filter(|thread| threads.contains(&thread.id))
-                    .map(|thread| OverviewItem::Thread(self.thread_card(thread, false, now))),
+                    .map(|thread| {
+                        OverviewItem::Thread(self.thread_card(thread, CardIn::Activity, now))
+                    }),
             );
         }
         items.push(OverviewItem::Gap);
@@ -954,24 +992,28 @@ impl PullRequestPanel {
             .collect();
         let or_none = |values: Vec<Chip>| if values.is_empty() { none() } else { values };
         let triage = |label| pull.can_triage.then_some(label);
+        let locked = |field| self.is_locked(field);
         let mut items = vec![
             OverviewItem::Detail {
                 field: WireDetailField::Reviewers,
                 label: "Reviewers",
                 values: or_none(reviewers),
                 edit: triage("Request review").filter(|_| is_open(pull)),
+                locked: locked(WireDetailField::Reviewers),
             },
             OverviewItem::Detail {
                 field: WireDetailField::Assignees,
                 label: "Assignees",
                 values: or_none(assignees),
                 edit: triage("Assign"),
+                locked: locked(WireDetailField::Assignees),
             },
             OverviewItem::Detail {
                 field: WireDetailField::Labels,
                 label: "Labels",
                 values: or_none(labels),
                 edit: triage("Change labels"),
+                locked: locked(WireDetailField::Labels),
             },
         ];
         let milestone: Vec<Chip> = pull
@@ -988,19 +1030,25 @@ impl PullRequestPanel {
                 label: "Milestone",
                 values: or_none(milestone),
                 edit: triage("Set the milestone"),
+                locked: locked(WireDetailField::Milestone),
             });
         }
         let mut issues: Vec<Chip> = pull
             .closing_issues
             .iter()
             .map(|issue| Chip {
-                text: format!("#{} {}", issue.number, issue.title),
+                text: format!("#{} {}", issue.number, issue.title)
+                    .trim_end()
+                    .to_owned(),
                 kind: ChipKind::Text,
             })
             .collect();
         if !issues.is_empty() && is_open(pull) {
             issues.push(Chip {
-                text: "closes on merge".to_owned(),
+                text: match &pull.closing_waits_for {
+                    Some(branch) => format!("closes once based on {branch}"),
+                    None => "closes on merge".to_owned(),
+                },
                 kind: ChipKind::Aside,
             });
         }
@@ -1016,6 +1064,7 @@ impl PullRequestPanel {
                 },
                 values: or_none(issues),
                 edit: link.then_some("Link an issue"),
+                locked: locked(WireDetailField::Issues),
             });
         }
         items
@@ -1237,7 +1286,7 @@ impl PullRequestPanel {
         rows
     }
 
-    fn thread_card(&self, thread: &WireReviewThread, in_diff: bool, now: u64) -> ThreadCard {
+    fn thread_card(&self, thread: &WireReviewThread, at: CardIn, now: u64) -> ThreadCard {
         let file = thread
             .path
             .rsplit_once('/')
@@ -1248,10 +1297,12 @@ impl PullRequestPanel {
             place: match (thread.start_line, thread.line) {
                 (Some(start), Some(line)) if start != line => format!("{file}:{start}–{line}"),
                 (_, Some(line)) => format!("{file}:{line}"),
+                (_, None) if thread.on_file => format!("{file} · whole file"),
                 (_, None) => format!("{file} · outdated"),
             },
-            in_diff,
-            excerpt: if in_diff {
+            in_diff: at != CardIn::Activity,
+            headed: at != CardIn::Lines,
+            excerpt: if at == CardIn::Lines {
                 Vec::new()
             } else {
                 thread
@@ -1284,7 +1335,7 @@ impl PullRequestPanel {
                 None => "Resolved".to_owned(),
             }),
             open: !thread.resolved || self.resolved_open.contains(&thread.id),
-            in_changes: !in_diff && thread.line.is_some(),
+            in_changes: at == CardIn::Activity && changes::is_listed(thread),
             // Only the user sees one not submitted: there is nobody to answer.
             can_reply: thread.can_reply && submitted,
             can_resolve: thread.can_resolve && submitted,
@@ -2203,6 +2254,47 @@ mod tests {
             pull.can_triage = false;
         });
         assert!(editable(&reader).is_empty());
+    }
+
+    /// GitHub closes an issue only from the default branch, so what a
+    /// stacked pull request names waits; not linked yet, it has no title.
+    #[test]
+    fn an_issue_says_when_it_closes() {
+        let panel = fixture_with(THREAD, NOW, |pull| {
+            pull.closing_issues[0].title.clear();
+            pull.closing_waits_for = Some("main".into());
+        });
+        let issue = panel.overview(NOW).into_iter().find_map(|item| match item {
+            OverviewItem::Detail {
+                field: WireDetailField::Issues,
+                values,
+                ..
+            } => Some(values),
+            _ => None,
+        });
+        let said: Vec<String> = issue.unwrap().into_iter().map(|chip| chip.text).collect();
+        assert_eq!(said, ["#12", "closes once based on main"]);
+    }
+
+    /// The button turns until what the user asked for has come: the list,
+    /// then the pull request open.
+    #[test]
+    fn a_refresh_lasts_until_what_is_shown_was_read() {
+        let mut panel = fixture_open(THREAD, NOW);
+        assert!(!panel.is_refreshing());
+        panel.refresh();
+        let (list, view) = (panel.list.clone().unwrap(), panel.view.clone().unwrap().1);
+        panel.set_list(THREAD, list.clone());
+        assert!(panel.is_refreshing());
+        panel.set_view(THREAD, 31, view);
+        assert!(!panel.is_refreshing());
+        panel.back();
+        panel.refresh();
+        panel.set_list(THREAD, list);
+        assert!(!panel.is_refreshing());
+        panel.show(None);
+        panel.refresh();
+        assert!(!panel.is_refreshing(), "nothing is read without a thread");
     }
 
     #[test]

@@ -312,8 +312,10 @@ struct Connection {
     /// Replies to what the client did to pull requests, each from a task
     /// of its own that outlives the connection, and whether to read them
     /// again for it.
-    pull_request_done: mpsc::UnboundedSender<(ServerMessage, bool)>,
+    pull_request_done: pull_requests::Done,
     pull_request_dones: mpsc::UnboundedReceiver<(ServerMessage, bool)>,
+    /// Files being marked as viewed, or not, once any was: in order.
+    pull_request_marks: Option<mpsc::UnboundedSender<(u64, pull_requests::Act)>>,
     streaming_feed: StreamingFeed,
     /// The thread whose transcript the client follows, if any.
     transcript: Option<Following>,
@@ -405,6 +407,7 @@ impl Connection {
             pull_requests_reads,
             pull_request_done,
             pull_request_dones,
+            pull_request_marks: None,
             streaming_feed: shared.streaming,
             transcript: None,
             subagent: None,
@@ -648,31 +651,22 @@ impl Connection {
                 number,
                 action,
             }) => {
-                let reread = pull_requests::rereads(&action);
-                let acting = pull_requests::act(
-                    self.github_feed.clone(),
-                    self.engine.clone(),
-                    request_id,
-                    pull_requests::Act {
-                        thread_id: wire::thread_from_wire(thread_id),
-                        repository,
-                        number,
-                        action,
-                    },
-                );
+                let act = pull_requests::Act {
+                    thread_id: wire::thread_from_wire(thread_id),
+                    repository,
+                    number,
+                    action,
+                };
+                let (feed, engine) = (self.github_feed.clone(), self.engine.clone());
                 let done = self.pull_request_done.clone();
-                // Not tied to the connection: a merge GitHub is making is
-                // not cut off because the window closed.
-                tokio::spawn(async move {
-                    let reply = tokio::spawn(acting).await.unwrap_or_else(|err| {
-                        tracing::error!(%err, "acting on a pull request did not finish");
-                        ServerMessage::Failed {
-                            request_id,
-                            reason: "it did not finish".into(),
-                        }
-                    });
-                    let _ = done.send((reply, reread));
-                });
+                if act.is_mark() {
+                    let marks = self
+                        .pull_request_marks
+                        .get_or_insert_with(|| pull_requests::act_in_order(feed, engine, done));
+                    let _ = marks.send((request_id, act));
+                } else {
+                    pull_requests::act_apart(feed, engine, request_id, act, done);
+                }
                 Ok(())
             }
             Ok(ClientMessage::ReadPullRequestOptions {
@@ -682,7 +676,7 @@ impl Connection {
                 number,
                 field,
             }) => {
-                self.reads.spawn(pull_requests::options(
+                let options = pull_requests::options(
                     self.github_feed.clone(),
                     self.engine.clone(),
                     request_id,
@@ -690,7 +684,9 @@ impl Connection {
                     repository,
                     number,
                     field,
-                ));
+                );
+                self.reads
+                    .spawn(pull_requests::always_replying(request_id, options));
                 Ok(())
             }
             Ok(ClientMessage::WatchPullRequests {

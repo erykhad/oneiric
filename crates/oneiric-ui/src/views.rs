@@ -656,7 +656,20 @@ impl WorkspaceView {
             },
             subagent_rows: Vec::new(),
             subagent_shown: None,
-            pull_request_list: ListState::new(0, ListAlignment::Top, px(400.)),
+            pull_request_list: {
+                let list = ListState::new(0, ListAlignment::Top, px(400.));
+                let view = cx.entity().downgrade();
+                list.set_scroll_handler(move |event, _window, cx| {
+                    let (view, end) = (view.clone(), event.visible_range.end);
+                    // The list is still scrolling while it tells.
+                    cx.defer(move |cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            this.close_scrolled_detail_picker(end, cx);
+                        });
+                    });
+                });
+                list
+            },
             pull_request_rows: Vec::new(),
             pull_request_shown: None,
             pull_request_drawn: None,
@@ -829,8 +842,9 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.model.pull_request_panel_mut().set_options(id, options);
-        if let Some(picker) = &self.pull_request_picker {
+        // An answer for a list closed since says nothing of the one open.
+        let open = self.model.pull_request_panel_mut().set_options(id, options);
+        if let Some(picker) = self.pull_request_picker.as_ref().filter(|_| open) {
             picker.update(cx, |picker, cx| picker.set_loading(false, window, cx));
         }
         cx.notify();

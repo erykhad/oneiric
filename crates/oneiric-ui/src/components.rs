@@ -1763,12 +1763,16 @@ pub struct Checkbox {
     tag: Tag,
     state: CheckState,
     disabled: bool,
+    filled: bool,
     on_click: Option<ClickHandler>,
 }
 
 /// The square a [`Checkbox`] takes, and its box.
 const CHECKBOX_AREA: Pixels = px(20.);
 const CHECKBOX_BOX: Pixels = px(16.);
+/// A filled one's box, and its corners and mark, as the canvas draws the
+/// mark of a viewed file.
+const CHECKBOX_FILLED: Pixels = px(14.);
 const CHECK_ICON: &str = "icons/check.svg";
 const DASH_ICON: &str = "icons/minus.svg";
 
@@ -1778,6 +1782,7 @@ impl Checkbox {
             tag,
             state,
             disabled: false,
+            filled: false,
             on_click: None,
         }
     }
@@ -1785,6 +1790,13 @@ impl Checkbox {
     /// Dimmed, taking no clicks.
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
+        self
+    }
+
+    /// Smaller, and filled in the accent while it is checked, for a mark
+    /// rather than a choice: a viewed file's.
+    pub fn filled(mut self) -> Self {
+        self.filled = true;
         self
     }
 
@@ -1807,6 +1819,8 @@ impl RenderOnce for Checkbox {
             CheckState::Unchecked => None,
         };
         let handler = self.on_click.filter(|_| !disabled);
+        let filled = self.filled;
+        let marked = filled && mark.is_some();
         div()
             .id(ElementId::Name(self.tag.selector.clone()))
             .flex_none()
@@ -1823,24 +1837,43 @@ impl RenderOnce for Checkbox {
             })
             .child(
                 div()
-                    .size(CHECKBOX_BOX)
+                    .size(if filled {
+                        CHECKBOX_FILLED
+                    } else {
+                        CHECKBOX_BOX
+                    })
                     .flex()
                     .items_center()
                     .justify_center()
-                    .rounded(px(2.))
+                    .rounded(px(if filled { 3. } else { 2. }))
                     .border_1()
-                    .border_color(if disabled {
+                    .border_color(if marked {
+                        colors.accent
+                    } else if disabled {
                         colors.border_variant
                     } else {
                         colors.border_strong
                     })
-                    .bg(colors.element_background)
-                    .text_color(if disabled {
+                    .bg(if marked {
+                        colors.accent
+                    } else {
+                        colors.element_background
+                    })
+                    .text_color(if marked {
+                        colors.window_background
+                    } else if disabled {
                         colors.color(Color::Disabled)
                     } else {
                         colors.text
                     })
-                    .children(mark.map(|path| Icon::empty().path(path).size(IconSize::Small.px()))),
+                    .children(mark.map(|path| {
+                        let size = if filled {
+                            IconSize::XSmall
+                        } else {
+                            IconSize::Small
+                        };
+                        Icon::empty().path(path).size(size.px())
+                    })),
             )
             .tagged(self.tag)
     }

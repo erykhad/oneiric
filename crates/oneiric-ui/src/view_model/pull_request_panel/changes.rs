@@ -17,8 +17,8 @@ use oneiric_protocol::pull_requests::{
 };
 
 use super::{
-    EditTarget, OverviewItem, PullRequestPanel, PullRequestRequest, PullRequestTab, counted,
-    is_open,
+    CardIn, EditTarget, OverviewItem, PullRequestPanel, PullRequestRequest, PullRequestTab,
+    counted, is_open,
 };
 use crate::view_model::Tone;
 use crate::view_model::changes::{FileRow, listed_file};
@@ -52,6 +52,8 @@ pub struct DiffLineRow {
     pub text: Arc<str>,
     /// It is one of the lines being commented on.
     pub selected: bool,
+    /// It is the first of them.
+    pub starts_selection: bool,
     /// It begins, or ends, a run of lines: a thread or a gap is before or
     /// after it.
     pub first: bool,
@@ -117,6 +119,8 @@ pub(super) struct Diffs {
     pub(super) head_oid: String,
     files: Vec<DiffFile>,
     more: bool,
+    /// The files viewed, for those the pull request itself does not list.
+    viewed: Vec<String>,
     problem: Option<String>,
 }
 
@@ -159,6 +163,58 @@ impl DiffLine {
     }
 }
 
+impl DiffFile {
+    /// Whether one of the lines shown is `thread`'s.
+    fn shows(&self, thread: &WireReviewThread) -> bool {
+        self.missing.is_none()
+            && self
+                .hunks
+                .iter()
+                .any(|(_, lines)| lines.iter().any(|line| line.has(thread)))
+    }
+}
+
+impl Diffs {
+    /// The lines `picked` in `was`, where they are here: the same lines, by
+    /// the numbers a comment names them by and their text, in one hunk.
+    fn refind(&self, picked: &LineSelection, was: &Self) -> Option<LineSelection> {
+        let (first, last) = picked.ends();
+        let file = was.files.get(picked.from.file)?;
+        let lines = file.hunks.get(picked.from.hunk)?.1.get(first..=last)?;
+        let at = self
+            .files
+            .iter()
+            .position(|now| now.file.path == file.file.path)?;
+        let same =
+            |a: &DiffLine, b: &DiffLine| (a.kind, a.spot(), &a.text) == (b.kind, b.spot(), &b.text);
+        self.files
+            .get(at)?
+            .hunks
+            .iter()
+            .enumerate()
+            .find_map(|(hunk, (_, now))| {
+                let start = now
+                    .windows(lines.len())
+                    .position(|run| run.iter().zip(lines).all(|(a, b)| same(a, b)))?;
+                Some(LineSelection {
+                    from: LineAt {
+                        file: at,
+                        hunk,
+                        line: start + (picked.from.line - first),
+                    },
+                    to: start + (picked.to - first),
+                    dragging: picked.dragging,
+                })
+            })
+    }
+}
+
+/// Whether the Changes tab has `thread`: one whose line is gone and that is
+/// settled is left to the activity.
+pub(super) fn is_listed(thread: &WireReviewThread) -> bool {
+    thread.line.is_some() || thread.on_file || !thread.resolved
+}
+
 /// `text` with tabs as spaces, which every line of code is drawn with.
 pub(super) fn untabbed(text: String) -> String {
     if text.contains('\t') {
@@ -194,6 +250,7 @@ impl From<WirePullRequestChanges> for Diffs {
                 })
                 .collect(),
             more: changes.more,
+            viewed: changes.viewed,
             problem: changes.problem,
         }
     }
@@ -210,18 +267,30 @@ impl PullRequestPanel {
         if self.open_key() != Some((thread_id, number)) {
             return;
         }
-        let same = self
-            .diffs
-            .as_ref()
-            .is_some_and(|(_, diffs)| diffs.head_oid == changes.head_oid);
-        if !same {
-            // Other lines may be there now; what was written is kept.
-            self.selection = None;
-            if matches!(self.editing, Some(EditTarget::Lines(_))) {
-                self.editing = None;
-            }
+        let now = Diffs::from(changes);
+        let was = self.diffs.take().map(|(_, was)| was);
+        // A push to it, or to the branch it is based on, may have moved the
+        // lines picked, or taken them away; what was written is kept.
+        self.selection = self
+            .selection
+            .take()
+            .and_then(|picked| now.refind(&picked, was.as_ref()?));
+        if self.selection.is_none() && matches!(self.editing, Some(EditTarget::Lines(_))) {
+            self.editing = None;
         }
-        self.diffs = Some((number, changes.into()));
+        // Marks on files the pull request itself does not list: these say
+        // so too, or GitHub may have taken them back for the new commits.
+        let same = was.is_some_and(|was| was.head_oid == now.head_oid);
+        let listed: Vec<String> = self.read().map_or_else(Vec::new, |pull| {
+            pull.files.iter().map(|file| file.path.clone()).collect()
+        });
+        self.acts.viewed.retain(|(of, path), mark| {
+            *of != (thread_id, number)
+                || mark.reads == 0
+                || listed.contains(path)
+                || (same && mark.viewed != now.viewed.contains(path))
+        });
+        self.diffs = Some((number, now));
     }
 
     /// Fold every file away, or list them again.
@@ -258,7 +327,15 @@ impl PullRequestPanel {
         self.open_key()
             .and_then(|key| self.acts.viewed.get(&(key, path.to_owned())))
             .map_or_else(
-                || pull.viewed.iter().any(|viewed| viewed == path),
+                || {
+                    let is = |viewed: &String| viewed == path;
+                    if pull.files.iter().any(|file| file.path == path) {
+                        return pull.viewed.iter().any(is);
+                    }
+                    self.diffs
+                        .as_ref()
+                        .is_some_and(|(_, diffs)| diffs.viewed.iter().any(is))
+                },
                 |mark| mark.viewed,
             )
     }
@@ -532,10 +609,13 @@ impl PullRequestPanel {
         items: &mut Vec<OverviewItem>,
     ) {
         if let Some(pending) = pull.pending_review {
-            items.push(OverviewItem::ReviewBanner(match pending {
-                0 => "Reviewing · no comments yet".to_owned(),
-                n => format!("Reviewing · {}", counted(u64::from(n), "pending comment")),
-            }));
+            items.push(OverviewItem::ReviewBanner {
+                text: match pending {
+                    0 => "Reviewing · no comments yet".to_owned(),
+                    n => format!("Reviewing · {}", counted(u64::from(n), "pending comment")),
+                },
+                busy: self.running().is_some(),
+            });
         }
         items.push(OverviewItem::Files {
             count: pull.changed_files,
@@ -567,7 +647,7 @@ impl PullRequestPanel {
             let threads: Vec<&WireReviewThread> = pull
                 .threads
                 .iter()
-                .filter(|thread| thread.path == diff.file.path && thread.line.is_some())
+                .filter(|thread| thread.path == diff.file.path && is_listed(thread))
                 .collect();
             let open = self.is_unfolded(diff, pull);
             items.push(OverviewItem::DiffFile(DiffFileRow {
@@ -578,9 +658,28 @@ impl PullRequestPanel {
                 viewed: self.is_viewed(&diff.file.path, pull),
             }));
             if open {
+                items.extend(
+                    threads
+                        .iter()
+                        .filter(|thread| !diff.shows(thread))
+                        .map(|thread| {
+                            OverviewItem::Thread(self.thread_card(thread, CardIn::File, now))
+                        }),
+                );
                 self.diff_rows(index, diff, &threads, now, items);
             }
         }
+        // The user's own waiting on files not listed: here is the only place
+        // to change them.
+        items.extend(
+            pull.threads
+                .iter()
+                .filter(|thread| {
+                    thread.comments.iter().any(|comment| comment.pending)
+                        && !diffs.files.iter().any(|diff| diff.file.path == thread.path)
+                })
+                .map(|thread| OverviewItem::Thread(self.thread_card(thread, CardIn::File, now))),
+        );
         if diffs.more {
             let left_out = pull.changed_files.saturating_sub(diffs.files.len() as u64);
             if left_out > 0 {
@@ -644,15 +743,17 @@ impl PullRequestPanel {
                         .selection
                         .as_ref()
                         .is_some_and(|picked| picked.contains(at)),
+                    starts_selection: self
+                        .selection
+                        .as_ref()
+                        .is_some_and(|picked| picked.contains(at) && picked.ends().0 == index),
                     first,
                     last,
                 }));
                 first = last;
-                items.extend(
-                    under
-                        .into_iter()
-                        .map(|thread| OverviewItem::Thread(self.thread_card(thread, true, now))),
-                );
+                items.extend(under.into_iter().map(|thread| {
+                    OverviewItem::Thread(self.thread_card(thread, CardIn::Lines, now))
+                }));
                 items.extend(editor.map(OverviewItem::Editor));
             }
         }
@@ -701,7 +802,7 @@ mod tests {
                 OverviewItem::Thread(card) => format!("thread {}", card.place),
                 OverviewItem::Editor(editor) => editor.title.unwrap_or_default(),
                 OverviewItem::HunkGap(_) => "gap".to_owned(),
-                OverviewItem::ReviewBanner(text) | OverviewItem::Note(text) => text,
+                OverviewItem::ReviewBanner { text, .. } | OverviewItem::Note(text) => text,
                 OverviewItem::Gap => "end".to_owned(),
                 item => format!("{item:?}"),
             })
@@ -826,6 +927,7 @@ mod tests {
                 head_oid: "new".into(),
                 files: Vec::new(),
                 more: false,
+                viewed: Vec::new(),
                 problem: None,
             },
         );
@@ -833,6 +935,151 @@ mod tests {
         assert_eq!(panel.follow_editor("Why?"), None);
         panel.edit(EditTarget::Lines("src/server/routes/export.ts".into()));
         assert_eq!(panel.follow_editor("").as_deref(), Some("Why?"));
+    }
+
+    /// A push to the branch it is based on puts lines elsewhere in the
+    /// list: the comment stays on those it is about.
+    #[test]
+    fn the_lines_picked_are_found_again_when_the_diffs_change() {
+        let mut panel = fixture_changes(THREAD, NOW);
+        panel.press_line(LINE, false);
+        panel.drag_line(LineAt { line: 2, ..LINE });
+        panel.release_lines();
+        let before = panel.selected_lines().unwrap();
+        let mut changes = wire_changes(&panel);
+        // The first file is as it was before, and the second gained a line
+        // at its top and an earlier hunk, its old numbers moved.
+        changes.files.remove(0);
+        let hunk = changes.files[0].hunks[0].clone();
+        let mut earlier = hunk;
+        earlier.lines.truncate(1);
+        changes.files[0].hunks[0]
+            .lines
+            .insert(0, earlier.lines[0].clone());
+        for line in &mut changes.files[0].hunks[0].lines {
+            line.old = line.old.map(|old| old + 7);
+        }
+        changes.files[0].hunks.insert(0, earlier);
+        panel.set_changes(THREAD, 31, changes.clone());
+        assert_eq!(panel.selected_lines(), Some(before));
+        assert!(matches!(panel.editing(), Some(EditTarget::Lines(_))));
+        assert!(outline(&panel).contains(&"Comment on lines 20–21".to_owned()));
+
+        // Reworded, the line is another.
+        changes.files[0].hunks[1].lines[4].text = "  rateLimit(),".into();
+        panel.set_changes(THREAD, 31, changes);
+        assert_eq!((panel.selected_lines(), panel.editing()), (None, None));
+    }
+
+    /// The panel's diffs as the daemon sent them.
+    fn wire_changes(panel: &PullRequestPanel) -> WirePullRequestChanges {
+        use oneiric_protocol::pull_requests::{WireDiffHunk, WireDiffLine, WireFileDiff};
+        let (_, diffs) = panel.diffs.as_ref().unwrap();
+        WirePullRequestChanges {
+            head_oid: diffs.head_oid.clone(),
+            files: diffs
+                .files
+                .iter()
+                .map(|diff| WireFileDiff {
+                    file: diff.file.clone(),
+                    hunks: diff
+                        .hunks
+                        .iter()
+                        .map(|(context, lines)| WireDiffHunk {
+                            context: context.to_string(),
+                            lines: lines
+                                .iter()
+                                .map(|line| WireDiffLine {
+                                    kind: line.kind,
+                                    old: line.old,
+                                    new: line.new,
+                                    text: line.text.to_string(),
+                                })
+                                .collect(),
+                        })
+                        .collect(),
+                    missing: diff.missing,
+                })
+                .collect(),
+            more: diffs.more,
+            viewed: diffs.viewed.clone(),
+            problem: None,
+        }
+    }
+
+    /// A thread none of the lines shown is on goes under its file, saying
+    /// where it is; one of the user's own waiting on a file that is not
+    /// there goes after them all.
+    #[test]
+    fn a_thread_on_no_line_shown_is_under_its_file() {
+        let mut panel = fixture_changes(THREAD, NOW);
+        let (number, mut view) = panel.view.clone().unwrap();
+        let threads = &mut view.pull_request.as_mut().unwrap().threads;
+        threads[0].on_file = true;
+        threads[0].line = None;
+        let mut gone = threads[0].clone();
+        gone.id = "PRRT_3".into();
+        gone.on_file = false;
+        let mut settled = gone.clone();
+        settled.id = "PRRT_4".into();
+        settled.resolved = true;
+        let mut elsewhere = gone.clone();
+        elsewhere.id = "PRRT_5".into();
+        elsewhere.path = "src/old.ts".into();
+        threads.extend([gone, settled, elsewhere.clone()]);
+        elsewhere.id = "PRRT_6".into();
+        elsewhere.comments[0].pending = true;
+        threads.push(elsewhere);
+        panel.set_view(THREAD, number, view);
+        let rows = outline(&panel);
+        assert_eq!(
+            rows[2..6],
+            [
+                "v export.ts",
+                "thread export.ts · whole file",
+                "thread export.ts · outdated",
+                "gap"
+            ]
+        );
+        assert_eq!(rows[rows.len() - 2..], ["thread old.ts · outdated", "end"]);
+        let cards: Vec<(bool, bool)> = panel
+            .overview(NOW)
+            .into_iter()
+            .filter_map(|item| match item {
+                OverviewItem::Thread(card) => Some((card.headed, card.excerpt.is_empty())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(cards, [(true, false); 3]);
+    }
+
+    /// The pull request itself says what was viewed of its first hundred
+    /// files only; the rest comes with the diffs.
+    #[test]
+    fn a_file_the_pull_request_does_not_list_stays_viewed() {
+        let mut panel = fixture_changes(THREAD, NOW);
+        let (number, mut view) = panel.view.clone().unwrap();
+        let pull = view.pull_request.as_mut().unwrap();
+        pull.files.retain(|file| !file.path.ends_with("export.ts"));
+        panel.set_view(THREAD, number, view.clone());
+        let viewed = |panel: &PullRequestPanel| panel.review_bar().unwrap().viewed.unwrap().1.0;
+        assert_eq!(viewed(&panel), 1);
+        let request = panel.toggle_viewed(1).unwrap();
+        panel.acted((THREAD, 31), request.id, CommandOutcome::Accepted);
+        for _ in 0..5 {
+            panel.set_view(THREAD, number, view.clone());
+        }
+        assert_eq!(viewed(&panel), 2, "no read says otherwise");
+        // The diffs as they were read before the mark.
+        let mut changes = wire_changes(&panel);
+        panel.set_changes(THREAD, 31, changes.clone());
+        assert_eq!(viewed(&panel), 2);
+        changes.head_oid = "new".into();
+        panel.set_changes(THREAD, 31, changes.clone());
+        assert_eq!(viewed(&panel), 1, "GitHub takes it back when it changes");
+        changes.viewed = vec!["src/server/routes/export.ts".into()];
+        panel.set_changes(THREAD, 31, changes);
+        assert_eq!(viewed(&panel), 2);
     }
 
     /// A file marked as viewed folds at once, and stays so while GitHub
