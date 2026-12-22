@@ -542,6 +542,65 @@ async fn a_workflow_is_listed_with_its_name_and_how_it_went() {
     assert!(entries.is_empty());
 }
 
+/// A client stops one task, of each kind: it is told so only once `claude`
+/// says the task ended, and the turn completes.
+#[tokio::test]
+async fn a_task_a_client_stops_ends_alone() {
+    for name in [
+        "stop-subagent",
+        "stop-subagent-idle",
+        "stop-subagent-foreground",
+        "stop-background-command",
+    ] {
+        let claude = FakeClaude::playing([Recorded::new(VERSION, name, 0)]);
+        let daemon = TestDaemon::start_on_disk_with_claude(claude).await;
+        let mut client = connect(&daemon).await;
+        let id = create_thread(&mut client).await;
+        watch_tasks(&mut client, id).await;
+        let command = WireCommand::SendMessage {
+            thread_id: id,
+            text: "start it".into(),
+        };
+        client.send_command(command, ()).await.unwrap();
+        let mut task_after = async |ended: bool| {
+            next_for(&mut client, |message| match message {
+                ServerMessage::TaskChanged { task, .. } if task.status.is_some() == ended => {
+                    Some(task)
+                }
+                _ => None,
+            })
+            .await
+        };
+        let running = task_after(false).await;
+        let mut other = connect(&daemon).await;
+        let stop = WireCommand::StopTask {
+            thread_id: id,
+            task_id: running.task_id.clone(),
+        };
+        assert_eq!(send(&mut other, stop).await, Reply::Accepted, "{name}");
+        let ended = task_after(true).await;
+        assert_eq!(
+            (ended.task_id, ended.status),
+            (running.task_id, Some(WireTaskStatus::Stopped)),
+            "{name}"
+        );
+        let ending = async {
+            loop {
+                let (_, turns) = watch(&mut other, id).await;
+                assert_eq!(turns.len(), 1, "{name}");
+                if let Some(ending) = turns[0].header.ending.clone() {
+                    return ending;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let ending = tokio::time::timeout(Duration::from_secs(10), ending)
+            .await
+            .unwrap_or_else(|_| panic!("{name}: the turn never ended"));
+        assert_eq!(ending.outcome, WireTurnOutcome::Completed, "{name}");
+    }
+}
+
 #[tokio::test]
 async fn a_running_subagent_is_followed_as_it_goes() {
     let claude = FakeClaude::playing([Recorded::new(VERSION, "subagent-background", 0)]);

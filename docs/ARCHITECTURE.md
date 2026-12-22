@@ -311,8 +311,8 @@ stopping after it went idle), nothing can be running the turn, so the
 effect's result ends it interrupted. Approvals still pending when it ends are
 cancelled with it, as at any turn's end.
 
-**Stopping one task.** `Effect::StopTask` is routed the same way, and the
-owner sends `claude` `stop_task` for that task alone. Nothing is recorded
+**Stopping one task.** A client's `stop_task` commits `Effect::StopTask` and no
+event. It is routed the same way, and the owner sends `claude` `stop_task` for that task alone. Nothing is recorded
 for the request: the task ends when `claude` reports it stopped, an
 approval it waited for is withdrawn first, and the turn and the other tasks
 go on. A refusal is logged and the task stays as it is; with no process for
