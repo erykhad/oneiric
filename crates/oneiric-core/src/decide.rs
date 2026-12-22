@@ -511,6 +511,20 @@ fn decide_command(
             )
         }
         Command::StopTurn { thread_id } => stop_turn(state, *thread_id),
+        Command::StopTask { thread_id, task_id } => {
+            let thread = existing_thread(state, *thread_id)?;
+            Ok(Decision {
+                events: Vec::new(),
+                // Only a thread that has run a turn can have a task.
+                effects: (thread.turns > 0)
+                    .then(|| Effect::StopTask {
+                        thread_id: *thread_id,
+                        task_id: task_id.clone(),
+                    })
+                    .into_iter()
+                    .collect(),
+            })
+        }
         Command::SetAutoResume {
             thread_id,
             auto_resume,
@@ -3531,6 +3545,37 @@ mod tests {
             [Effect::EndRun {
                 thread_id: ThreadId::new(2)
             }]
+        );
+    }
+
+    /// Stopping one task asks for that and records nothing: the task ends
+    /// when the provider says so. Between turns too, as a background task
+    /// outlives the turn that started it.
+    #[test]
+    fn stopping_a_task_asks_for_it_and_leaves_the_turn_and_the_queue_alone() {
+        let stop = Command::StopTask {
+            thread_id: ThreadId::new(1),
+            task_id: "k1".into(),
+        };
+        let asked = Ok(Decision {
+            events: Vec::new(),
+            effects: vec![Effect::StopTask {
+                thread_id: ThreadId::new(1),
+                task_id: "k1".into(),
+            }],
+        });
+        let running = with_two_queued();
+        assert_eq!(decide(&running, &stop, ctx(6)), asked);
+        let ended = then(running, &end(1, TurnOutcome::Interrupted), 6);
+        assert_eq!(decide(&ended, &stop, ctx(7)), asked);
+        assert_eq!(
+            decide(&thread_in_no_project(), &stop, ctx(3)),
+            Ok(Decision::default()),
+            "a thread that never ran has no task"
+        );
+        assert_eq!(
+            decide(&State::default(), &stop, ctx(1)),
+            Err(DecideError::UnknownThread(ThreadId::new(1)))
         );
     }
 
