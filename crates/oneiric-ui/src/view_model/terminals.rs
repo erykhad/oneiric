@@ -57,7 +57,12 @@ pub enum TerminalRequest {
     },
     /// Run what an ended one ran again.
     Restart(TerminalId),
-    Close(TerminalId),
+    /// End them; if `ask`, only if nothing runs in any.
+    Close {
+        thread_id: ThreadId,
+        terminal_ids: Vec<TerminalId>,
+        ask: bool,
+    },
     ReadScripts(ThreadId),
     /// Make sure the scripts' file is there; its path comes back.
     EditScripts(ThreadId),
@@ -71,6 +76,11 @@ pub enum TerminalReply {
     ScriptsFile(String),
     /// The file a terminal's text names, to show the user, if there is one.
     Located(Option<WireLocatedFile>),
+    /// `terminal_ids` are closed, or none is, if any is `running` something.
+    Closed {
+        terminal_ids: Vec<TerminalId>,
+        running: Vec<TerminalId>,
+    },
 }
 
 /// A tab of the panel.
@@ -644,17 +654,10 @@ impl TerminalsModel {
         panel.focused.insert(tab, id);
     }
 
-    /// What to ask before terminal `id` is closed, if something runs in it
-    /// and the user wants to be asked.
-    pub fn close_prompt(
-        &self,
-        id: TerminalId,
-        preferences: &TerminalPreferences,
-    ) -> Option<ClosePrompt> {
+    /// What to ask before terminal `id`, in which something runs, is
+    /// closed.
+    pub fn close_prompt(&self, id: TerminalId) -> Option<ClosePrompt> {
         let terminal = self.terminal(id)?;
-        if !preferences.ask_before_closing || terminal.state != WireTerminalState::Running {
-            return None;
-        }
         let what = match &terminal.kind {
             WireTerminalKind::Command { name, .. } => format!("“{}”", first_line(name)),
             _ => "a command".to_owned(),
@@ -1188,16 +1191,12 @@ mod tests {
     }
 
     #[test]
-    fn closing_asks_only_about_what_runs() {
+    fn closing_asks_about_what_runs_by_its_name() {
         let model = showing(vec![shell(1, 1), script(2, "dev")]);
-        assert_eq!(model.close_prompt(TerminalId::new(1), &preferences()), None);
-        let prompt = model.close_prompt(TerminalId::new(2), &preferences());
-        assert!(prompt.unwrap().body.contains("“dev”"));
-        let never = TerminalPreferences {
-            ask_before_closing: false,
-            ..preferences()
-        };
-        assert_eq!(model.close_prompt(TerminalId::new(2), &never), None);
+        let body = |id| model.close_prompt(TerminalId::new(id)).unwrap().body;
+        assert!(body(1).contains("a command"));
+        assert!(body(2).contains("“dev”"));
+        assert_eq!(model.close_prompt(TerminalId::new(3)), None);
     }
 
     #[test]

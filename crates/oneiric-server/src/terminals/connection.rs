@@ -353,9 +353,29 @@ impl Connection {
         self.send(&reply).await
     }
 
-    pub(crate) async fn close_terminal(&mut self, id: TerminalId) -> Result<(), ConnectionError> {
+    pub(crate) async fn close_terminals(
+        &mut self,
+        request_id: u64,
+        terminal_ids: Vec<TerminalId>,
+        ask: bool,
+    ) -> Result<(), ConnectionError> {
         let terminals = self.terminals.clone();
-        blocking(move || terminals.close(id.get())).await
+        let reply = blocking(move || {
+            let mut running = terminal_ids.clone();
+            running.retain(|id| ask && terminals.runs_something(id.get()));
+            if running.is_empty() {
+                for id in &terminal_ids {
+                    terminals.close(id.get());
+                }
+            }
+            ServerMessage::TerminalsClosed {
+                request_id,
+                terminal_ids,
+                running,
+            }
+        })
+        .await?;
+        self.send(&reply).await
     }
 
     pub(crate) async fn read_scripts(

@@ -26,6 +26,29 @@ jobs:
       - uses: actions/checkout@v4
       - uses: EmbarkStudios/cargo-deny-action@v2
 
+  shells:
+    # Terminals run each system's own shells; zsh and fish only here.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - name: install zsh and fish
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            sudo apt-get update && sudo apt-get install -y zsh fish
+          else
+            brew install fish
+          fi
+      - run: cargo nextest run --locked --no-fail-fast -p oneiric-pty
+
   windows:
     # Windows is the first desktop target. macOS joins once that target is built.
     runs-on: windows-latest

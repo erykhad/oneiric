@@ -7,7 +7,8 @@
 //!   it contains. Nothing is ever killed by name or by a PID learned
 //!   elsewhere.
 //! - A process this crate did not spawn can only be waited for
-//!   ([`wait_for_exit`]), never signalled.
+//!   ([`wait_for_exit`]) or, on Windows, watched for what it starts
+//!   ([`Programs`]), never signalled.
 //!
 //! - A long-lived process started with [`Spawn::daemon`] inherits none of
 //!   its starter's handles, so it cannot keep a caller's pipe open (a
@@ -41,9 +42,13 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
 
+#[cfg(windows)]
+mod programs;
 mod resolve;
 mod tree;
 
+#[cfg(windows)]
+pub use programs::Programs;
 pub use resolve::{ResolveError, resolve_program, resolve_program_in};
 pub use tree::{ProcessTree, Stopped};
 
@@ -452,14 +457,6 @@ pub fn wait_for_exit(pid: u32, timeout: Duration) -> io::Result<bool> {
     Ok(handle.wait_timeout(timeout)?.is_some())
 }
 
-/// The file names of the programs running under process `pid`: what it
-/// started, and what those started. One whose parent ended is under nobody
-/// (what a Git for Windows shell runs from its own tools is so).
-#[cfg(windows)]
-pub fn programs_under(pid: u32) -> io::Result<Vec<String>> {
-    windows::programs_under(pid)
-}
-
 fn is_no_such_process(err: &io::Error) -> bool {
     // Windows: OpenProcess fails with ERROR_INVALID_PARAMETER (87) for an
     // unknown PID. Unix: ESRCH (3).
@@ -490,7 +487,7 @@ mod windows {
         }
     }
 
-    fn os_error(err: co::ERROR) -> io::Error {
+    pub(crate) fn os_error(err: co::ERROR) -> io::Error {
         io::Error::from_raw_os_error(err.raw() as i32)
     }
 
@@ -501,31 +498,6 @@ mod windows {
                 format!("{what} {value:?} is not valid Unicode"),
             )
         })
-    }
-
-    pub(crate) fn programs_under(pid: u32) -> io::Result<Vec<String>> {
-        let mut list = w::HPROCESSLIST::CreateToolhelp32Snapshot(co::TH32CS::SNAPPROCESS, None)
-            .map_err(os_error)?;
-        let mut left = Vec::new();
-        for process in list.iter_processes() {
-            let process = process.map_err(os_error)?;
-            left.push((
-                process.th32ProcessID,
-                process.th32ParentProcessID,
-                process.szExeFile(),
-            ));
-        }
-        // Each is taken once, so ids used again cannot go round in circles.
-        left.retain(|(id, ..)| *id != pid);
-        let mut parents = vec![pid];
-        let mut names = Vec::new();
-        while let Some(parent) = parents.pop() {
-            for (id, _, name) in left.extract_if(.., |(_, of, _)| *of == parent) {
-                parents.push(id);
-                names.push(name);
-            }
-        }
-        Ok(names)
     }
 
     pub(crate) fn spawn_isolated(
@@ -659,29 +631,6 @@ mod tests {
         } else {
             Spawn::background("sh").args(["-c", &format!("echo {text}")])
         }
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn what_a_program_started_is_found_under_it() {
-        let own = std::process::id();
-        let under = |pid| -> Vec<String> {
-            let names = programs_under(pid).unwrap();
-            names.iter().map(|name| name.to_lowercase()).collect()
-        };
-        // A tree, so ping ends with it.
-        let child = Spawn::background(resolve_program("cmd").unwrap())
-            .args(["/C", "ping", "-n", "30", "127.0.0.1"])
-            .start_tree()
-            .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !under(child.pid()).contains(&"ping.exe".to_owned()) {
-            assert!(Instant::now() < deadline, "ping was not found");
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        // What it started is under this one too, itself is not.
-        assert!(under(own).contains(&"ping.exe".to_owned()));
-        assert!(!under(child.pid()).contains(&"cmd.exe".to_owned()));
     }
 
     fn wait_until_exited(child: &mut Child) {

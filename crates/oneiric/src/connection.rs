@@ -273,6 +273,7 @@ impl Submission {
             Submission::Terminal(
                 TerminalRequest::Open { thread_id, .. }
                 | TerminalRequest::Locate { thread_id, .. }
+                | TerminalRequest::Close { thread_id, .. }
                 | TerminalRequest::EditScripts(thread_id),
             ) => Some(Origin::Terminal(*thread_id)),
             Submission::Terminal(_)
@@ -325,6 +326,19 @@ impl Origin {
             (Origin::Terminal(thread_id), Reply::FileLocated(file)) => Update::TerminalReply {
                 thread_id,
                 reply: Ok(TerminalReply::Located(file)),
+            },
+            (
+                Origin::Terminal(thread_id),
+                Reply::TerminalsClosed {
+                    terminal_ids,
+                    running,
+                },
+            ) => Update::TerminalReply {
+                thread_id,
+                reply: Ok(TerminalReply::Closed {
+                    terminal_ids,
+                    running,
+                }),
             },
             (origin, reply) => origin.outcome(outcome(reply)),
         }
@@ -834,7 +848,14 @@ async fn terminal(
                 .await
         }
         TerminalRequest::Restart(terminal_id) => client.restart_terminal(terminal_id).await,
-        TerminalRequest::Close(terminal_id) => client.close_terminal(terminal_id).await,
+        TerminalRequest::Close {
+            thread_id,
+            terminal_ids,
+            ask,
+        } => {
+            let origin = Origin::Terminal(thread_id);
+            client.close_terminals(terminal_ids, ask, origin).await
+        }
         TerminalRequest::ReadScripts(thread_id) => client.read_scripts(thread_id).await,
         TerminalRequest::EditScripts(thread_id) => {
             client
@@ -868,9 +889,10 @@ fn outcome(reply: Reply) -> CommandOutcome {
         // ([`Origin::reply`]) before it gets here.
         Reply::CommitMessageDraft { .. } => CommandOutcome::Accepted,
         // Nor these but a terminal request, which reads them the same way.
-        Reply::TerminalOpened(_) | Reply::ScriptsFile(_) | Reply::FileLocated(_) => {
-            CommandOutcome::Accepted
-        }
+        Reply::TerminalOpened(_)
+        | Reply::ScriptsFile(_)
+        | Reply::FileLocated(_)
+        | Reply::TerminalsClosed { .. } => CommandOutcome::Accepted,
     }
 }
 

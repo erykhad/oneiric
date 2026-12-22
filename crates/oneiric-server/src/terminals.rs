@@ -55,6 +55,10 @@ const SAVE_EVERY: Duration = Duration::from_secs(15);
 /// How long after something happened in a shell that does not mark its
 /// commands it is looked at for whether one runs: it takes a moment to start.
 const LOOK_AFTER: Duration = Duration::from_millis(500);
+/// How long a shell that is to mark its prompts has for the first, unless
+/// it still runs something as it starts: its user's own files may keep it
+/// from ever doing so.
+const MARKS_WITHIN: Duration = Duration::from_secs(10);
 /// A shell that ends sooner than this did not start as it should: its
 /// terminal stays, to show why. One the user ended closes its terminal.
 const SHORT_LIFE: Duration = Duration::from_secs(2);
@@ -793,20 +797,47 @@ impl Terminals {
             })
             .collect();
         for (thread_id, about, pty) in open {
-            // A command's own terminal runs for as long as it is open.
-            if matches!(about.kind, WireTerminalKind::Command { .. })
-                || !std::mem::take(&mut lock(&about.live).stirred)
-            {
-                continue;
-            }
-            let runs = pty.runs_a_program();
-            let mut live = lock(&about.live);
-            let busy = runs && !live.marked && live.exited.is_none();
-            if std::mem::replace(&mut live.busy, busy) != busy {
-                drop(live);
-                self.tell(thread_id, What::List);
+            if std::mem::take(&mut lock(&about.live).stirred) {
+                self.look_at(thread_id, &about, &pty);
             }
         }
+    }
+
+    fn look_at(&self, thread_id: ThreadId, about: &About, pty: &Pty) {
+        // A command's own terminal runs for as long as it is open.
+        if matches!(about.kind, WireTerminalKind::Command { .. }) || lock(&about.live).marked {
+            return;
+        }
+        let runs = pty.runs_a_program();
+        let mut live = lock(&about.live);
+        // What is to be typed waits for a prompt. One that should have been
+        // marked by now never will be.
+        if live.marks && !live.marked && !runs && live.typed.is_some() {
+            if live.started.elapsed() < MARKS_WITHIN {
+                self.stir(&mut live);
+            } else {
+                live.marks = false;
+                if let Some((keys, _)) = live.type_what_waits() {
+                    pty.write(keys);
+                }
+            }
+        }
+        let busy = runs && !live.marked && live.exited.is_none();
+        if std::mem::replace(&mut live.busy, busy) != busy {
+            drop(live);
+            self.tell(thread_id, What::List);
+        }
+    }
+
+    /// Whether terminal `id` runs something at this moment.
+    fn runs_something(&self, id: u64) -> bool {
+        let Some((thread_id, about, pty)) = self.find(id) else {
+            return false;
+        };
+        if let Some(pty) = pty {
+            self.look_at(thread_id, &about, &pty);
+        }
+        about.row().state == WireTerminalState::Running
     }
 
     /// Command `block` of a terminal changed with no output.
@@ -976,7 +1007,7 @@ impl Terminals {
                 kind.interactive(&args, &self.inner.shell_scripts)
             }
         };
-        let mut env = environment(&EnvSources {
+        let env = start.environment(environment(&EnvSources {
             own: self.own_variables(thread_id, place),
             user: settings.env,
             dotenv: place
@@ -989,8 +1020,7 @@ impl Terminals {
                 .then(|| find_venv(&purpose.folder))
                 .flatten()
                 .filter(|venv| !came_with_the_repository(&purpose.folder, venv)),
-        });
-        env.extend(start.env);
+        }));
         let launch = Launch {
             program,
             args: start.args,
@@ -1000,6 +1030,7 @@ impl Terminals {
                 .iter()
                 .map(|name| (*name).to_owned())
                 .collect(),
+            watched: !start.marks && !matches!(purpose.kind, WireTerminalKind::Command { .. }),
         };
         Ok(Start {
             launch,
@@ -1088,13 +1119,8 @@ impl Terminals {
         };
         if waits {
             live.line = false;
-            if let Some(typed) = live.typed.take() {
-                let pastes = live.screen.takes_pastes();
-                let mut keys = live.shell.typing(&typed.text, pastes);
-                if typed.run {
-                    keys.push('\r');
-                }
-                if let Some(started) = live.entered(&keys) {
+            if let Some((keys, started)) = live.type_what_waits() {
+                if let Some(started) = started {
                     fed.blocks.retain(|told| told.id != started.id);
                     fed.blocks.push(started);
                 }
@@ -1374,6 +1400,18 @@ impl Live {
             last.is_none_or(|block| block.state == BlockState::Prompt)
         };
         self.exited.is_none() && !self.busy && (!self.marks || at_a_prompt())
+    }
+
+    /// What to type of what waited for a prompt, and the command that runs.
+    fn type_what_waits(&mut self) -> Option<(String, Option<Block>)> {
+        let typed = self.typed.take()?;
+        let pastes = self.screen.takes_pastes();
+        let mut keys = self.shell.typing(&typed.text, pastes);
+        if typed.run {
+            keys.push('\r');
+        }
+        let started = self.entered(&keys);
+        Some((keys, started))
     }
 
     /// `text` is typed: the command it runs, in a shell that marks its

@@ -718,9 +718,11 @@ impl Connection {
             Ok(ClientMessage::RestartTerminal { terminal_id }) => {
                 self.restart_terminal(terminal_id).await
             }
-            Ok(ClientMessage::CloseTerminal { terminal_id }) => {
-                self.close_terminal(terminal_id).await
-            }
+            Ok(ClientMessage::CloseTerminals {
+                request_id,
+                terminal_ids,
+                ask,
+            }) => self.close_terminals(request_id, terminal_ids, ask).await,
             Ok(ClientMessage::ReadScripts { thread_id }) => {
                 self.read_scripts(wire::thread_from_wire(thread_id)).await
             }

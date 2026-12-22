@@ -28,8 +28,19 @@ struct Terminal {
 
 impl Terminal {
     fn start(program: &Path, start: Start, folder: &Path) -> Self {
+        Self::start_with(program, start, folder, Vec::new())
+    }
+
+    /// With variables of the user's.
+    fn start_with(
+        program: &Path,
+        start: Start,
+        folder: &Path,
+        users: Vec<(String, String)>,
+    ) -> Self {
         let mut env = environment(&EnvSources::default());
-        env.extend(start.env);
+        env.extend(users);
+        let env = start.environment(env);
         let (sender, events) = mpsc::channel();
         let size = Size { cols: 80, rows: 24 };
         let launch = Launch {
@@ -38,6 +49,7 @@ impl Terminal {
             folder: folder.to_owned(),
             env,
             without: Vec::new(),
+            watched: !start.marks,
         };
         let pty = Pty::start(&launch, size, move |event| {
             let _ = sender.send(event);
@@ -78,6 +90,29 @@ impl Terminal {
         }
     }
 
+    /// What was drawn, without colours, moves and titles: a shell colours
+    /// what is typed as it reads it.
+    fn plain(&self) -> String {
+        let mut plain = String::new();
+        let mut chars = self.drawn.chars();
+        while let Some(c) = chars.next() {
+            if c != '\x1b' {
+                plain.push(c);
+                continue;
+            }
+            let ends: fn(&char) -> bool = match chars.next() {
+                Some('[') => |c| ('@'..='~').contains(c),
+                Some(']') => |c| matches!(c, '\x07' | '\x1b'),
+                _ => continue,
+            };
+            // A title may end in two characters.
+            if chars.by_ref().find(ends) == Some('\x1b') {
+                chars.next();
+            }
+        }
+        plain
+    }
+
     fn at_a_prompt(&self) -> bool {
         self.screen
             .blocks()
@@ -116,13 +151,29 @@ fn shells() -> Vec<PathBuf> {
         found.push(Path::new(&windows).join("System32/WindowsPowerShell/v1.0/powershell.exe"));
         found.push("C:/Program Files/Git/bin/bash.exe".into());
         found.push("C:/Program Files/PowerShell/7/pwsh.exe".into());
+        // MSYS2's, where it installs them.
+        found.push("C:/msys64/usr/bin/zsh.exe".into());
+        found.push("C:/msys64/usr/bin/fish.exe".into());
     } else {
-        found.push("/bin/bash".into());
-        found.push("/usr/bin/bash".into());
+        // macOS's bash, 3.2, is too old to be marked.
+        if !cfg!(target_os = "macos") {
+            found.push("/bin/bash".into());
+        }
+        found.push("/bin/zsh".into());
+        for folder in ["/usr/bin", "/usr/local/bin", "/opt/homebrew/bin"] {
+            found.push(Path::new(folder).join("fish"));
+        }
     }
-    // macOS's bash, 3.2, is too old to be marked.
-    found.retain(|shell| shell.exists() && !cfg!(target_os = "macos"));
+    found.extend(more_shells());
+    found.retain(|shell| shell.exists());
     found
+}
+
+/// Shells to test besides, wherever they are: a list as `PATH` is.
+fn more_shells() -> Vec<PathBuf> {
+    std::env::var_os("ONEIRIC_TEST_SHELLS")
+        .map(|shells| std::env::split_paths(&shells).collect())
+        .unwrap_or_default()
 }
 
 #[test]
@@ -149,9 +200,10 @@ fn a_shells_commands_are_told_apart_with_how_they_went() {
             finished("echo 'a;b\\c'", Some(0)),
             "{program:?}"
         );
-        assert!(terminal.drawn.contains("a;b\\c"), "{program:?}");
+        assert!(terminal.plain().contains("a;b\\c"), "{program:?}");
         let failing = match kind {
             ShellKind::PowerShell => "cmd /c exit 3",
+            ShellKind::Fish => "function three; return 3; end; three",
             _ => "(exit 3)",
         };
         let failed = terminal.run(failing);
@@ -168,9 +220,10 @@ fn a_shells_commands_are_told_apart_with_how_they_went() {
         let ok = terminal.run("echo again");
         assert_eq!(without_id(ok), finished("echo again", Some(0)));
         // The shell says where it is, as this system writes it.
-        let shown = Path::new(terminal.screen.folder().unwrap())
+        let shown = terminal.screen.folder().unwrap();
+        let shown = Path::new(shown)
             .canonicalize()
-            .unwrap();
+            .unwrap_or_else(|err| panic!("{program:?} is in {shown:?}: {err}"));
         assert_eq!(shown, folder.path().canonicalize().unwrap(), "{program:?}");
     }
 }
@@ -244,7 +297,9 @@ fn several_lines_are_typed_and_not_run() {
             quoted("thi", "rd"),
         ];
         terminal.pty.write(kind.typing(&lines.join("\n"), pastes));
-        terminal.until("what was typed", |terminal| terminal.drawn.contains("thi"));
+        terminal.until("what was typed", |terminal| {
+            terminal.plain().contains("thi")
+        });
         // Long enough for a line that was run to show what it printed.
         std::thread::sleep(Duration::from_secs(1));
         while let Ok(PtyEvent::Output(bytes)) = terminal.events.try_recv() {
@@ -252,13 +307,66 @@ fn several_lines_are_typed_and_not_run() {
             terminal.drawn.push_str(&fed.text);
         }
         assert!(terminal.at_a_prompt(), "{program:?}: {:?}", terminal.drawn);
-        assert!(!terminal.drawn.contains("first"), "{program:?}");
+        assert!(
+            !terminal.plain().contains("first"),
+            "{program:?}: {:?}",
+            terminal.drawn
+        );
         terminal.pty.write("\r");
         terminal.until("the last line's output", |terminal| {
-            terminal.drawn.contains("third")
+            terminal.plain().contains("third")
         });
-        let at = |text: &str| terminal.drawn.find(text).unwrap();
+        let plain = terminal.plain();
+        let at = |text: &str| plain.find(text).unwrap();
         assert!(at("first") < at("second") && at("second") < at("third"));
+    }
+}
+
+/// zsh reads the user's files as if nothing came before them, and is marked
+/// from its first prompt whatever they do to it: many themes set the prompt
+/// again each time.
+#[test]
+fn a_zsh_with_a_theme_is_marked_and_reads_the_users_files() {
+    let scripts = tempfile::tempdir().unwrap();
+    shell::write_scripts(scripts.path()).unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let write = |file, text| std::fs::write(home.path().join(file), text).unwrap();
+    write(".zshenv", "seen=env\n");
+    write(
+        ".zshrc",
+        "seen=$seen-rc\ntheme() { PROMPT=\"theme $? > \" }\nprecmd_functions+=(theme)\n\
+         line() { (( ++lines )) }\nzle -N zle-line-init line\n",
+    );
+    for program in shells() {
+        if ShellKind::of(&program) != ShellKind::Zsh {
+            continue;
+        }
+        let start = ShellKind::Zsh.interactive(&[], scripts.path());
+        let users = home.path().to_string_lossy().replace('\\', "/");
+        let users = vec![("ZDOTDIR".to_owned(), users)];
+        let mut terminal = Terminal::start_with(&program, start, scripts.path(), users);
+        for (command, code) in [
+            ("echo $seen ${ZDOTDIR:t}", 0),
+            ("(exit 4)", 4),
+            ("echo lines-$lines", 0),
+        ] {
+            let ran = terminal.run(command);
+            assert_eq!(ran.command.as_deref(), Some(command));
+            assert_eq!(
+                ran.state,
+                BlockState::Finished {
+                    exit_code: Some(code)
+                }
+            );
+        }
+        terminal.until("how it went", |terminal| {
+            terminal.plain().contains("theme 4 >")
+        });
+        let folder = home.path().file_name().unwrap().to_string_lossy();
+        let plain = terminal.plain();
+        assert!(plain.contains(&format!("env-rc {folder}")), "{plain:?}");
+        // The user's own line editor hook ran at every prompt.
+        assert!(plain.contains("lines-3"), "{plain:?}");
     }
 }
 
@@ -300,8 +408,11 @@ fn cmds_commands_are_known_by_what_was_typed() {
 #[test]
 fn what_an_unknown_shell_runs_is_seen() {
     let (program, long) = if cfg!(windows) {
-        let ping = "/c/Windows/System32/ping.exe -n 100 127.0.0.1";
-        ("C:/Program Files/Git/usr/bin/dash.exe", ping)
+        // From the shell's own folder: it is not on every PATH.
+        (
+            "C:/Program Files/Git/usr/bin/dash.exe",
+            "/usr/bin/sleep 100",
+        )
     } else {
         ("/bin/sh", "sleep 100")
     };

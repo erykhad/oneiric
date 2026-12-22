@@ -273,9 +273,16 @@ pub enum ClientMessage {
     /// Run what an ended terminal ran again, in its place. Nothing
     /// replies but its new screen, which says so if it did not start.
     RestartTerminal { terminal_id: terminal::TerminalId },
-    /// End a terminal and what runs in it, and forget it. Nothing replies
-    /// but the list.
-    CloseTerminal { terminal_id: terminal::TerminalId },
+    /// End terminals and what runs in them, and forget them; with `ask`,
+    /// only if nothing runs in any. The reply is `terminals_closed`, and
+    /// the list follows if they were.
+    CloseTerminals {
+        request_id: u64,
+        terminal_ids: Vec<terminal::TerminalId>,
+        /// Left out while false.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        ask: bool,
+    },
     /// Read the scripts thread `thread_id` can run. The reply is
     /// `scripts`.
     ReadScripts { thread_id: ThreadId },
@@ -506,6 +513,14 @@ pub enum ServerMessage {
         request_id: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         file: Option<terminal::WireLocatedFile>,
+    },
+    /// What a `close_terminals` for `terminal_ids` did: they are closed, or,
+    /// if `running` names any, none is, for those run something.
+    TerminalsClosed {
+        request_id: u64,
+        terminal_ids: Vec<terminal::TerminalId>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        running: Vec<terminal::TerminalId>,
     },
     /// The terminal an `open_terminal` opened (or, for a script, ran in
     /// again).

@@ -31,6 +31,9 @@ pub struct Launch {
     pub env: Vec<(String, String)>,
     /// Taken out of the daemon's own variables.
     pub without: Vec<String>,
+    /// It is a shell that does not say what it runs, to be asked of the
+    /// system ([`Pty::runs_a_program`]).
+    pub watched: bool,
 }
 
 /// What comes from a program on a pseudo-terminal, on threads of its own.
@@ -56,6 +59,9 @@ pub struct Pty {
     /// What the program is called ([`stem`]).
     #[cfg(windows)]
     name: String,
+    /// What it runs, if it is watched.
+    #[cfg(windows)]
+    programs: Option<oneiric_process::Programs>,
 }
 
 /// What is typed, on its way to the program.
@@ -107,6 +113,10 @@ impl Pty {
         drop(pair.slave);
         let killer: Killer = Arc::new(Mutex::new(Some(child.clone_killer())));
         let process = child.process_id();
+        #[cfg(windows)]
+        let programs = process
+            .filter(|_| launch.watched)
+            .and_then(|process| oneiric_process::Programs::of(process).ok());
         let master: Master = Arc::new(Mutex::new(Some(pair.master)));
 
         let (sender, typed) = mpsc::channel::<Vec<u8>>();
@@ -169,6 +179,8 @@ impl Pty {
             process,
             #[cfg(windows)]
             name: stem(&launch.program.to_string_lossy()),
+            #[cfg(windows)]
+            programs,
         })
     }
 
@@ -177,9 +189,8 @@ impl Pty {
     ///
     /// On Unix that is whether the terminal's foreground is another's, so
     /// what runs in the background does not count. Windows has no
-    /// foreground: there it is whether anything but the shell itself runs
-    /// under it, which misses what a Git for Windows shell runs from its own
-    /// tools ([`oneiric_process::programs_under`]).
+    /// foreground: there it is whether anything but the shell itself was
+    /// started from it and runs, if it is [`Launch::watched`].
     pub fn runs_a_program(&self) -> bool {
         let Some(process) = self.process else {
             return false;
@@ -196,10 +207,12 @@ impl Pty {
             .is_some_and(|group| group != 0 && group != process);
         #[cfg(windows)]
         let runs = {
-            let _ = master;
+            let _ = (master, process);
             // A shell may start itself again to run a program.
-            oneiric_process::programs_under(process)
-                .is_ok_and(|names| names.iter().any(|name| stem(name) != self.name))
+            let names = self.programs.as_ref().map(oneiric_process::Programs::names);
+            names
+                .and_then(Result::ok)
+                .is_some_and(|names| names.iter().any(|name| stem(name) != self.name))
         };
         runs
     }

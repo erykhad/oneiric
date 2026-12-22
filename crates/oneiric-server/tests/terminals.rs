@@ -162,6 +162,25 @@ impl Viewer {
         }
     }
 
+    /// Close `id`, if `ask` only if nothing runs in it; whether it closed.
+    async fn close(&mut self, id: TerminalId, ask: bool) -> bool {
+        let ids = vec![id];
+        self.client
+            .close_terminals(ids.clone(), ask, ())
+            .await
+            .unwrap();
+        match self.reply().await {
+            Reply::TerminalsClosed {
+                terminal_ids,
+                running,
+            } => {
+                assert_eq!(terminal_ids, ids);
+                running.is_empty()
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
     fn terminal(&self, id: TerminalId) -> Option<&WireTerminal> {
         self.terminals.iter().find(|t| t.terminal_id == id)
     }
@@ -370,7 +389,7 @@ async fn a_shell_runs_in_the_threads_folder_for_every_client_that_looks() {
     let tabs: Vec<u64> = viewer.terminals.iter().map(|t| t.tab).collect();
     assert_eq!(tabs[0], tabs[1]);
     assert_eq!(viewer.ran(beside, "echo typed"), None);
-    viewer.client.close_terminal(beside).await.unwrap();
+    viewer.close(beside, false).await;
     viewer
         .until("the close", |viewer| viewer.terminals.len() == 1)
         .await;
@@ -635,7 +654,7 @@ async fn a_cleared_terminal_shows_nothing_of_before() {
         .unwrap();
     assert_eq!(viewer.reply().await, Reply::FileLocated(None));
 
-    viewer.client.close_terminal(id).await.unwrap();
+    viewer.close(id, false).await;
     late.until("no count", |late| late.counts.is_empty()).await;
 }
 
@@ -706,11 +725,12 @@ async fn a_terminal_outlives_a_shell_that_does_not_start() {
 /// shows when it runs one, so closing it can ask.
 #[tokio::test]
 async fn a_shell_that_marks_nothing_still_shows_that_it_runs_something() {
+    // Once it says so, it runs for sure.
     let (shell, long) = if cfg!(windows) {
-        let ping = "/c/Windows/System32/ping.exe -n 100 127.0.0.1";
-        ("C:/Program Files/Git/usr/bin/dash.exe", ping)
+        let sleeps = "/usr/bin/sh -c \"echo ru''ns; /usr/bin/sleep 100\"";
+        ("C:/Program Files/Git/usr/bin/dash.exe", sleeps)
     } else {
-        ("/bin/sh", "sleep 100")
+        ("/bin/sh", "sh -c \"echo ru''ns; sleep 100\"")
     };
     if !Path::new(shell).exists() {
         return;
@@ -756,6 +776,75 @@ async fn a_shell_that_marks_nothing_still_shows_that_it_runs_something() {
         .unwrap();
     viewer
         .until("its end", |viewer| is(viewer, WireTerminalState::Idle))
+        .await;
+    // Closing does not wait for the next look.
+    viewer
+        .client
+        .terminal_input(id, format!("clear; {long}\r"))
+        .await
+        .unwrap();
+    viewer
+        .until("the command", |viewer| {
+            viewer.drawn[&id].matches("runs").count() == 2
+        })
+        .await;
+    assert!(!viewer.close(id, true).await, "it runs something");
+    viewer
+        .client
+        .terminal_input(id, "\x03".into())
+        .await
+        .unwrap();
+    let closes = async {
+        while !viewer.close(id, true).await {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    tokio::time::timeout(PATIENCE, closes)
+        .await
+        .expect("nothing runs in it once it ended");
+}
+
+/// What is to be typed waits for the prompt's mark, but not forever: the
+/// user's own files may have the shell never write one.
+#[tokio::test]
+async fn a_shell_kept_from_marking_is_typed_into_all_the_same() {
+    let (shell, other) = if cfg!(windows) {
+        ("C:/Program Files/Git/bin/bash.exe", "/usr/bin/dash")
+    } else {
+        ("/bin/bash", "/bin/sh")
+    };
+    if !Path::new(shell).exists() {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let becomes = format!("exec {other} -i\n");
+    std::fs::write(home.path().join(".bashrc"), becomes).unwrap();
+    let daemon = TestDaemon::start().await;
+    settings(
+        &daemon,
+        serde_json::json!({
+            "shell": shell,
+            "arguments": ["-i"],
+            "env": { "HOME": home.path().to_str().unwrap() },
+        }),
+    )
+    .await;
+    let root = tempfile::tempdir().unwrap();
+    let mut viewer = Viewer::connect(&daemon).await;
+    viewer.project(root.path()).await;
+    let thread = viewer.thread().await;
+    viewer.watch(thread).await;
+    let typed = Some("echo typed".to_owned());
+    let id = viewer
+        .opened(thread, WireOpenTerminal::Shell { typed })
+        .await;
+    viewer
+        .until("what was typed", |viewer| {
+            viewer
+                .drawn
+                .get(&id)
+                .is_some_and(|drawn| drawn.contains("echo typed"))
+        })
         .await;
 }
 

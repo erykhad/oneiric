@@ -271,6 +271,23 @@ impl WorkspaceView {
             // One that is not there was only text that looked like it.
             Ok(TerminalReply::Located(None)) => {}
             Ok(TerminalReply::Located(Some(file))) => self.show_file(thread_id, &file, cx),
+            // The user looks at others now: nothing was closed, or nothing
+            // here has to change.
+            Ok(TerminalReply::Closed { .. }) if self.terminal_views.thread != Some(thread_id) => {}
+            Ok(TerminalReply::Closed {
+                terminal_ids,
+                running,
+            }) => {
+                let terminals = self.model.terminals();
+                let prompt = running.iter().find_map(|id| terminals.close_prompt(*id));
+                if running.is_empty() {
+                    self.closed(&terminal_ids, window, cx);
+                } else if let Some(prompt) = prompt
+                    && !window.has_active_dialog(cx)
+                {
+                    self.confirm_close(prompt, terminal_ids, window, cx);
+                }
+            }
             Err(why) => self.model.terminals_mut().refused(thread_id, why),
         }
         cx.notify();
@@ -440,33 +457,27 @@ impl WorkspaceView {
         self.open_terminal(WireOpenTerminal::Shell { typed: None }, beside, cx);
     }
 
-    fn close_focused(&mut self, _: &CloseTerminal, window: &mut Window, cx: &mut Context<Self>) {
+    fn close_focused(&mut self, _: &CloseTerminal, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(id) = self.model.terminals().focused(&terminal::preferences(cx)) {
-            self.close_terminals(vec![id], window, cx);
+            let ask = terminal::preferences(cx).ask_before_closing;
+            self.close_terminals(vec![id], ask, cx);
         }
     }
 
-    /// Close `ids`, asking first if something runs in one.
-    fn close_terminals(
-        &mut self,
-        ids: Vec<TerminalId>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let preferences = terminal::preferences(cx);
-        let prompt = ids
-            .iter()
-            .find_map(|id| self.model.terminals().close_prompt(*id, &preferences));
-        match prompt {
-            Some(prompt) => self.confirm_close(prompt, ids, window, cx),
-            None => self.close_now(&ids, window, cx),
+    /// Close `ids`; if `ask`, only if nothing runs in any, which the daemon
+    /// knows best.
+    fn close_terminals(&mut self, ids: Vec<TerminalId>, ask: bool, cx: &mut Context<Self>) {
+        if let Some(thread_id) = self.terminal_views.thread {
+            cx.emit(WorkspaceEvent::Terminal(TerminalRequest::Close {
+                thread_id,
+                terminal_ids: ids,
+                ask,
+            }));
         }
     }
 
-    fn close_now(&mut self, ids: &[TerminalId], window: &mut Window, cx: &mut Context<Self>) {
-        for id in ids {
-            cx.emit(WorkspaceEvent::Terminal(TerminalRequest::Close(*id)));
-        }
+    /// The daemon closed `ids`.
+    fn closed(&mut self, ids: &[TerminalId], window: &mut Window, cx: &mut Context<Self>) {
         // The one that had the keyboard goes.
         window.focus(&self.focus, cx);
         // The next one in its place gets it, once the list says which.
@@ -494,8 +505,9 @@ impl WorkspaceView {
             }
             let close = {
                 let (view, ids) = (view.clone(), ids.clone());
-                move |window: &mut Window, cx: &mut gpui::App| {
-                    let _ = view.update(cx, |this, cx| this.close_now(&ids, window, cx));
+                move |_: &mut Window, cx: &mut gpui::App| {
+                    let ids = ids.clone();
+                    let _ = view.update(cx, |this, cx| this.close_terminals(ids, false, cx));
                 }
             };
             let on_enter = {
@@ -945,10 +957,11 @@ impl WorkspaceView {
                     )
                     .control_size(ControlSize::Chip)
                     .icon_size(IconSize::XSmall)
-                    .on_click(cx.listener(move |this, _, window, cx| {
+                    .on_click(cx.listener(move |this, _, _, cx| {
                         let ids = this.model.terminals().panes(number);
                         let ids = ids.iter().map(|pane| pane.terminal_id).collect();
-                        this.close_terminals(ids, window, cx);
+                        let ask = terminal::preferences(cx).ask_before_closing;
+                        this.close_terminals(ids, ask, cx);
                     })),
                 )
         });

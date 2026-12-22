@@ -5,8 +5,10 @@
 //! the user's own profile and writes the marks [`crate::Screen`] reads
 //! around the prompt: PowerShell (its text on the command line, so no
 //! execution policy is in the way), bash (as its init file, which then
-//! reads the profile bash would have) and cmd (its `PROMPT`, which cannot
-//! say how a command went). Any other shell runs as it is: its terminal
+//! reads the profile bash would have), zsh (as the `.zshenv` of a folder of
+//! its own, which then hands back to the user's), fish (as a command it
+//! starts with) and cmd (its `PROMPT`, which cannot say how a command
+//! went). Any other shell runs as it is: its terminal
 //! works, without its commands told apart.
 
 use std::io;
@@ -17,6 +19,17 @@ const POWERSHELL: &str = include_str!("shell/powershell.ps1");
 /// The script bash starts with.
 const BASH: &str = include_str!("shell/bash.sh");
 const BASH_FILE: &str = "bash.sh";
+/// The script zsh starts with, in a folder of its own: zsh is told where
+/// its files are, not what they are called.
+const ZSH: &str = include_str!("shell/zshenv.zsh");
+const ZSH_FOLDER: &str = "zsh";
+const ZSH_FILE: &str = ".zshenv";
+/// Where zsh reads its files, and what tells [`ZSH`] where the user's are.
+const ZSH_HOME: &str = "ZDOTDIR";
+const ZSH_USERS_HOME: &str = "ONEIRIC_ZDOTDIR";
+/// The script fish starts with.
+const FISH: &str = include_str!("shell/fish.fish");
+const FISH_FILE: &str = "fish.fish";
 /// cmd's prompt, its own (`$P$G`) between the marks.
 /// It does not say when a command starts either ([`crate::Screen::entered`]).
 const CMD_PROMPT: &str = "$e]133;D$e\\$e]133;A$e\\$e]9;9;$P$e\\$P$G$e]133;B$e\\";
@@ -33,6 +46,8 @@ const BASH_LOGIN: &str = "ONEIRIC_SHELL_LOGIN";
 pub enum ShellKind {
     PowerShell,
     Bash,
+    Zsh,
+    Fish,
     Cmd,
     Other,
 }
@@ -46,11 +61,29 @@ pub struct Start {
     pub marks: bool,
 }
 
+impl Start {
+    /// `env`, and what the shell needs over it.
+    pub fn environment(&self, mut env: Vec<(String, String)>) -> Vec<(String, String)> {
+        // Put back by the script.
+        if self.env.iter().any(|(name, _)| name == ZSH_HOME) {
+            let set = env.iter().rfind(|(name, _)| name == ZSH_HOME);
+            let users = set
+                .map(|(_, folder)| folder.clone())
+                .or_else(|| std::env::var(ZSH_HOME).ok());
+            env.extend(users.map(|folder| (ZSH_USERS_HOME.to_owned(), folder)));
+        }
+        env.extend(self.env.iter().cloned());
+        env
+    }
+}
+
 impl ShellKind {
     pub fn of(program: &Path) -> Self {
         match stem(program).as_str() {
             "powershell" | "pwsh" => Self::PowerShell,
             "bash" => Self::Bash,
+            "zsh" => Self::Zsh,
+            "fish" => Self::Fish,
             "cmd" => Self::Cmd,
             _ => Self::Other,
         }
@@ -105,6 +138,31 @@ impl ShellKind {
                 start.args.insert(0, "--init-file".into());
                 start.marks = true;
             }
+            Self::Zsh => {
+                // Without its files, or for one command.
+                if own_way(&["-f", "--no-rcs", "-c"]) {
+                    return start;
+                }
+                let folder = as_msys_reads(&scripts.join(ZSH_FOLDER));
+                start.env.push((ZSH_HOME.into(), folder));
+                start.marks = true;
+            }
+            Self::Fish => {
+                // `-C` is another.
+                let flags = ["-c", "--command"];
+                if args.iter().any(|arg| flags.contains(&arg.as_str())) {
+                    return start;
+                }
+                let file = as_msys_reads(&scripts.join(FISH_FILE));
+                let file = file.replace('\\', "\\\\").replace('\'', "\\'");
+                start.args.extend([
+                    "--features".into(),
+                    "no-mark-prompt".into(),
+                    "--init-command".into(),
+                    format!("source '{file}'"),
+                ]);
+                start.marks = true;
+            }
             Self::Cmd => {
                 start.env.push(("PROMPT".into(), CMD_PROMPT.into()));
                 start.marks = true;
@@ -126,7 +184,9 @@ impl ShellKind {
             ],
             Self::Bash => vec!["--login".into(), "-c".into(), command.into()],
             Self::Cmd => vec!["/d".into(), "/c".into(), format!("%{CMD_LINE}%")],
-            Self::Other => vec!["-l".into(), "-c".into(), command.into()],
+            Self::Zsh | Self::Fish | Self::Other => {
+                vec!["-l".into(), "-c".into(), command.into()]
+            }
         };
         let env = match self {
             Self::Cmd => vec![(CMD_LINE.into(), cmd_line(command))],
@@ -164,12 +224,20 @@ impl ShellKind {
         }
         match self {
             Self::PowerShell => text.replace('\t', "    ").replace('\n', SHIFT_ENTER),
-            _ if takes_pastes => format!("\x1b[200~{}\x1b[201~", text.replace('\n', "\r")),
+            // They read a paste at any time, but ask for one only once the
+            // prompt is drawn.
+            Self::Zsh | Self::Fish => paste(&text),
+            _ if takes_pastes => paste(&text),
             // Ctrl+V has the next key taken as text, in every line editor
             // of old.
             _ => text.replace('\t', "\x16\t").replace('\n', "\x16\n"),
         }
     }
+}
+
+/// `text` marked as pasted.
+fn paste(text: &str) -> String {
+    format!("\x1b[200~{}\x1b[201~", text.replace('\n', "\r"))
 }
 
 /// A command line for cmd that has another cmd run `command`, its exit code
@@ -194,6 +262,16 @@ fn cmd_line(command: &str) -> String {
         out.push(c);
     }
     out + "^\""
+}
+
+/// `path` as a shell made for Unix takes it, on Windows too.
+fn as_msys_reads(path: &Path) -> String {
+    let path = path.to_string_lossy();
+    if cfg!(windows) {
+        path.replace('\\', "/")
+    } else {
+        path.into_owned()
+    }
 }
 
 /// What a shell is called, for people: `PowerShell`, `bash`, `zsh`.
@@ -225,12 +303,18 @@ pub fn default_args(kind: ShellKind) -> Vec<String> {
 
 /// Put the scripts shells start with in the folder `scripts`.
 pub fn write_scripts(scripts: &Path) -> io::Result<()> {
-    std::fs::create_dir_all(scripts)?;
-    let file = scripts.join(BASH_FILE);
-    if std::fs::read_to_string(&file).is_ok_and(|text| text == BASH) {
-        return Ok(());
+    let zsh = scripts.join(ZSH_FOLDER);
+    std::fs::create_dir_all(&zsh)?;
+    for (file, script) in [
+        (scripts.join(BASH_FILE), BASH),
+        (zsh.join(ZSH_FILE), ZSH),
+        (scripts.join(FISH_FILE), FISH),
+    ] {
+        if !std::fs::read_to_string(&file).is_ok_and(|text| text == script) {
+            std::fs::write(file, script)?;
+        }
     }
-    std::fs::write(file, BASH)
+    Ok(())
 }
 
 /// The user's own shell: `find` looks a program up on `PATH`.
@@ -262,7 +346,9 @@ mod tests {
             ("pwsh.EXE", ShellKind::PowerShell, "PowerShell"),
             ("/x/powershell.exe", ShellKind::PowerShell, "PowerShell"),
             ("cmd.exe", ShellKind::Cmd, "cmd"),
-            ("/bin/zsh", ShellKind::Other, "zsh"),
+            ("/bin/zsh", ShellKind::Zsh, "zsh"),
+            ("/opt/homebrew/bin/fish", ShellKind::Fish, "fish"),
+            ("/bin/dash", ShellKind::Other, "dash"),
         ] {
             assert_eq!(ShellKind::of(Path::new(program)), kind, "{program}");
             assert_eq!(name(Path::new(program)), called);
@@ -286,6 +372,8 @@ mod tests {
         for (kind, own) in [
             (ShellKind::Bash, args(&["--rcfile", "mine"])),
             (ShellKind::PowerShell, args(&["-File", "mine.ps1"])),
+            (ShellKind::Zsh, args(&["-f"])),
+            (ShellKind::Fish, args(&["-c", "ls"])),
             (ShellKind::Other, args(&["-l"])),
         ] {
             let start = kind.interactive(&own, Path::new("scripts"));
@@ -300,12 +388,36 @@ mod tests {
     }
 
     #[test]
+    fn zsh_is_told_where_the_users_files_are() {
+        let start = ShellKind::Zsh.interactive(&args(&["-l"]), Path::new("scripts"));
+        assert_eq!(start.args, args(&["-l"]));
+        let own = |home: &str| vec![(ZSH_HOME.to_owned(), home.to_owned())];
+        let env = start.environment(own("/home/me/zsh"));
+        let last = |name| env.iter().rfind(|(set, _)| set == name).unwrap().1.as_str();
+        assert_eq!(last(ZSH_HOME), "scripts/zsh");
+        assert_eq!(last(ZSH_USERS_HOME), "/home/me/zsh");
+        // No other shell is told.
+        let bash = ShellKind::Bash.interactive(&[], Path::new("scripts"));
+        assert_eq!(bash.environment(own("/x")), own("/x"));
+    }
+
+    #[test]
+    fn fish_reads_the_script_whatever_its_folder_is_called() {
+        let start = ShellKind::Fish.interactive(&args(&["-l"]), Path::new("it's"));
+        assert_eq!(start.args.last().unwrap(), r"source 'it\'s/fish.fish'");
+        assert_eq!(start.args[0], "-l");
+    }
+
+    #[test]
     fn a_command_is_typed_without_running_a_line_of_it() {
         let text = "cat <<E\r\n\ta\x03\nE\n";
         let bash = ShellKind::Bash;
         assert_eq!(bash.typing("ls -l\n", true), "ls -l");
         assert_eq!(bash.typing(text, true), "\x1b[200~cat <<E\r\ta\rE\x1b[201~");
         assert_eq!(bash.typing(text, false), "cat <<E\x16\n\x16\ta\x16\nE");
+        for shell in [ShellKind::Zsh, ShellKind::Fish] {
+            assert_eq!(shell.typing(text, false), bash.typing(text, true));
+        }
         let typed = ShellKind::PowerShell.typing("a\nb", true);
         assert_eq!(typed, format!("a{SHIFT_ENTER}b"));
         assert!(!ShellKind::Cmd.takes_lines());

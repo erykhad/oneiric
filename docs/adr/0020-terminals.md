@@ -59,21 +59,30 @@ draws anything.
   oneiric knows are started with a script that writes `OSC 133` and `633`
   around each prompt: PowerShell (on its command line, so no execution
   policy is in the way), bash (as its init file, which then reads the
-  user's), cmd (its `PROMPT`, which cannot say how a command went, or
-  that one started: that is taken from what is typed). A command the shell
-  does not name is read off the screen. Any other shell works without its
-  commands told apart; zsh and fish wait for a machine to test them on.
-  Whether one runs something, which closing its terminal asks about, the
-  system says: on Unix, whether another program is in the terminal's
-  foreground (as Orca asks), so what runs in the background does not
-  count; on Windows, which has no foreground, whether a program runs under
-  the shell (as VS Code asks), which misses what a Git for Windows shell
-  runs from its own tools. It is looked at half a second after something
-  is typed or drawn. Marks alone (Ghostty) would ask about every idle shell
-  that has none. A mark becomes a hyperlink
+  user's), zsh (as the `.zshenv` of a folder `ZDOTDIR` names, which puts
+  the user's back at once, so zsh reads every other file by itself), fish
+  (as a command it starts with, its own marks turned off: they do not say
+  where a prompt ends), cmd (its `PROMPT`, which cannot say how a command
+  went, or that one started: that is taken from what is typed). A command
+  the shell does not name is read off the screen. A mark becomes a hyperlink
   (`oneiric-prompt:<n>`) on the prompt's cells, so where a command
   starts scrolls, wraps and is cleared with its text, in the daemon and in
   every client, with no line numbers to keep in step.
+- **Closing asks if something runs, and the daemon says whether.** A client
+  asks to close (`close_terminals` with `ask`), and is told what runs
+  instead if something does, so the answer is as of that moment. A shell
+  that marks its commands says so itself. Any other shell works without its
+  commands told apart, and the system says: on Unix, whether another
+  program is in the terminal's foreground (as Orca asks), so what runs in
+  the background does not count; on Windows, which has no foreground,
+  whether anything started from the shell still runs. A job object tells
+  that, since a Git for Windows shell's own tools lose their parent, which
+  is why VS Code misses them. Those shells have their tools leave any job
+  they may, so this one lets none: in such a shell, a program that insists
+  on leaving a job does not start. Shells that mark their commands have no
+  job. For the list, the system is asked half a second after something is
+  typed or drawn. Marks alone (Ghostty) would ask about every idle shell
+  that has none.
 - **Observed, not logged.** Terminals are no events: no decision reads
   them, and a busy one writes megabytes. What each thread's showed is
   kept in `terminals/thread-<id>.json` in the state directory, written at
@@ -172,5 +181,5 @@ draws anything.
   (`terminal_counts`), whether or not it follows one, for the count on the
   button.
 - A terminal has one size, the last client's to say.
-- Next: marks for zsh and fish, searching a terminal, notifications when one rings
+- Next: searching a terminal, notifications when one rings
   the bell, and a thread's setup script.

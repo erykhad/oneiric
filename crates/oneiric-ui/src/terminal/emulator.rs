@@ -173,7 +173,14 @@ impl Emulator {
         for block in blocks {
             match self.blocks.iter_mut().find(|old| old.id == block.id) {
                 Some(old) => *old = block,
-                None => self.blocks.push(block),
+                None => {
+                    // As the daemon does: nothing was run at the last one.
+                    let unused = |last: &WireBlock| last.state == WireBlockState::Prompt;
+                    if self.blocks.last().is_some_and(unused) {
+                        self.blocks.pop();
+                    }
+                    self.blocks.push(block);
+                }
             }
         }
         let reports = std::mem::take(&mut *self.reports.0.borrow_mut());

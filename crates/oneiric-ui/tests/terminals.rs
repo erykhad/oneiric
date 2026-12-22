@@ -8,7 +8,7 @@ use gpui::{
     Entity, Focusable as _, Modifiers, MouseButton, TestAppContext, VisualTestContext, point, px,
     size,
 };
-use oneiric_protocol::terminal::{TerminalId, WireBlockState, WireOpenTerminal, WireTerminalState};
+use oneiric_protocol::terminal::{TerminalId, WireBlockState, WireOpenTerminal};
 use oneiric_protocol::transcript::WireEntry;
 use oneiric_protocol::{ThreadId, WireCommand};
 use oneiric_ui::elements::selector;
@@ -208,25 +208,41 @@ fn a_split_shows_the_new_terminal_beside_the_last(cx: &mut TestAppContext) {
 /// not to ask.
 #[gpui::test]
 fn closing_what_runs_asks_first(cx: &mut TestAppContext) {
-    let (view, recorder, _, cx) = showing(cx, "terminal-panel");
-    let running = cx.update(|_, cx| {
-        let terminals = view.read(cx).model().terminals();
-        terminals.terminal(TerminalId::new(2)).unwrap().state
-    });
-    assert_eq!(running, WireTerminalState::Running);
+    let (view, recorder, thread_id, cx) = showing(cx, "terminal-panel");
+    let id = TerminalId::new(2);
+    let close = |ask| TerminalRequest::Close {
+        thread_id,
+        terminal_ids: vec![id],
+        ask,
+    };
+    let answer = |cx: &mut VisualTestContext, running| {
+        view.update_in(cx, |view, window, cx| {
+            let reply = TerminalReply::Closed {
+                terminal_ids: vec![id],
+                running,
+            };
+            view.terminal_reply(thread_id, Ok(reply), window, cx);
+        });
+        cx.run_until_parked();
+    };
     click(cx, "terminal-tab-2");
     recorder.take_terminal();
     click(cx, "terminal-tab-close-2");
-    cx.run_until_parked();
+    // The daemon knows whether something runs.
+    assert!(cx.debug_bounds(selector::TERMINAL_CLOSE_CONFIRM).is_none());
+    assert!(recorder.take_terminal().contains(&close(true)));
+    answer(cx, vec![id]);
     assert!(cx.debug_bounds(selector::TERMINAL_CLOSE_CONFIRM).is_some());
     cx.simulate_keystrokes("escape");
     cx.run_until_parked();
     assert!(cx.debug_bounds(selector::TERMINAL_CLOSE_CONFIRM).is_none());
     assert_eq!(recorder.take_terminal(), []);
-    let close = TerminalRequest::Close(TerminalId::new(2));
     click(cx, "terminal-tab-close-2");
+    answer(cx, vec![id]);
     click(cx, selector::TERMINAL_CLOSE_CONFIRM);
-    assert!(recorder.take_terminal().contains(&close));
+    assert!(recorder.take_terminal().contains(&close(false)));
+    answer(cx, Vec::new());
+    assert!(cx.debug_bounds(selector::TERMINAL_CLOSE_CONFIRM).is_none());
     cx.update(|_, cx| {
         set_preferences(
             TerminalPreferences {
@@ -238,7 +254,7 @@ fn closing_what_runs_asks_first(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
     click(cx, "terminal-tab-close-2");
-    assert!(recorder.take_terminal().contains(&close));
+    assert!(recorder.take_terminal().contains(&close(false)));
 }
 
 /// Opened again, the panel is typed into, though the daemon lists its

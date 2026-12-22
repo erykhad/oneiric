@@ -1343,19 +1343,32 @@ expression: json_schema()
         "type": "object"
       },
       {
-        "description": "End a terminal and what runs in it, and forget it. Nothing replies\nbut the list.",
+        "description": "End terminals and what runs in them, and forget them; with `ask`,\nonly if nothing runs in any. The reply is `terminals_closed`, and\nthe list follows if they were.",
         "properties": {
-          "terminal_id": {
-            "$ref": "#/$defs/TerminalId"
+          "ask": {
+            "description": "Left out while false.",
+            "type": "boolean"
+          },
+          "request_id": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "terminal_ids": {
+            "items": {
+              "$ref": "#/$defs/TerminalId"
+            },
+            "type": "array"
           },
           "type": {
-            "const": "close_terminal",
+            "const": "close_terminals",
             "type": "string"
           }
         },
         "required": [
           "type",
-          "terminal_id"
+          "request_id",
+          "terminal_ids"
         ],
         "type": "object"
       },
@@ -5562,6 +5575,38 @@ expression: json_schema()
         "required": [
           "type",
           "request_id"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "What a `close_terminals` for `terminal_ids` did: they are closed, or,\nif `running` names any, none is, for those run something.",
+        "properties": {
+          "request_id": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "running": {
+            "items": {
+              "$ref": "#/$defs/TerminalId"
+            },
+            "type": "array"
+          },
+          "terminal_ids": {
+            "items": {
+              "$ref": "#/$defs/TerminalId"
+            },
+            "type": "array"
+          },
+          "type": {
+            "const": "terminals_closed",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "request_id",
+          "terminal_ids"
         ],
         "type": "object"
       },

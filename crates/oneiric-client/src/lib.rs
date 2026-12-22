@@ -94,6 +94,12 @@ pub enum Reply {
     ScriptsFile(String),
     /// The file a `locate_file` found, if there is one.
     FileLocated(Option<WireLocatedFile>),
+    /// The terminals a `close_terminals` was for are closed, or none is, if
+    /// any is `running` something.
+    TerminalsClosed {
+        terminal_ids: Vec<TerminalId>,
+        running: Vec<TerminalId>,
+    },
 }
 
 /// What arrives on a connection.
@@ -454,10 +460,21 @@ impl<K> Client<K> {
             .await
     }
 
-    /// End a terminal, and forget it.
-    pub async fn close_terminal(&mut self, terminal_id: TerminalId) -> Result<(), ClientError> {
-        self.send(&ClientMessage::CloseTerminal { terminal_id })
-            .await
+    /// End terminals, and forget them; if `ask`, only if nothing runs in
+    /// any. Its reply arrives as [`Incoming::Reply`] with `key`:
+    /// [`Reply::TerminalsClosed`].
+    pub async fn close_terminals(
+        &mut self,
+        terminal_ids: Vec<TerminalId>,
+        ask: bool,
+        key: K,
+    ) -> Result<(), ClientError> {
+        self.request(key, |request_id| ClientMessage::CloseTerminals {
+            request_id,
+            terminal_ids,
+            ask,
+        })
+        .await
     }
 
     /// Read the scripts thread `thread_id` can run; they arrive as
@@ -556,6 +573,17 @@ impl<K> Client<K> {
                 request_id,
                 ref file,
             } => (request_id, Reply::FileLocated(file.clone())),
+            ServerMessage::TerminalsClosed {
+                request_id,
+                ref terminal_ids,
+                ref running,
+            } => (
+                request_id,
+                Reply::TerminalsClosed {
+                    terminal_ids: terminal_ids.clone(),
+                    running: running.clone(),
+                },
+            ),
             other => return Incoming::Message(other),
         };
         match self.awaiting.iter().position(|(id, _)| *id == request_id) {

@@ -260,6 +260,15 @@ impl Screen {
         let (kind, rest) = mark.split_once(';').unwrap_or((mark, ""));
         match kind {
             "A" => {
+                // One where nothing was run, or drawn again: line editors
+                // do as they like, and many would push commands out.
+                if self
+                    .blocks
+                    .last()
+                    .is_some_and(|last| last.state == BlockState::Prompt)
+                {
+                    self.blocks.pop();
+                }
                 let id = self.next_block;
                 self.next_block += 1;
                 self.blocks.push(Block {
