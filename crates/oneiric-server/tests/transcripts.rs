@@ -489,12 +489,21 @@ async fn a_running_subagent_is_followed_as_it_goes() {
     let mut entries = Vec::new();
     let mut ended = None;
     let mut seen_running_activity = false;
+    // The subagent can end before its transcript answers the watch (a
+    // slow machine), so wait for both: the transcript then holds it all.
+    let mut transcript_seen = false;
     let wait = async {
         loop {
             match client.next_message().await.unwrap() {
                 Incoming::Message(ServerMessage::SubagentTranscript {
                     entries: so_far, ..
-                }) => entries = so_far,
+                }) => {
+                    entries = so_far;
+                    transcript_seen = true;
+                    if ended.is_some() {
+                        return;
+                    }
+                }
                 Incoming::Message(ServerMessage::SubagentChanged { entry, .. }) => {
                     let index = entry.index as usize;
                     if index < entries.len() {
@@ -508,7 +517,9 @@ async fn a_running_subagent_is_followed_as_it_goes() {
                     seen_running_activity |= task.status.is_none() && task.activity.is_some();
                     if task.status.is_some() {
                         ended = Some(task);
-                        return;
+                        if transcript_seen {
+                            return;
+                        }
                     }
                 }
                 _ => {}
@@ -517,7 +528,7 @@ async fn a_running_subagent_is_followed_as_it_goes() {
     };
     tokio::time::timeout(Duration::from_secs(10), wait)
         .await
-        .unwrap_or_else(|_| panic!("the subagent never ended"));
+        .unwrap_or_else(|_| panic!("the subagent never ended, or its transcript never came"));
     let ended = ended.unwrap();
     assert_eq!(ended.status, Some(WireTaskStatus::Completed));
     assert_eq!(ended.tool_uses, 2);
