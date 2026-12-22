@@ -130,6 +130,7 @@ async fn a_threads_commits_say_who_made_each_and_follow_the_git_button() {
     };
     assert_eq!(send(&mut client, project).await, Reply::Accepted);
     let thread = WireCommand::CreateThreadInWorktree {
+        setup: Default::default(),
         model: None,
         start: None,
         title: "t".into(),
@@ -187,6 +188,19 @@ async fn a_threads_commits_say_who_made_each_and_follow_the_git_button() {
     let head = git(&worktree, &["rev-parse", "HEAD"]);
     assert_eq!(commits.local[0].sha, head.trim());
     assert!(head.starts_with(&commits.local[0].short_sha));
+
+    // The commit shows as soon as git made it; the action ends after that.
+    let ended = async {
+        let is_end = |event: &oneiric_core::Event| {
+            matches!(event, oneiric_core::Event::GitActionEnded { .. })
+        };
+        while !daemon.events().iter().any(is_end) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), ended)
+        .await
+        .expect("the commit never ended");
 
     // Pushed with the git button, they move to the remote's.
     let push = WireCommand::RunGitAction {

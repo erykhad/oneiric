@@ -12,15 +12,15 @@ mod workspace;
 pub use menu_bar::MenuBar;
 pub use workspace::{
     ALLOW_ALL_EDITS_LABEL, ALWAYS_ALLOW_LABEL, Account, AlwaysButton, ApprovalCard, Banner, Center,
-    DELETE_THREAD_LABEL, DeletePrompt, FullScreenToggle, Group, ModeChip, NEW_THREAD_LABEL,
-    NO_PROJECT, PaletteThread, ProjectRow, Restore, RightPanel, RightTab, RowMenu, RowStatus,
-    Selection, SidebarBody, SidebarEntry, Target, ThreadRow, WorkspaceModel,
+    DELETE_THREAD_LABEL, DeletePrompt, FullScreenToggle, Group, NEW_THREAD_LABEL, NO_PROJECT,
+    PaletteThread, ProjectRow, Restore, RightPanel, RightTab, RowMenu, RowStatus, Selection,
+    SidebarBody, SidebarEntry, Target, ThreadRow, WorkspaceModel,
 };
 pub use workspace::{
     CHANGES_FIXTURES, CONVERSATION_FIXTURES, GITHUB_FIXTURES, HISTORY_FIXTURES,
-    MESSAGE_PLACEHOLDER, PULL_REQUESTS_FIXTURES, QUEUE_PLACEHOLDER, QueueEntry, QueueList,
-    RETRY_SETUP_LABEL, SKIP_SETUP_LABEL, SUBAGENTS_FIXTURES, SetupStepRow, SetupSteps, StepError,
-    StepState, TITLE_PLACEHOLDER,
+    MESSAGE_PLACEHOLDER, OFFLINE_PLACEHOLDER, PULL_REQUESTS_FIXTURES, QUEUE_PLACEHOLDER,
+    QueueEntry, QueueList, RETRY_SETUP_LABEL, SKIP_SETUP_LABEL, SUBAGENTS_FIXTURES, SetupStepRow,
+    SetupSteps, StepError, StepState, TASK_PLACEHOLDER,
 };
 pub use workspace::{CommitBoxState, CommitDraft, GitClick, GitGuard, GuardAnswer};
 
@@ -28,7 +28,10 @@ pub mod auto_resume;
 pub mod cards;
 pub mod changes;
 pub mod commits;
+pub mod composer;
+pub mod context_meter;
 pub mod git_bar;
+pub mod mode_choice;
 pub mod model_choice;
 pub mod pull_request;
 pub mod pull_request_panel;

@@ -143,6 +143,7 @@ async fn project(client: &mut Client<()>, root: &Path) {
 
 async fn start(client: &mut Client<()>, start: WireStartFrom) -> ThreadId {
     let command = WireCommand::CreateThreadInWorktree {
+        setup: Default::default(),
         model: None,
         title: "t".into(),
         project_id: ProjectId::new(1),
@@ -184,7 +185,7 @@ async fn until_row(
                 })
                 && done(&thread)
             {
-                return thread;
+                return *thread;
             }
         }
     };
@@ -304,6 +305,7 @@ async fn an_issue_goes_before_the_first_message_in_the_projects_own_checkout() {
     project(&mut client, &app).await;
 
     let command = WireCommand::CreateThread {
+        setup: Default::default(),
         title: "CSV export breaks on emoji".into(),
         project_id: Some(ProjectId::new(1)),
         model: None,
@@ -322,7 +324,7 @@ async fn an_issue_goes_before_the_first_message_in_the_projects_own_checkout() {
                 && thread.thread_id == id
                 && thread.seed.is_some()
             {
-                return thread;
+                return *thread;
             }
         }
     };

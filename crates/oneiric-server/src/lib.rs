@@ -57,16 +57,18 @@ use oneiric_engine::{EngineError, EngineHandle, TaskChange, TranscriptChange};
 use oneiric_protocol::settings::{ClaudePermissionMode, SettingOverride};
 use oneiric_protocol::{ClientMessage, PROTOCOL_VERSION, ServerMessage};
 use oneiric_provider_claude::{
-    ClaudeConfig, CommitDrafter, ConfigFeed, PermissionMode, StatusFeed, StatusReport, UsageFeed,
-    UsageReport,
+    ClaudeConfig, CommandLister, CommitDrafter, ConfigFeed, PermissionMode, StatusFeed,
+    StatusReport, UsageFeed, UsageReport,
 };
 use oneiric_settings::{Loaded, SettingsWriter, WriteError};
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::JoinSet;
 
+mod attachments;
 mod claude;
 mod commit;
+mod composer;
 mod git_actions;
 mod git_status;
 mod github;
@@ -94,6 +96,8 @@ struct Shared {
     github: github::GithubFeed,
     /// The user's `gh`, for listing what a worktree may start from.
     gh: std::sync::Arc<dyn oneiric_github::Gh>,
+    /// The commands and skills Claude offers, kept for every connection.
+    commands: composer::Commands,
     streaming: StreamingFeed,
     /// Becomes `true` when the server shuts down.
     shutdown: watch::Receiver<bool>,
@@ -134,13 +138,16 @@ impl DaemonSettings {
 }
 
 /// What the daemon has the user's `claude` do besides a thread's turns:
-/// read the plan usage while clients watch it, check its setup, and draft
-/// commit messages.
+/// read the plan usage while clients watch it, check its setup, draft
+/// commit messages, and say which commands and skills it offers.
 #[derive(Clone)]
 pub struct ClaudeServices {
     pub usage: UsageFeed,
     pub providers: StatusFeed,
     pub drafter: std::sync::Arc<dyn CommitDrafter>,
+    pub commands: std::sync::Arc<dyn CommandLister>,
+    /// Where the images users paste for it are kept (an absolute path).
+    pub images: std::path::PathBuf,
 }
 
 /// What the adapter needs of `loaded`: the path the settings give claude
@@ -233,12 +240,14 @@ pub async fn serve_until(
     let (closing, closed) = watch::channel(false);
     let gh = std::sync::Arc::clone(&github.gh);
     let github = github::monitor(github, engine.clone());
+    let commands = composer::Commands::new(std::sync::Arc::clone(&claude.commands));
     let app = Router::new().route("/ws", get(upgrade)).with_state(Shared {
         engine,
         settings,
         claude,
         github,
         gh,
+        commands,
         streaming,
         shutdown: closed,
     });
@@ -257,6 +266,11 @@ async fn until_closing(shutdown: &mut watch::Receiver<bool>) {
     }
 }
 
+/// The largest message a client may send: room for the largest image kept,
+/// in base64, so one too large is refused in words rather than by closing
+/// the connection.
+const MAX_MESSAGE: usize = 2 * composer::MAX_IMAGE;
+
 async fn upgrade(
     ws: WebSocketUpgrade,
     headers: HeaderMap,
@@ -266,11 +280,13 @@ async fn upgrade(
         tracing::warn!(reason, "refused websocket upgrade");
         return (StatusCode::FORBIDDEN, reason).into_response();
     }
-    ws.on_upgrade(move |socket| async move {
-        if let Err(err) = Connection::new(socket, shared).run().await {
-            tracing::debug!(%err, "connection closed with error");
-        }
-    })
+    ws.max_message_size(MAX_MESSAGE)
+        .max_frame_size(MAX_MESSAGE)
+        .on_upgrade(move |socket| async move {
+            if let Err(err) = Connection::new(socket, shared).run().await {
+                tracing::debug!(%err, "connection closed with error");
+            }
+        })
 }
 
 #[derive(Debug)]
@@ -331,6 +347,10 @@ struct Connection {
     drafter: std::sync::Arc<dyn CommitDrafter>,
     /// The user's `gh`, which lists what a worktree may start from.
     github_gh: std::sync::Arc<dyn oneiric_github::Gh>,
+    /// The commands and skills Claude offers in a folder.
+    commands: composer::Commands,
+    /// Where pasted images are kept.
+    images: std::path::PathBuf,
     /// Commit messages being drafted for this client, and start points
     /// being listed, each ending in its reply; dropped (and their
     /// `claude` or `gh` killed) with the connection.
@@ -417,6 +437,8 @@ impl Connection {
             pull_request_dones,
             pull_request_marks: None,
             github_gh: shared.gh,
+            commands: shared.commands,
+            images: shared.claude.images,
             streaming_feed: shared.streaming,
             transcript: None,
             subagent: None,
@@ -823,6 +845,43 @@ impl Connection {
                 let task = self.drafts.spawn(async move {
                     start_from::reply(request_id, start_from::find(root, kind, query, gh).await)
                 });
+                self.draft_requests.insert(task.id(), request_id);
+                Ok(())
+            }
+            Ok(ClientMessage::FindFiles {
+                request_id,
+                place,
+                query,
+            }) => {
+                let folder = composer::folder(&self.engine, place)
+                    .await
+                    .map_err(ConnectionError::Engine)?;
+                let task = self
+                    .drafts
+                    .spawn(composer::files(request_id, folder, query));
+                self.draft_requests.insert(task.id(), request_id);
+                Ok(())
+            }
+            Ok(ClientMessage::ListSlashCommands { request_id, place }) => {
+                let folder = composer::folder(&self.engine, place)
+                    .await
+                    .map_err(ConnectionError::Engine)?;
+                let commands = self.commands.clone();
+                let task = self
+                    .drafts
+                    .spawn(async move { commands.reply(request_id, folder).await });
+                self.draft_requests.insert(task.id(), request_id);
+                Ok(())
+            }
+            Ok(ClientMessage::SaveImage {
+                request_id,
+                media_type,
+                data,
+            }) => {
+                let images = self.images.clone();
+                let task = self
+                    .drafts
+                    .spawn(composer::save_image(request_id, images, media_type, data));
                 self.draft_requests.insert(task.id(), request_id);
                 Ok(())
             }

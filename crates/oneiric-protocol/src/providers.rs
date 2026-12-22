@@ -43,6 +43,10 @@ pub struct WireModel {
     pub label: String,
     /// What the program says about it (`Opus 5.5 · For complex work`).
     pub description: Option<String>,
+    /// How hard it can be told to think, least first (`low` to `max`), as
+    /// `set_thread_effort` takes it; left out when it takes no level.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub efforts: Vec<String>,
     /// It is the program's own pick, what it uses when no model is set:
     /// choosing it is the model setting unset.
     #[serde(default)]

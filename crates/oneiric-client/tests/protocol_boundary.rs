@@ -26,6 +26,7 @@ fn message(incoming: Incoming<()>) -> ServerMessage {
 /// Create a thread in no project; the reply names it.
 async fn create_thread(daemon: &TestDaemon, title: &str) -> ThreadId {
     let command = WireCommand::CreateThread {
+        setup: Default::default(),
         issue: None,
         model: None,
         title: title.into(),
@@ -65,6 +66,7 @@ async fn daemon_creates_a_thread_and_streams_its_row() {
     client
         .send_command(
             WireCommand::CreateThread {
+                setup: Default::default(),
                 issue: None,
                 model: None,
                 title: "Fix login".into(),
@@ -101,6 +103,7 @@ async fn daemon_rejects_invalid_commands() {
     client
         .send_command(
             WireCommand::CreateThread {
+                setup: Default::default(),
                 issue: None,
                 model: None,
                 title: " ".into(),
@@ -127,6 +130,7 @@ async fn daemon_sends_what_changed_on_resume() {
     first
         .send_command(
             WireCommand::CreateThread {
+                setup: Default::default(),
                 issue: None,
                 model: None,
                 title: "one".into(),
@@ -267,6 +271,7 @@ async fn daemon_keeps_projects_and_their_threads() {
     };
     assert_eq!(send(&daemon, create_project()).await, Reply::Accepted);
     let thread = WireCommand::CreateThread {
+        setup: Default::default(),
         issue: None,
         model: None,
         title: "Fix login".into(),
@@ -284,6 +289,7 @@ async fn daemon_keeps_projects_and_their_threads() {
     };
     assert_eq!(reason, format!("{root} is already the project \"oneiric\""));
     let orphan = WireCommand::CreateThread {
+        setup: Default::default(),
         issue: None,
         model: None,
         title: "x".into(),
@@ -348,6 +354,7 @@ async fn daemon_unarchives_one_thread_of_an_archived_project() {
     assert_eq!(send(&daemon, project).await, Reply::Accepted);
     for title in ["opened", "stays hidden"] {
         let thread = WireCommand::CreateThread {
+            setup: Default::default(),
             issue: None,
             model: None,
             title: title.into(),
@@ -435,6 +442,7 @@ async fn daemon_archives_and_unarchives_rows() {
     };
     assert!(project.archived_at_ms.is_some());
     let thread = WireCommand::CreateThread {
+        setup: Default::default(),
         issue: None,
         model: None,
         title: "x".into(),
@@ -467,6 +475,7 @@ async fn daemon_deletes_rows() {
     let project = WireCommand::CreateProject { root, name: None };
     assert_eq!(send(&daemon, project).await, Reply::Accepted);
     let in_project = WireCommand::CreateThread {
+        setup: Default::default(),
         issue: None,
         model: None,
         title: "in it".into(),
@@ -557,6 +566,7 @@ async fn daemon_reports_a_write_it_could_not_commit_as_failed() {
     client
         .send_command(
             WireCommand::CreateThread {
+                setup: Default::default(),
                 issue: None,
                 model: None,
                 title: "Fix login".into(),

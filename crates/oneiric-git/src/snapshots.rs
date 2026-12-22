@@ -16,7 +16,7 @@
 //! Needs git 2.31 or newer (`--path-format=absolute`,
 //! `--diff-merges=first-parent`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -135,6 +135,154 @@ impl Git {
         let start = turn_ref(thread, turn, TurnPoint::Start);
         let end = turn_ref(thread, turn, TurnPoint::End);
         self.tree_changes(dir, &[&start, &end])
+    }
+
+    /// Put the files that changed while thread `thread`'s turn `turn` ran
+    /// back as its start snapshot has them: changed and deleted ones
+    /// restored, added ones removed. Nothing is touched if one of them was
+    /// changed again since the turn ended, or if a snapshot cannot tell
+    /// what the turn did to it (what git ignores changed, or it is another
+    /// repository), so no other work is lost; nor are the index, branches
+    /// and history. Files that are as they were already (put back by hand,
+    /// or by an undo that was cut short) stay. Returns how many went back.
+    pub fn undo_turn(&self, dir: &Path, thread: u64, turn: u64) -> Result<u64, GitError> {
+        let start = turn_ref(thread, turn, TurnPoint::Start);
+        let end = turn_ref(thread, turn, TurnPoint::End);
+        for refname in [&start, &end] {
+            self.run(dir, ["rev-parse", "--verify", "--quiet", refname])
+                .map_err(|_| {
+                    GitError::Failed(
+                        "The files as they were around this turn were not recorded.".into(),
+                    )
+                })?;
+        }
+        let changed = self.tree_diff(dir, &start, &end)?;
+        // A snapshot leaves out what git ignores, so once that changed, a
+        // file may be in only one of the two without the turn touching it.
+        if changed
+            .iter()
+            .any(|file| file.path.rsplit('/').next() == Some(".gitignore"))
+        {
+            return Err(refused(
+                "it changed what git ignores, so its files cannot be told from yours",
+            ));
+        }
+        if let Some(repository) = changed.iter().find(|file| file.is_repository()) {
+            return Err(refused(&format!(
+                "{} is a repository of its own",
+                repository.path
+            )));
+        }
+        let now = self.working_tree(dir)?;
+        let paths = |files: Vec<TreeChange>| -> HashSet<String> {
+            files.into_iter().map(|file| file.path).collect()
+        };
+        let since_start = paths(self.tree_diff(dir, &start, &now)?);
+        let since_end = paths(self.tree_diff(dir, &end, &now)?);
+        let left: Vec<&TreeChange> = changed
+            .iter()
+            .filter(|file| since_start.contains(&file.path))
+            .collect();
+        // Trees name files from the repository's top.
+        let top = self.run(dir, ["rev-parse", "--show-toplevel"])?;
+        let top = PathBuf::from(String::from_utf8_lossy(&top).trim());
+        let later: Vec<String> = left
+            .iter()
+            .filter(|file| {
+                since_end.contains(&file.path)
+                    // One the turn deleted that is there again, though git
+                    // ignores it now.
+                    || (file.deleted() && fs::symlink_metadata(top.join(&file.path)).is_ok())
+            })
+            .map(|file| file.path.clone())
+            .collect();
+        if !later.is_empty() {
+            return Err(GitError::Failed(format!(
+                "Changed again since this turn, so nothing was undone: {}",
+                listed(&later)
+            )));
+        }
+        let (added, before): (Vec<&TreeChange>, Vec<&TreeChange>) =
+            left.iter().copied().partition(|file| file.added());
+        // One git ignores may have been there before the turn, unseen.
+        if !added.is_empty() {
+            let args = ["check-ignore", "--no-index", "-z", "--stdin"];
+            let ignored = self.run_with(&top, args, &[], Some(&pathspecs(&added)), &[0, 1])?;
+            let ignored: Vec<String> = ignored
+                .split(|byte| *byte == 0)
+                .filter(|path| !path.is_empty())
+                .map(|path| String::from_utf8_lossy(path).into_owned())
+                .collect();
+            if !ignored.is_empty() {
+                return Err(refused(&format!(
+                    "git ignores {}, so it may have been there before",
+                    listed(&ignored)
+                )));
+            }
+        }
+        // First, so what the turn put in a deleted file's or folder's place
+        // is out of the way.
+        for file in &added {
+            let path = top.join(&file.path);
+            match fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(GitError::Failed(format!(
+                        "Could not remove {}: {err}. Undo it again to go on.",
+                        file.path
+                    )));
+                }
+            }
+            // The folders it was made in, as far as they are empty now.
+            let mut folder = path.parent();
+            while let Some(empty) = folder.filter(|folder| *folder != top)
+                && fs::remove_dir(empty).is_ok()
+            {
+                folder = empty.parent();
+            }
+        }
+        if !before.is_empty() {
+            let source = format!("--source={start}");
+            let args = [
+                "--literal-pathspecs",
+                "restore",
+                &source,
+                "--worktree",
+                "--pathspec-from-file=-",
+                "--pathspec-file-nul",
+            ];
+            self.run_with(&top, args, &[], Some(&pathspecs(&before)), &[0])?;
+        }
+        Ok(u64::try_from(left.len()).unwrap_or(u64::MAX))
+    }
+
+    /// The files that differ between trees `from` and `to`.
+    fn tree_diff(&self, dir: &Path, from: &str, to: &str) -> Result<Vec<TreeChange>, GitError> {
+        let args = ["diff-tree", "-r", "--no-renames", "--raw", "-z", from, to];
+        Ok(parse_raw(&self.run(dir, args)?))
+    }
+
+    /// Every file under `dir` git would keep: tracked, or untracked and
+    /// not ignored, relative to `dir` with `/` separators, sorted.
+    pub fn files(&self, dir: &Path) -> Result<Vec<String>, GitError> {
+        let args = [
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+        ];
+        let out = self.run(dir, args)?;
+        let mut files: Vec<String> = out
+            .split(|byte| *byte == 0)
+            .filter(|path| !path.is_empty())
+            .map(|path| String::from_utf8_lossy(path).into_owned())
+            .collect();
+        files.sort_unstable();
+        // An unmerged file is listed once per side.
+        files.dedup();
+        Ok(files)
     }
 
     /// What commit `sha` changed against its parent (everything, for a
@@ -313,6 +461,80 @@ impl Git {
         }
         Ok(capped(files))
     }
+}
+
+/// `paths` in a line: the first three, and how many more there are.
+fn listed(paths: &[String]) -> String {
+    let shown = paths.iter().take(3).map(String::as_str).collect::<Vec<_>>();
+    match paths.len() - shown.len() {
+        0 => shown.join(", "),
+        more => format!("{} and {more} more", shown.join(", ")),
+    }
+}
+
+/// Why a turn is not undone, nothing touched.
+fn refused(why: &str) -> GitError {
+    GitError::Failed(format!("This turn cannot be undone: {why}."))
+}
+
+/// The paths of `files` as git reads them from its input, each ended by a
+/// NUL.
+fn pathspecs(files: &[&TreeChange]) -> Vec<u8> {
+    files
+        .iter()
+        .flat_map(|file| file.path.bytes().chain([0]))
+        .collect()
+}
+
+/// A file that differs between two trees, with its mode in each.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TreeChange {
+    path: String,
+    old_mode: String,
+    new_mode: String,
+}
+
+/// The mode git gives a file that is not in a tree, and a repository
+/// inside another.
+const NO_FILE: &str = "000000";
+const REPOSITORY: &str = "160000";
+
+impl TreeChange {
+    fn added(&self) -> bool {
+        self.old_mode == NO_FILE
+    }
+
+    fn deleted(&self) -> bool {
+        self.new_mode == NO_FILE
+    }
+
+    fn is_repository(&self) -> bool {
+        self.old_mode == REPOSITORY || self.new_mode == REPOSITORY
+    }
+}
+
+/// `git diff-tree --raw -z`'s records: `:<mode> <mode> <sha> <sha> <status>`,
+/// then the path.
+fn parse_raw(out: &[u8]) -> Vec<TreeChange> {
+    let mut fields = out
+        .split(|byte| *byte == 0)
+        .map(|field| String::from_utf8_lossy(field).into_owned());
+    let mut files = Vec::new();
+    while let Some(record) = fields.next() {
+        let Some(modes) = record.strip_prefix(':') else {
+            continue;
+        };
+        let mut modes = modes.split(' ');
+        let (Some(old), Some(new), Some(path)) = (modes.next(), modes.next(), fields.next()) else {
+            break;
+        };
+        files.push(TreeChange {
+            path,
+            old_mode: old.to_owned(),
+            new_mode: new.to_owned(),
+        });
+    }
+    files
 }
 
 /// `files` sorted by path and cut at [`MAX_FILES`].
@@ -525,6 +747,188 @@ mod tests {
         assert_eq!(git.snapshotted_turns(root, 4).unwrap(), [1]);
         git.drop_snapshots(root, 4).unwrap();
         assert!(git.snapshotted_turns(root, 4).unwrap().is_empty());
+    }
+
+    #[test]
+    fn undoing_a_turn_puts_its_files_back_and_leaves_the_rest() {
+        let repo = repo();
+        let git = git();
+        let root = repo.path();
+        fs::write(root.join("mine.txt"), "uncommitted\n").unwrap();
+        fs::write(root.join("gone.txt"), "still here\n").unwrap();
+        let a_before = fs::read_to_string(root.join("a.txt")).unwrap();
+        git.snapshot(root, &turn_ref(4, 1, TurnPoint::Start))
+            .unwrap();
+        fs::write(root.join("a.txt"), "the turn's\n").unwrap();
+        fs::create_dir_all(root.join("made/by")).unwrap();
+        fs::write(root.join("made/by/it [1].txt"), "new\n").unwrap();
+        fs::remove_file(root.join("gone.txt")).unwrap();
+        git.snapshot(root, &turn_ref(4, 1, TurnPoint::End)).unwrap();
+        // Work of the user's own on another file since.
+        fs::write(root.join("mine.txt"), "more of mine\n").unwrap();
+
+        assert_eq!(git.undo_turn(root, 4, 1).unwrap(), 3);
+        let read = |name: &str| fs::read_to_string(root.join(name)).unwrap();
+        assert_eq!(
+            read("a.txt").replace("\r\n", "\n"),
+            a_before.replace("\r\n", "\n")
+        );
+        assert_eq!(read("gone.txt").replace("\r\n", "\n"), "still here\n");
+        assert_eq!(read("mine.txt"), "more of mine\n");
+        assert!(!root.join("made").exists());
+    }
+
+    #[test]
+    fn a_turn_whose_file_changed_since_is_not_undone_at_all() {
+        let repo = repo();
+        let git = git();
+        let root = repo.path();
+        git.snapshot(root, &turn_ref(4, 1, TurnPoint::Start))
+            .unwrap();
+        fs::write(root.join("a.txt"), "the turn's\n").unwrap();
+        fs::write(root.join("new.txt"), "new\n").unwrap();
+        git.snapshot(root, &turn_ref(4, 1, TurnPoint::End)).unwrap();
+        fs::write(root.join("a.txt"), "mine since\n").unwrap();
+
+        let refused = git.undo_turn(root, 4, 1).unwrap_err().to_string();
+        assert!(refused.contains("a.txt"), "{refused}");
+        assert_eq!(
+            fs::read_to_string(root.join("a.txt")).unwrap(),
+            "mine since\n"
+        );
+        assert!(root.join("new.txt").exists());
+        let unknown = git.undo_turn(root, 4, 2).unwrap_err().to_string();
+        assert!(unknown.contains("not recorded"), "{unknown}");
+    }
+
+    /// What git ignores is in neither snapshot, so a turn that changed that
+    /// seems to add or delete the user's own files.
+    #[test]
+    fn a_turn_that_changed_what_git_ignores_is_not_undone() {
+        let repo = repo();
+        let git = git();
+        let root = repo.path();
+        fs::write(root.join(".gitignore"), ".env\n").unwrap();
+        fs::write(root.join(".env"), "KEY=mine\n").unwrap();
+        git.snapshot(root, &turn_ref(4, 1, TurnPoint::Start))
+            .unwrap();
+        fs::write(root.join(".gitignore"), "").unwrap();
+        git.snapshot(root, &turn_ref(4, 1, TurnPoint::End)).unwrap();
+        let refused = git.undo_turn(root, 4, 1).unwrap_err().to_string();
+        assert!(refused.contains("what git ignores"), "{refused}");
+        assert_eq!(fs::read_to_string(root.join(".env")).unwrap(), "KEY=mine\n");
+    }
+
+    /// The same with the rules left alone: a file staged though ignored,
+    /// and one the turn deleted that is there again and ignored since.
+    #[test]
+    fn a_file_git_ignores_is_never_removed_or_written_over() {
+        let repo = repo();
+        let git = git();
+        let root = repo.path();
+        let exclude = root.join(".git/info/exclude");
+        fs::create_dir_all(exclude.parent().unwrap()).unwrap();
+        fs::write(&exclude, "secret.txt\n").unwrap();
+        fs::write(root.join("secret.txt"), "mine\n").unwrap();
+        fs::write(root.join("notes.txt"), "old\n").unwrap();
+        git.snapshot(root, &turn_ref(4, 1, TurnPoint::Start))
+            .unwrap();
+        git.run(root, ["add", "--force", "secret.txt"]).unwrap();
+        git.snapshot(root, &turn_ref(4, 1, TurnPoint::End)).unwrap();
+        let refused = git.undo_turn(root, 4, 1).unwrap_err().to_string();
+        assert!(refused.contains("secret.txt"), "{refused}");
+        assert!(root.join("secret.txt").exists());
+
+        git.snapshot(root, &turn_ref(4, 2, TurnPoint::Start))
+            .unwrap();
+        fs::remove_file(root.join("notes.txt")).unwrap();
+        git.snapshot(root, &turn_ref(4, 2, TurnPoint::End)).unwrap();
+        fs::write(&exclude, "secret.txt\nnotes.txt\n").unwrap();
+        fs::write(root.join("notes.txt"), "written since\n").unwrap();
+        let refused = git.undo_turn(root, 4, 2).unwrap_err().to_string();
+        assert!(refused.contains("notes.txt"), "{refused}");
+        assert_eq!(
+            fs::read_to_string(root.join("notes.txt")).unwrap(),
+            "written since\n"
+        );
+    }
+
+    /// A repository the turn cloned cannot be put back or removed: refused
+    /// before anything is touched.
+    #[test]
+    fn a_turn_that_made_a_repository_is_not_undone_by_half() {
+        let repo = repo();
+        let git = git();
+        let root = repo.path();
+        git.snapshot(root, &turn_ref(4, 1, TurnPoint::Start))
+            .unwrap();
+        fs::write(root.join("a.txt"), "the turn's\n").unwrap();
+        let inner = root.join("cloned");
+        fs::create_dir_all(&inner).unwrap();
+        git.run(&inner, ["init", "--quiet"]).unwrap();
+        fs::write(inner.join("x"), "x").unwrap();
+        git.run(&inner, ["add", "x"]).unwrap();
+        git.run(
+            &inner,
+            [
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.invalid",
+                "commit",
+                "--quiet",
+                "-m",
+                "x",
+            ],
+        )
+        .unwrap();
+        git.snapshot(root, &turn_ref(4, 1, TurnPoint::End)).unwrap();
+        let refused = git.undo_turn(root, 4, 1).unwrap_err().to_string();
+        assert!(refused.contains("cloned"), "{refused}");
+        assert_eq!(
+            fs::read_to_string(root.join("a.txt")).unwrap(),
+            "the turn's\n"
+        );
+    }
+
+    /// An undo cut short goes on: what is back already is not "changed
+    /// again". A file the turn put where a folder was makes way for it.
+    #[test]
+    fn an_undo_cut_short_can_be_run_again() {
+        let repo = repo();
+        let git = git();
+        let root = repo.path();
+        fs::create_dir_all(root.join("kept")).unwrap();
+        fs::write(root.join("kept/in.txt"), "in\n").unwrap();
+        git.snapshot(root, &turn_ref(4, 1, TurnPoint::Start))
+            .unwrap();
+        fs::remove_dir_all(root.join("kept")).unwrap();
+        fs::write(root.join("kept"), "a file now\n").unwrap();
+        fs::write(root.join("made.txt"), "new\n").unwrap();
+        git.snapshot(root, &turn_ref(4, 1, TurnPoint::End)).unwrap();
+        fs::remove_file(root.join("made.txt")).unwrap();
+
+        assert_eq!(git.undo_turn(root, 4, 1).unwrap(), 2);
+        let back = fs::read_to_string(root.join("kept/in.txt")).unwrap();
+        assert_eq!(back.replace("\r\n", "\n"), "in\n");
+        assert_eq!(git.undo_turn(root, 4, 1).unwrap(), 0, "nothing left");
+    }
+
+    #[test]
+    fn the_files_listed_are_the_ones_git_would_keep() {
+        let repo = repo();
+        let git = git();
+        let root = repo.path();
+        fs::write(root.join(".gitignore"), "out/\n").unwrap();
+        fs::create_dir_all(root.join("out")).unwrap();
+        fs::write(root.join("out/built.txt"), "x").unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/new.rs"), "x").unwrap();
+        assert_eq!(
+            git.files(root).unwrap(),
+            [".gitignore", "a.txt", "src/new.rs"]
+        );
+        assert_eq!(git.files(&root.join("src")).unwrap(), ["new.rs"]);
     }
 
     #[test]

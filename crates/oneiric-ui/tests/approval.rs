@@ -55,6 +55,8 @@ fn deny_answers_it_and_the_card_goes_when_the_row_says_so(cx: &mut TestAppContex
             view.command_outcome(id, CommandOutcome::Accepted, window, cx);
             view.upsert_thread(
                 &WireThread {
+                    context: None,
+                    effort: None,
                     model: None,
                     thread_id: ThreadId::new(THREAD),
                     project_id: Some(ProjectId::new(1)),
@@ -80,4 +82,60 @@ fn deny_answers_it_and_the_card_goes_when_the_row_says_so(cx: &mut TestAppContex
     cx.run_until_parked();
     assert!(cx.debug_bounds(DENY).is_none());
     assert!(cx.debug_bounds(selector::MESSAGE_INPUT).is_some());
+}
+
+/// The card's keys answer it from the composer, but only while nothing is
+/// typed there: Enter then sends what is.
+#[gpui::test]
+fn enter_allows_and_esc_denies_while_nothing_is_typed(cx: &mut TestAppContext) {
+    let (_view, recorder, cx) = open(cx, WorkspaceModel::fixture_with_approval());
+    click(cx, selector::MESSAGE_INPUT);
+    cx.simulate_input("wait");
+    cx.simulate_keystrokes("escape");
+    assert!(recorder.sent().is_empty());
+    cx.simulate_keystrokes("enter");
+    assert!(matches!(
+        &recorder.sent()[..],
+        [WireCommand::SendMessage { text, .. }] if text == "wait"
+    ));
+    // Held down, it does not go on to allow the call.
+    cx.simulate_keystrokes("enter enter enter");
+    assert_eq!(recorder.sent().len(), 1);
+    let pause = std::time::Duration::from_secs(2);
+    cx.executor().advance_clock(pause);
+    cx.simulate_keystrokes("enter");
+    assert_eq!(recorder.sent()[1..], [answer(WireApprovalDecision::Allow)]);
+    // Its answer is on its way.
+    cx.executor().advance_clock(pause);
+    cx.simulate_keystrokes("escape");
+    assert_eq!(recorder.sent().len(), 2);
+}
+
+#[gpui::test]
+fn esc_denies_with_nothing_typed(cx: &mut TestAppContext) {
+    let (_view, recorder, cx) = open(cx, WorkspaceModel::fixture_with_approval());
+    click(cx, selector::MESSAGE_INPUT);
+    cx.simulate_keystrokes("escape");
+    assert_eq!(recorder.sent(), [answer(WireApprovalDecision::Deny)]);
+}
+
+/// An image pasted to go with a message, not yet kept by the daemon, is
+/// something written: Enter waits for it, and answers nothing.
+#[gpui::test]
+fn enter_with_an_image_on_its_way_allows_nothing(cx: &mut TestAppContext) {
+    let (view, recorder, cx) = open(cx, WorkspaceModel::fixture_with_approval());
+    click(cx, selector::MESSAGE_INPUT);
+    let image = gpui::Image::from_bytes(gpui::ImageFormat::Png, vec![1]);
+    cx.write_to_clipboard(gpui::ClipboardItem {
+        entries: vec![gpui::ClipboardEntry::Image(image)],
+    });
+    cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-v"
+    } else {
+        "ctrl-v"
+    });
+    assert!(cx.update(|_, cx| view.read(cx).model().has_attachments()));
+    cx.simulate_keystrokes("enter");
+    cx.simulate_keystrokes("escape");
+    assert!(recorder.sent().is_empty());
 }

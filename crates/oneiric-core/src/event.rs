@@ -2,9 +2,9 @@
 //! the [`Subject`] each one changes.
 
 use crate::{
-    ApprovalOutcome, ApprovalRequest, GitAction, GitStep, IssueRef, PermissionMode, ProjectId,
-    ProjectRoot, SetupFailure, StartFrom, ThreadId, Timestamp, TranscriptItem, TurnOutcome,
-    TurnUsage,
+    ApprovalOutcome, ApprovalRequest, Attachment, GitAction, GitStep, IssueRef, PermissionMode,
+    ProjectId, ProjectRoot, SetupFailure, StartFrom, ThreadId, Timestamp, TranscriptItem,
+    TurnOutcome, TurnUsage,
 };
 
 /// A fact that happened. Events are never rejected once committed.
@@ -69,6 +69,13 @@ pub enum Event {
         thread_id: ThreadId,
         model: Option<String>,
     },
+    /// How hard the thread's model thinks is now `effort`, by the name the
+    /// provider gives the level, or `None` for the provider's own. It
+    /// takes effect with its next turn.
+    ThreadEffortSet {
+        thread_id: ThreadId,
+        effort: Option<String>,
+    },
     /// The thread, working in its project's own checkout, starts from
     /// `issue`, which is being read to go before its first message (ADR
     /// 0022): messages wait until [`Event::FirstMessageSeeded`].
@@ -76,9 +83,9 @@ pub enum Event {
         thread_id: ThreadId,
         issue: IssueRef,
     },
-    /// The thread's own permission mode is now `mode`: the user accepted
-    /// a plan in it, or chose to always allow edits. Its provider is
-    /// switched with the answer, and every later start sets it again.
+    /// The thread's own permission mode is now `mode`: the user picked it,
+    /// accepted a plan in it, or chose to always allow edits. Its provider
+    /// is switched too, and every later start sets it again.
     PermissionModeSet {
         thread_id: ThreadId,
         mode: PermissionMode,
@@ -90,6 +97,8 @@ pub enum Event {
         thread_id: ThreadId,
         turn: u64,
         text: Option<String>,
+        /// What the user attached to the message.
+        attachments: Vec<Attachment>,
         started_at: Timestamp,
     },
     /// The thread's provider session is now `session_id` (Claude's
@@ -141,6 +150,7 @@ pub enum Event {
         thread_id: ThreadId,
         message_id: u64,
         text: String,
+        attachments: Vec<Attachment>,
     },
     /// A queued message's text changed.
     QueuedMessageEdited {
@@ -283,6 +293,8 @@ pub enum Event {
         outcome: TurnOutcome,
         reply: Option<String>,
         usage: Option<TurnUsage>,
+        /// The model that answered, by its full name, if the provider said.
+        model: Option<String>,
         ended_at: Timestamp,
     },
 }
@@ -310,6 +322,7 @@ impl Event {
             | Self::ThreadDeleted { thread_id }
             | Self::AutoResumeSet { thread_id, .. }
             | Self::ThreadModelSet { thread_id, .. }
+            | Self::ThreadEffortSet { thread_id, .. }
             | Self::IssueRequested { thread_id, .. }
             | Self::PermissionModeSet { thread_id, .. }
             | Self::TurnStarted { thread_id, .. }

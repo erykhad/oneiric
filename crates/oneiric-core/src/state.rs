@@ -5,8 +5,9 @@
 use std::collections::BTreeMap;
 
 use crate::{
-    CurrentTurn, Event, GitRun, PendingApproval, PermissionMode, ProjectId, ProjectRoot,
-    QueuedMessage, StartFrom, ThreadId, ThreadStatus, Timestamp, TurnOutcome,
+    ContextUse, CurrentTurn, Event, GitRun, PendingApproval, PermissionMode, ProjectId,
+    ProjectRoot, QueuedMessage, StartFrom, ThreadId, ThreadStatus, Timestamp, TurnOutcome,
+    UserMessage,
 };
 
 /// Projection of all projects and threads, rebuilt by folding events.
@@ -121,11 +122,16 @@ pub struct Thread {
     /// the thread's own choice, or `None` to follow the user's setting,
     /// which the core does not know.
     pub model: Option<String>,
+    /// How hard its model thinks, by the name the provider gives the
+    /// level: the thread's own choice, or `None` for the provider's.
+    pub effort: Option<String>,
+    /// How full its model's context was when a turn last ended and said.
+    pub context: Option<ContextUse>,
     /// The turns that offer a retry, by number, with the message a retry
     /// sends again: each one that failed, or that the daemon's stop cut
     /// off (an interruption the user did not ask for), until it is
     /// retried. A turn the provider began itself has no message to send.
-    pub retryable: BTreeMap<u64, String>,
+    pub retryable: BTreeMap<u64, UserMessage>,
     /// Its own git worktree, if it asked for one.
     pub worktree: Option<Worktree>,
     /// The git action it runs, or the last one it ran (ADR 0017).
@@ -254,6 +260,8 @@ impl State {
                         auto_resume: None,
                         permission_mode: None,
                         model: None,
+                        effort: None,
+                        context: None,
                         retryable: BTreeMap::new(),
                         worktree: None,
                         git: None,
@@ -420,6 +428,11 @@ impl State {
                     thread.model.clone_from(model);
                 }
             }
+            Event::ThreadEffortSet { thread_id, effort } => {
+                if let Some(thread) = self.threads.get_mut(thread_id) {
+                    thread.effort.clone_from(effort);
+                }
+            }
             Event::IssueRequested { thread_id, .. } => {
                 if let Some(thread) = self.threads.get_mut(thread_id) {
                     thread.reading_issue = true;
@@ -466,6 +479,7 @@ impl State {
                 thread_id,
                 turn,
                 text,
+                attachments,
                 started_at,
             } => {
                 if let Some(thread) = self.threads.get_mut(thread_id) {
@@ -484,6 +498,7 @@ impl State {
                     thread.turn = Some(CurrentTurn {
                         turn: *turn,
                         text: text.clone(),
+                        attachments: attachments.clone(),
                         started_at: *started_at,
                         waiting: None,
                         stopping: false,
@@ -558,6 +573,7 @@ impl State {
                 thread_id,
                 message_id,
                 text,
+                attachments,
             } => {
                 if let Some(thread) = self.threads.get_mut(thread_id) {
                     thread.queued = thread.queued.max(*message_id);
@@ -565,6 +581,7 @@ impl State {
                     thread.queue.push(QueuedMessage {
                         id: *message_id,
                         text: text.clone(),
+                        attachments: attachments.clone(),
                         sending: false,
                     });
                 }
@@ -607,6 +624,7 @@ impl State {
                 thread_id,
                 turn,
                 outcome,
+                usage,
                 ..
             } => {
                 if let Some(thread) = self.threads.get_mut(thread_id)
@@ -620,7 +638,12 @@ impl State {
                         TurnOutcome::Completed | TurnOutcome::UsageLimited { .. } => false,
                     };
                     if let Some(text) = current.text.filter(|_| retry) {
-                        thread.retryable.insert(*turn, text);
+                        let attachments = current.attachments;
+                        let message = UserMessage { text, attachments };
+                        thread.retryable.insert(*turn, message);
+                    }
+                    if let Some(context) = usage.and_then(|usage| usage.context) {
+                        thread.context = Some(context);
                     }
                     // Only a completed turn lets the queue go on by itself.
                     if *outcome != TurnOutcome::Completed {

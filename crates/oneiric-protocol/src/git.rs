@@ -208,6 +208,9 @@ pub enum WireGitAction {
     Fetch,
     /// Undo the last commit, keeping its changes.
     Uncommit,
+    /// Put the files turn `turn` changed back as they were when it began.
+    /// It fails, touching nothing, when one was changed again since.
+    UndoTurn { turn: u64 },
 }
 
 /// A step of a git action that is done.
@@ -226,6 +229,8 @@ pub enum WireGitStep {
     Fetched { remote: String },
     /// A commit was undone: its abbreviated hash and its subject.
     Uncommitted { sha: String, subject: String },
+    /// `files` files were put back as they were before the turn.
+    TurnUndone { files: u64 },
 }
 
 /// How a git action stands.

@@ -63,6 +63,7 @@
 mod cards;
 mod changes;
 mod commits;
+mod composer;
 mod conversation;
 mod git;
 mod pull_requests;
@@ -77,28 +78,33 @@ use crate::view_model::pull_request_panel::{
 };
 mod setup;
 mod subagents;
+use std::collections::{HashMap, HashSet};
+use std::time::Instant;
+
 use gpui::{
     Action, Anchor, AnyElement, App, AppContext as _, Context, DismissEvent, Entity, EventEmitter,
-    FocusHandle, Focusable, FollowMode, InteractiveElement as _, IntoElement, KeyBinding,
-    Keystroke, ListAlignment, ListState, Menu, MenuItem, OsAction, OwnedMenu, OwnedMenuItem,
-    ParentElement, PathPromptOptions, Pixels, Render, Role, SharedString, Size,
-    StatefulInteractiveElement as _, Styled, Subscription, Task, WeakEntity, Window, actions, div,
-    prelude::FluentBuilder as _, px, size,
+    ExternalPaths, FocusHandle, Focusable, FollowMode, InteractiveElement as _, IntoElement,
+    KeyBinding, Keystroke, ListAlignment, ListState, Menu, MenuItem, OsAction, OwnedMenu,
+    OwnedMenuItem, ParentElement, PathPromptOptions, Pixels, Render, Role, SharedString, Size,
+    StatefulInteractiveElement as _, Styled, Subscription, Task, UniformListScrollHandle,
+    WeakEntity, Window, actions, div, prelude::FluentBuilder as _, px, size,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::command::{Command, CommandGroup, CommandItem, CommandState};
 use gpui_component::dialog::DialogFooter;
 use gpui_component::input::{
-    Copy, Cut, Escape, Input, InputEvent, InputState, Paste, Redo, SelectAll, Undo,
+    Copy, Cut, Escape, Input, InputContent, InputEvent, InputState, Paste, Redo, SelectAll,
+    TextareaState, Undo,
 };
 use gpui_component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_component::popover::Popover;
 use gpui_component::resizable::{ResizableState, h_resizable, resizable_panel};
-use gpui_component::tooltip::Tooltip;
 use gpui_component::{
     Icon, IconName, Sizable as _, VirtualListScrollHandle, WindowExt as _, v_virtual_list,
 };
+use oneiric_protocol::composer::{WireFoundFile, WirePlace, WireSlashCommand};
 use oneiric_protocol::providers::WireProviderStatus;
+use oneiric_protocol::settings::ClaudePermissionMode;
 use oneiric_protocol::transcript::{
     TranscriptChange, WireEntry, WireEntryAt, WireStreaming, WireTask, WireTurn,
 };
@@ -107,26 +113,27 @@ use oneiric_protocol::{
     ProjectId, ThreadId, WireApprovalDecision, WireCommand, WireMachine, WireProject, WireThread,
 };
 
+use self::composer::ComposerKind;
 use self::settings::OpenSettings;
 use crate::clock::{unix_now_ms, utc_offset_ms};
 use crate::components::{
     ActionButton, AgentMark, Approval, Bar, Dot, EmptyState, IconButton, ListRow, MenuTrigger,
-    Notice, Pane, PanelTabs, PlaceholderRow, SearchBox, SendButton, StatusBar, StopButton,
-    TitleBar, TriggerFace, UsageIndicator, key_text,
+    Notice, Pane, PanelTabs, PlaceholderRow, SearchBox, StatusBar, TitleBar, TriggerFace,
+    UsageIndicator, key_text,
 };
 use crate::elements::{Accessible as _, Tag, selector};
 use crate::theme::{
-    ActiveColors as _, Color, ControlSize, HEADING_WEIGHT, IconSize, Radius, RowHeight,
+    ActiveColors as _, Color, ControlSize, HEADING_WEIGHT, IconSize, RowHeight,
     StyledTypography as _, TextSize,
 };
 use crate::view_model::cards::{PendingAsk, plan_answer};
-use crate::view_model::start_from::{NoStartPoints, StartList, StartPoints};
+use crate::view_model::start_from::{NoStartPoints, StartPoints};
 use crate::view_model::transcript::Row as TranscriptRow;
 use crate::view_model::{
-    AgentKind, Center, CommandOutcome, ConnectionStatus, DELETE_THREAD_LABEL, DeletePrompt,
+    ApprovalCard, Center, CommandOutcome, ConnectionStatus, DELETE_THREAD_LABEL, DeletePrompt,
     EDIT_MENU, FullScreenToggle, Group, MESSAGE_PLACEHOLDER, MenuBar, NEW_THREAD_LABEL, QueueList,
     Restore, RightPanel, RightTab, RowMenu, SidebarBody, SidebarEntry, SubmissionId,
-    TITLE_PLACEHOLDER, Target, WorkspaceModel, composer_ready,
+    TASK_PLACEHOLDER, Target, WorkspaceModel,
 };
 
 /// What the workspace asks of its owner. Views never talk to the daemon:
@@ -187,6 +194,26 @@ pub enum WorkspaceEvent {
         kind: oneiric_protocol::start::WireStartKind,
         query: String,
     },
+    /// Find files matching `query` to mention, in `place`'s folder. They
+    /// arrive through [`WorkspaceView::files_found`] under `id`.
+    FindFiles {
+        id: u64,
+        place: WirePlace,
+        query: String,
+    },
+    /// Ask which commands and skills a message in `place` can start with.
+    /// They arrive through [`WorkspaceView::commands_listed`] under `id`.
+    ListCommands { id: u64, place: WirePlace },
+    /// Have the daemon keep a pasted image, to attach it. Where it is
+    /// arrives through [`WorkspaceView::image_saved`] under `id`.
+    SaveImage {
+        id: u64,
+        media_type: String,
+        bytes: Vec<u8>,
+    },
+    /// Try to reach the daemon now, not once the wait between tries is
+    /// over.
+    Reconnect,
 }
 
 actions!(
@@ -401,6 +428,8 @@ const DELETE_DIALOG_WIDTH: Pixels = px(420.);
 const ARCHIVED_LABEL: &str = "Archived";
 /// The account menu's item that opens the settings window.
 const SETTINGS_ITEM: &str = "Settings…";
+/// The button that tries the daemon again at once.
+const RETRY_NOW_LABEL: &str = "Retry now";
 const SEND_MESSAGE_LABEL: &str = "Send message";
 /// The button that takes the send button's place while the thread runs.
 const STOP_TURN_LABEL: &str = "Stop";
@@ -441,9 +470,6 @@ const PALETTE_COMMANDS: &str = "Commands";
 /// The palette's width and its distance from the window's top.
 const PALETTE_WIDTH: Pixels = px(560.);
 const PALETTE_TOP: Pixels = px(48.);
-/// The keys that send, as the hint under the composer names them.
-const SEND_KEY: &str = "Enter";
-const SEND_HINT: &str = " send";
 /// Icons bundled in `assets/icons` that gpui-component's own names do not
 /// cover.
 const CHEVRON_DOWN_ICON: &str = "icons/chevron-down.svg";
@@ -503,16 +529,29 @@ const COMPOSER_TOOLBAR_X: Pixels = px(6.);
 const COMPOSER_TOOLBAR_HEIGHT: Pixels = px(40.);
 /// How often the sidebar's ages are worked out again: often enough that
 /// "now" turns into "1m" on time.
-const AGE_TICK: std::time::Duration = std::time::Duration::from_secs(30);
+const AGE_TICKS: u64 = 30;
+/// How often they are while something shown counts seconds ("Working ·
+/// 24s").
+const SECOND_TICK: std::time::Duration = std::time::Duration::from_secs(1);
 /// The hint line under the composer.
 const COMPOSER_HINT_HEIGHT: Pixels = px(20.);
 
 /// The window's three panes over a [`WorkspaceModel`].
 pub struct WorkspaceView {
     model: WorkspaceModel,
-    composer: Entity<InputState>,
+    composer: Entity<TextareaState>,
     /// The selected thread's composer: what is typed there is a message.
-    message: Entity<InputState>,
+    message: Entity<TextareaState>,
+    /// The thread the message composer's words are for, and what was typed
+    /// for others and not sent.
+    message_of: Option<ThreadId>,
+    message_drafts: HashMap<ThreadId, InputContent>,
+    /// Where the composer's open list is scrolled to, and its search
+    /// waiting for typing to pause.
+    suggestions_scroll: UniformListScrollHandle,
+    _mention_timer: Task<()>,
+    /// When Enter or Esc last came to a composer, to tell one held down.
+    last_answer_key: Option<Instant>,
     /// The Changes tab's commit box (board 0).
     commit_box: git::CommitBox,
     /// The Changes tab's mode menu, while it is open.
@@ -598,26 +637,29 @@ impl WorkspaceView {
         let now = unix_now_ms();
         model.set_now(now);
         model.set_utc_offset(utc_offset_ms(now));
-        let composer = cx.new(|cx| InputState::new(window, cx).placeholder(TITLE_PLACEHOLDER));
-        let message = cx.new(|cx| InputState::new(window, cx).placeholder(MESSAGE_PLACEHOLDER));
+        let composer = composer::field(TASK_PLACEHOLDER, window, cx);
+        let message = composer::field(MESSAGE_PLACEHOLDER, window, cx);
         let rename = cx.new(|cx| InputState::new(window, cx));
         let subscriptions = vec![
             cx.subscribe_in(
                 &message,
                 window,
-                |this, _, event: &InputEvent, window, cx| match event {
-                    InputEvent::PressEnter { .. } => this.submit_message(window, cx),
-                    InputEvent::Change | InputEvent::Focus | InputEvent::Blur => cx.notify(),
+                // Enter is the composer's own (`render_field`).
+                |this, message, event: &InputEvent, _, cx| match event {
+                    InputEvent::PressEnter { .. } => {}
+                    InputEvent::Change => this.composer_changed(message, cx),
+                    InputEvent::Focus | InputEvent::Blur => cx.notify(),
                 },
             ),
             cx.subscribe_in(
                 &composer,
                 window,
-                |this, _, event: &InputEvent, window, cx| match event {
-                    InputEvent::PressEnter { .. } => this.submit(window, cx),
+                |this, composer, event: &InputEvent, _, cx| match event {
+                    InputEvent::PressEnter { .. } => {}
                     // The send button lights up with text to send, and the
                     // box's edge with focus.
-                    InputEvent::Change | InputEvent::Focus | InputEvent::Blur => cx.notify(),
+                    InputEvent::Change => this.composer_changed(composer, cx),
+                    InputEvent::Focus | InputEvent::Blur => cx.notify(),
                 },
             ),
             // Enter renames; Esc, or leaving the field, cancels, so only
@@ -638,13 +680,18 @@ impl WorkspaceView {
             model,
             composer,
             message,
+            message_of: None,
+            message_drafts: HashMap::new(),
+            suggestions_scroll: UniformListScrollHandle::new(),
+            _mention_timer: Task::ready(()),
+            last_answer_key: None,
             commit_box: git::CommitBox::new(window, cx),
             mode_menu: None,
             message_placeholder: MESSAGE_PLACEHOLDER,
             rename,
             start_list: None,
             _start_search_timer: Task::ready(()),
-            draft_placeholder: TITLE_PLACEHOLDER.into(),
+            draft_placeholder: TASK_PLACEHOLDER.into(),
             focus: cx.focus_handle(),
             _subscriptions: subscriptions,
             sidebar_scroll: VirtualListScrollHandle::new(),
@@ -660,10 +707,15 @@ impl WorkspaceView {
                 let view = cx.entity().downgrade();
                 let mut following = true;
                 list.set_scroll_handler(move |event, _window, cx| {
-                    if event.is_following_tail != following {
-                        following = event.is_following_tail;
-                        let _ = view.update(cx, |_, cx| cx.notify());
-                    }
+                    let turned = event.is_following_tail != following;
+                    following = event.is_following_tail;
+                    // Nor does a waiting card scroll out of sight: it then
+                    // shows over the composer.
+                    let _ = view.update(cx, |this, cx| {
+                        if turned || this.model.approval_by_key().is_some() {
+                            cx.notify();
+                        }
+                    });
                 });
                 list
             },
@@ -697,9 +749,12 @@ impl WorkspaceView {
             pull_request_editor: pull_requests::InlineEditor::new(window, cx),
             pull_request_picker: None,
             _ticks: cx.spawn(async move |this, cx| {
-                loop {
-                    cx.background_executor().timer(AGE_TICK).await;
+                for second in 1_u64.. {
+                    cx.background_executor().timer(SECOND_TICK).await;
                     let ticked = this.update(cx, |this, cx| {
+                        if second % AGE_TICKS != 0 && !this.model.counts_seconds() {
+                            return;
+                        }
                         let now = unix_now_ms();
                         this.model.set_now(now);
                         this.model.set_utc_offset(utc_offset_ms(now));
@@ -1052,6 +1107,42 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    /// The files the daemon found for search `id`, or why it found none.
+    pub fn files_found(
+        &mut self,
+        id: u64,
+        found: Result<Vec<WireFoundFile>, String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.model.composer_mut().files_found(id, found);
+        cx.notify();
+    }
+
+    /// The commands and skills asked for under `id`, or why there are none.
+    pub fn commands_listed(
+        &mut self,
+        id: u64,
+        found: Result<Vec<WireSlashCommand>, String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.model.composer_mut().commands_listed(id, found);
+        cx.notify();
+    }
+
+    /// Where the daemon keeps the image pasted as `id`, or why it does not:
+    /// its chip then goes, and the banner says why.
+    pub fn image_saved(&mut self, id: u64, saved: Result<String, String>, cx: &mut Context<Self>) {
+        self.model.image_saved(id, saved);
+        cx.notify();
+    }
+
+    /// The permission mode a thread with none of its own starts in: the
+    /// daemon's `providers.claude.permissionMode`, as it last sent it.
+    pub fn set_mode_setting(&mut self, mode: ClaudePermissionMode, cx: &mut Context<Self>) {
+        self.model.set_mode_setting(mode);
+        cx.notify();
+    }
+
     /// The providers as the daemon last checked them, for the composer's
     /// model picker.
     pub fn set_providers(&mut self, providers: &[WireProviderStatus], cx: &mut Context<Self>) {
@@ -1111,16 +1202,17 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let composer = if self.model.is_message(id) {
-            self.message_text(cx)
-        } else {
-            self.composer_text(cx)
+        let composer = match self.model.message_thread(id) {
+            Some(thread_id) => self.message_text_of(thread_id, cx),
+            None => self.composer_text(cx),
         };
         let restore = self.model.command_outcome(id, outcome, &composer);
         self.focus_opened(window, cx);
         match restore {
-            Some(Restore::Composer(title)) => self.set_composer_text(&title, window, cx),
-            Some(Restore::Message(text)) => self.set_message_text(&text, window, cx),
+            Some(Restore::Composer(text)) => self.set_composer_text(&text, window, cx),
+            Some(Restore::Message(thread_id, text)) => {
+                self.restore_message(thread_id, &text, window, cx);
+            }
             Some(Restore::Rename(name)) => self.edit_name(&name, window, cx),
             None => {}
         }
@@ -1403,6 +1495,7 @@ impl WorkspaceView {
     /// The daemon deleted the thread `id`: its row goes.
     pub fn remove_thread(&mut self, id: ThreadId, cx: &mut Context<Self>) {
         self.model.remove_thread(id);
+        self.message_drafts.remove(&id);
         cx.notify();
     }
 
@@ -1474,8 +1567,8 @@ impl WorkspaceView {
     /// composer; [`Self::command_outcome`] restores the text if the command
     /// then does not go through.
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let title = self.composer_text(cx);
-        if let Some((id, command)) = self.model.submit_create_thread(&title) {
+        let text = self.composer_text(cx);
+        if let Some((id, command)) = self.model.submit_create_thread(&text) {
             self.set_composer_text("", window, cx);
             cx.emit(WorkspaceEvent::Submit { id, command });
         }
@@ -1858,7 +1951,7 @@ impl WorkspaceView {
 
     fn render_center(&mut self, window: &Window, cx: &mut Context<Self>) -> Pane {
         let notice = self.model.banner().map(|banner| {
-            div().flex_none().px_5().pt_3().child(Notice::new(
+            let notice = Notice::new(
                 Tag::new(
                     selector::STATUS_LINE,
                     Role::Status,
@@ -1867,7 +1960,18 @@ impl WorkspaceView {
                 banner.tone,
                 banner.title,
                 banner.detail,
-            ))
+            );
+            let lost = matches!(self.model.status(), ConnectionStatus::Disconnected(_));
+            let notice = if lost {
+                notice.action(
+                    ActionButton::new(Tag::new(selector::RETRY_NOW, Role::Button, RETRY_NOW_LABEL))
+                        .control_size(ControlSize::Small)
+                        .on_click(cx.listener(|_, _, _, cx| cx.emit(WorkspaceEvent::Reconnect))),
+                )
+            } else {
+                notice
+            };
+            div().flex_none().px_5().pt_3().child(notice)
         });
         // No header: the title bar names what is shown.
         match self.model.center() {
@@ -1916,27 +2020,48 @@ impl WorkspaceView {
         }
     }
 
-    /// The selected thread's approval cards, oldest first.
+    /// The selected thread's approval cards that the conversation does not
+    /// show where they were asked (its turns have not come, or it is
+    /// scrolled away from them), oldest first.
     fn render_approvals(&self, cx: &mut Context<Self>) -> Vec<Approval> {
+        let list = &self.conversation;
+        // Rows not laid out yet are at the end, which it follows.
+        let in_view = |index: usize| match list.item_is_above_viewport(index) {
+            Some(above) => !above && list.item_is_below_viewport(index) != Some(true),
+            None => list.is_following_tail(),
+        };
+        let shown: HashSet<&str> = self
+            .conversation_rows
+            .iter()
+            .enumerate()
+            .filter_map(|(index, row)| match row {
+                TranscriptRow::Approval(card) if in_view(index) => Some(card.request_id.as_str()),
+                _ => None,
+            })
+            .collect();
         self.model
             .approvals()
             .into_iter()
-            .map(|card| {
-                let allow = card.request_id.clone();
-                let always = card.request_id.clone();
-                let deny = card.request_id.clone();
-                Approval::new(card)
-                    .on_allow(cx.listener(move |this, _, _window, cx| {
-                        this.answer_approval(&allow, WireApprovalDecision::Allow, cx);
-                    }))
-                    .on_always(cx.listener(move |this, _, _window, cx| {
-                        this.answer_approval(&always, WireApprovalDecision::AllowAlways, cx);
-                    }))
-                    .on_deny(cx.listener(move |this, _, _window, cx| {
-                        this.answer_approval(&deny, WireApprovalDecision::Deny, cx);
-                    }))
-            })
+            .filter(|card| !shown.contains(card.request_id.as_str()))
+            .map(|card| self.approval_card(card, cx))
             .collect()
+    }
+
+    /// The card of a tool call that waits, its buttons answering it.
+    fn approval_card(&self, card: ApprovalCard, cx: &mut Context<Self>) -> Approval {
+        let allow = card.request_id.clone();
+        let always = card.request_id.clone();
+        let deny = card.request_id.clone();
+        Approval::new(card)
+            .on_allow(cx.listener(move |this, _, _window, cx| {
+                this.answer_approval(&allow, WireApprovalDecision::Allow, cx);
+            }))
+            .on_always(cx.listener(move |this, _, _window, cx| {
+                this.answer_approval(&always, WireApprovalDecision::AllowAlways, cx);
+            }))
+            .on_deny(cx.listener(move |this, _, _window, cx| {
+                this.answer_approval(&deny, WireApprovalDecision::Deny, cx);
+            }))
     }
 
     /// A new thread, as the canvas's "new thread" screen has it: a heading
@@ -1955,6 +2080,7 @@ impl WorkspaceView {
         let worktree = worktree.filter(|_| self.model.draft_has_repository());
         let colors = cx.colors();
         let place = div()
+            .max_w_full()
             .flex()
             .items_center()
             .gap_1p5()
@@ -2234,246 +2360,6 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    /// The composer: a raised box with the field over a toolbar that sends
-    /// it, its edge in the accent while it has focus; in the toolbar, the
-    /// issue a project's draft starts from and the model. Under it, where
-    /// a project's draft works and from which branch; for the rest, which
-    /// key sends.
-    fn render_composer(
-        &self,
-        kind: ComposerKind,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        // A new worktree's setup, over the composer, while it lists steps.
-        let setup = match kind {
-            ComposerKind::Message => self.model.setup_steps(),
-            ComposerKind::Draft { .. } => None,
-        }
-        .map(|steps| setup::setup_steps(steps, cx));
-        let model = self.render_model_picker(cx);
-        // What a draft with a git repository starts from, and where.
-        let (issue, place) = match kind {
-            ComposerKind::Draft {
-                worktree: Some(worktree),
-            } => (
-                Some(self.render_start_list(StartList::Issues, cx)),
-                Some(self.render_draft_place(worktree, cx)),
-            ),
-            ComposerKind::Draft { worktree: None } | ComposerKind::Message => (None, None),
-        };
-        let colors = cx.colors();
-        let (input, input_tag, send_tag) = match kind {
-            ComposerKind::Draft { .. } => (
-                &self.composer,
-                Tag::new(selector::COMPOSER_INPUT, Role::TextInput, TITLE_PLACEHOLDER),
-                Tag::new(selector::NEW_THREAD_BUTTON, Role::Button, NEW_THREAD_LABEL),
-            ),
-            ComposerKind::Message => (
-                &self.message,
-                Tag::new(
-                    selector::MESSAGE_INPUT,
-                    Role::TextInput,
-                    MESSAGE_PLACEHOLDER,
-                ),
-                Tag::new(
-                    selector::SEND_MESSAGE_BUTTON,
-                    Role::Button,
-                    SEND_MESSAGE_LABEL,
-                ),
-            ),
-        };
-        let composer = input.read(cx);
-        let ready = match kind {
-            ComposerKind::Draft { .. } => self.model.draft_ready(&composer.value()),
-            ComposerKind::Message => composer_ready(&composer.value()),
-        };
-        let focused = composer.focus_handle(cx).is_focused(window);
-        // While the thread runs a turn, Stop takes Send's place (Enter
-        // still sends what is typed).
-        let send = if kind == ComposerKind::Message && self.model.selected_running() {
-            StopButton::new(Tag::new(
-                selector::STOP_TURN_BUTTON,
-                Role::Button,
-                STOP_TURN_LABEL,
-            ))
-            .tooltip_with_action(STOP_TURN_LABEL, &StopTurn, KEY_CONTEXT)
-            .on_click(cx.listener(|this, _, window, cx| this.stop_turn(&StopTurn, window, cx)))
-            .into_any_element()
-        } else {
-            SendButton::new(send_tag, Icon::empty().path(SEND_ICON))
-                .ready(ready)
-                .on_click(cx.listener(move |this, _, window, cx| match kind {
-                    ComposerKind::Draft { .. } => this.submit(window, cx),
-                    ComposerKind::Message => this.submit_message(window, cx),
-                }))
-                .into_any_element()
-        };
-        let field = div()
-            .px(COMPOSER_FIELD_X)
-            .pt(COMPOSER_FIELD_TOP)
-            .pb(COMPOSER_FIELD_BOTTOM)
-            // A number typed into the empty composer while a question
-            // waits chooses that option (board 25's "Press 1–3").
-            .when(kind == ComposerKind::Message, |field| {
-                field.capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
-                    let plain = !event.keystroke.modifiers.modified();
-                    if plain && this.choose_by_key(&event.keystroke.key, cx) {
-                        cx.stop_propagation();
-                    }
-                }))
-            })
-            .child(
-                Input::new(input)
-                    .appearance(false)
-                    // Its text lines up with the box's inset.
-                    .px_0()
-                    .typography(TextSize::Prose, cx)
-                    .tagged(input_tag),
-            );
-        // The thread's own permission mode, while it keeps one (board 35).
-        let mode = (kind == ComposerKind::Message)
-            .then(|| self.model.mode_chip())
-            .flatten()
-            .map(|chip| {
-                div()
-                    .id(selector::MODE_CHIP)
-                    .h(px(26.))
-                    .px_1p5()
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .typography(TextSize::Meta, cx)
-                    .text_color(colors.text)
-                    .child(
-                        Icon::empty()
-                            .path(SHIELD_ICON)
-                            .size(IconSize::XSmall.px())
-                            .text_color(colors.color(Color::Muted)),
-                    )
-                    .child(chip.label)
-                    .tooltip(move |window, cx| Tooltip::new(chip.tooltip).build(window, cx))
-                    .tagged(Tag::new(
-                        selector::MODE_CHIP,
-                        Role::Label,
-                        format!("Mode: {}", chip.label),
-                    ))
-            });
-        let toolbar = div()
-            .h(COMPOSER_TOOLBAR_HEIGHT)
-            .px(COMPOSER_TOOLBAR_X)
-            .flex()
-            .items_center()
-            .gap_0p5()
-            .children(issue)
-            .children(mode)
-            .children(model)
-            .child(div().flex_1())
-            .child(send);
-        let hint = div()
-            .h(COMPOSER_HINT_HEIGHT)
-            .px_1()
-            .flex()
-            .items_end()
-            .justify_between()
-            .gap_4()
-            .typography(TextSize::Hint, cx)
-            .text_color(colors.color(Color::Placeholder))
-            .child(
-                div()
-                    .flex_none()
-                    .flex()
-                    .child(div().text_color(colors.color(Color::Muted)).child(SEND_KEY))
-                    .child(SEND_HINT),
-            )
-            .children(
-                (kind == ComposerKind::Message)
-                    .then(|| self.model.worktree_hint())
-                    .flatten()
-                    .map(|hint| {
-                        let tooltip = hint.tooltip.clone();
-                        div()
-                            .id(selector::WORKTREE_HINT)
-                            .min_w_0()
-                            .truncate()
-                            .child(hint.text.clone())
-                            .tooltip(move |window, cx| {
-                                Tooltip::new(tooltip.clone()).build(window, cx)
-                            })
-                            .tagged(Tag::new(selector::WORKTREE_HINT, Role::Label, hint.text))
-                    }),
-            );
-        let queue = match kind {
-            ComposerKind::Message => self.model.selected_queue(),
-            ComposerKind::Draft { .. } => None,
-        };
-        div()
-            .flex()
-            .flex_col()
-            .when_some(setup, |composer, steps| {
-                composer.child(div().pb_2().child(steps))
-            })
-            .child(
-                div()
-                    .rounded(Radius::Surface.px())
-                    .bg(colors.surface_raised)
-                    .border_1()
-                    .border_color(if focused {
-                        colors.accent
-                    } else {
-                        colors.border_variant
-                    })
-                    .overflow_hidden()
-                    .when_some(queue, |composer, queue| {
-                        composer.child(self.render_queue(queue, cx))
-                    })
-                    .child(field)
-                    .child(toolbar),
-            )
-            .child(place.unwrap_or_else(|| hint.into_any_element()))
-    }
-
-    /// The model the thread runs, on a button that opens the models to
-    /// choose from; nothing while none are known.
-    fn render_model_picker(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let choice = self.model.model_choice()?;
-        let view = cx.entity().downgrade();
-        let trigger = MenuTrigger::new(
-            Tag::new(
-                selector::MODEL_PICKER,
-                Role::Button,
-                format!("Model: {}", choice.label),
-            ),
-            TriggerFace::Picker,
-        )
-        .text(choice.label)
-        .leading(AgentMark::new(AgentKind::ClaudeCode));
-        Some(
-            trigger
-                .dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, _, _| {
-                    choice.options.iter().fold(
-                        menu.check_side(gpui_component::Side::Right),
-                        |menu, option| {
-                            let view = view.clone();
-                            let value = option.value.clone();
-                            menu.item(
-                                described_item(
-                                    option.label.clone(),
-                                    option.description.clone().map(Into::into),
-                                )
-                                .checked(option.checked)
-                                .on_click(move |_, _, cx| {
-                                    let _ =
-                                        view.update(cx, |this, cx| this.choose_model(&value, cx));
-                                }),
-                            )
-                        },
-                    )
-                })
-                .into_any_element(),
-        )
-    }
-
     /// The selected thread's queue, at the top of its composer's box, as
     /// the design draws a queued message there and Zed lists them over its
     /// message editor: a title ("2 Queued Messages", "· Paused" while it
@@ -2597,19 +2483,6 @@ impl WorkspaceView {
             .children(entries)
             .tagged(Tag::new(selector::QUEUE_LIST, Role::List, queue.title))
     }
-}
-
-/// Which of the two composers: the draft's, whose text is a new thread's
-/// title, or the selected thread's, whose text is a message to it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ComposerKind {
-    Draft {
-        /// Whether the thread is to work in a new worktree; `None` with
-        /// no git repository (in no project, say), which has neither that
-        /// nor issues to offer.
-        worktree: Option<bool>,
-    },
-    Message,
 }
 
 /// How tall a sidebar row is drawn, and measured by the virtual list: two
@@ -2968,6 +2841,7 @@ fn described_item(
     PopupMenuItem::element(move |_, cx| {
         let colors = cx.colors();
         div()
+            .flex_1()
             .flex()
             .flex_col()
             .py_0p5()
@@ -3057,6 +2931,7 @@ fn row_menu(
 
 impl Render for WorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_message_draft(window, cx);
         self.sync_message_placeholder(window, cx);
         self.sync_start_pickers(window, cx);
         // The projects and the archive share the list: one does not keep
@@ -3078,7 +2953,20 @@ impl Render for WorkspaceView {
             self.render_right(window, cx).into_any_element()
         } else {
             h_resizable("workspace-main")
-                .child(resizable_panel().child(self.render_center(window, cx)))
+                .child(
+                    resizable_panel().child(
+                        // Files dropped anywhere on it are attached.
+                        div()
+                            .size_full()
+                            .drag_over::<ExternalPaths>(|style, _, _, cx| {
+                                style.bg(cx.colors().ghost_element_hover)
+                            })
+                            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                                this.attach_paths(paths, cx);
+                            }))
+                            .child(self.render_center(window, cx)),
+                    ),
+                )
                 .child(
                     resizable_panel()
                         .size(RIGHT_WIDTH)
@@ -3113,6 +3001,23 @@ impl Render for WorkspaceView {
             .bg(cx.colors().window_background)
             .track_focus(&self.focus)
             .key_context(KEY_CONTEXT)
+            // The waiting card's keys, while no field or button has focus.
+            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                if !this.focus.is_focused(window)
+                    || event.is_held
+                    || event.keystroke.modifiers.modified()
+                {
+                    return;
+                }
+                let decision = match event.keystroke.key.as_str() {
+                    "enter" => WireApprovalDecision::Allow,
+                    "escape" => WireApprovalDecision::Deny,
+                    _ => return,
+                };
+                if this.answer_by_key(decision, cx) {
+                    cx.stop_propagation();
+                }
+            }))
             .on_action(cx.listener(Self::rename_selected))
             // Thread › Rename and Delete act on a thread alone, so they are
             // available (and the menus enable them) only while one is

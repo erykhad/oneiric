@@ -16,6 +16,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::composer::WireAttachment;
 use crate::{WireAnswer, WirePermissionMode, WireRequestKind};
 
 /// One turn of a thread: the user's message, what the agent showed, and
@@ -36,6 +37,9 @@ pub struct WireTurnHeader {
     /// (going on with a background task that ended).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt: Option<String>,
+    /// What the user attached to the message; left out with nothing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<WireAttachment>,
     pub started_at_ms: u64,
     /// How it ended; left out while it runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -50,6 +54,10 @@ pub struct WireTurnEnding {
     /// What it used, if the agent said.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<WireTurnUsage>,
+    /// The model that answered, in the words to show (`Opus 5.5`), if the
+    /// agent said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 /// How a turn ended, in the words a client shows.
@@ -167,9 +175,26 @@ pub struct WireToolCall {
     /// What it printed or returned, shortened by the daemon.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output: Option<String>,
+    /// What came of it in a few words (`64 lines`, `6 passed`, `exit code
+    /// 1`), if the daemon can say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// The tests it ran, for a command whose output sums them up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tests: Option<WireTestRun>,
+    /// When it was made; left out for one from before calls were timed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at_ms: Option<u64>,
     /// It started a task that runs in the background.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub background: bool,
+}
+
+/// How many tests a command ran.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WireTestRun {
+    pub passed: u32,
+    pub failed: u32,
 }
 
 /// What kind of thing a tool call does.
@@ -198,6 +223,22 @@ pub struct WireFileChange {
     pub added: String,
     pub lines_removed: u32,
     pub lines_added: u32,
+    /// Where in the file it went, once known: its lines with a few around
+    /// them, to show in place of `removed` and `added`. Left out for a new
+    /// file, and for a change too long to send so.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hunks: Vec<WireDiffHunk>,
+}
+
+/// Lines of a file a change touched.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WireDiffHunk {
+    /// The number of its first line before the change, and after it.
+    pub old_start: u32,
+    pub new_start: u32,
+    /// Its lines, each starting with ` ` (kept), `-` (removed) or `+`
+    /// (added).
+    pub lines: Vec<String>,
 }
 
 /// How a tool call went.

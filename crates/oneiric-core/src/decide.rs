@@ -6,8 +6,8 @@
 use crate::{
     AlwaysAllow, ApprovalDecision, ApprovalOutcome, ApprovalRequest, Command, CurrentTurn, Effect,
     Event, GitAction, GitRun, PermissionMode, ProjectId, ProjectRoot, QueuedMessage, RequestKind,
-    SetupFailure, State, Thread, ThreadId, Timestamp, TurnOutcome, TurnPoint, WorkingFolder,
-    Worktree, WorktreeStart, WorktreeState,
+    SetupFailure, State, Thread, ThreadId, ThreadSetup, Timestamp, TurnOutcome, TurnPoint,
+    UserMessage, WorkingFolder, Worktree, WorktreeStart, WorktreeState,
 };
 
 /// How long after a usage limit's reset a turn that was waiting for it
@@ -87,6 +87,10 @@ pub enum DecideError {
     Archived(ThreadId),
     #[error("the branch to check out must be named")]
     EmptyBranch,
+    #[error("{0} is running a turn in the same folder; undo waits until it ends")]
+    FolderInUse(ThreadId),
+    #[error("{thread_id} has not finished a turn {turn} to undo")]
+    NoSuchTurn { thread_id: ThreadId, turn: u64 },
 }
 
 /// What a command commits: its events, and the effects to run once they
@@ -222,11 +226,12 @@ fn decide_command(
             project_id,
             model,
             issue,
+            setup,
         } => {
             if let Some(project_id) = project_id {
                 open_project(state, *project_id)?;
             }
-            let title = validated_title(title)?;
+            let title = title_for(title, setup)?;
             let thread_id = ctx.next_thread_id;
             let mut decision = Decision::from(vec![Event::ThreadCreated {
                 thread_id,
@@ -235,6 +240,7 @@ fn decide_command(
                 created_at: ctx.now,
             }]);
             decision.events.extend(model_chosen(thread_id, model));
+            decision.events.extend(setup_chosen(thread_id, setup));
             if let Some(issue) = issue {
                 let project = project_id.and_then(|id| state.projects.get(&id));
                 let repo = project.ok_or(DecideError::IssueInNoProject)?.root.clone();
@@ -248,7 +254,7 @@ fn decide_command(
                     issue: issue.clone(),
                 });
             }
-            Ok(decision)
+            send_first_message(state, thread_id, setup, decision, ctx)
         }
         Command::CreateThreadInWorktree {
             title,
@@ -256,9 +262,10 @@ fn decide_command(
             start,
             setup_script,
             model,
+            setup,
         } => {
             let project = open_project(state, *project_id)?;
-            let title = validated_title(title)?;
+            let title = title_for(title, setup)?;
             let thread_id = ctx.next_thread_id;
             if !start.is_named() {
                 return Err(DecideError::EmptyBranch);
@@ -280,7 +287,8 @@ fn decide_command(
                 },
             ];
             events.extend(model_chosen(thread_id, model));
-            Ok(Decision {
+            events.extend(setup_chosen(thread_id, setup));
+            let decision = Decision {
                 events,
                 effects: vec![Effect::CreateWorktree {
                     thread_id,
@@ -290,7 +298,8 @@ fn decide_command(
                     from: start.clone(),
                     start: WorktreeStart::Add,
                 }],
-            })
+            };
+            send_first_message(state, thread_id, setup, decision, ctx)
         }
         Command::RecordWorktree { thread_id, path } => {
             record_worktree(state, *thread_id, path, ctx)
@@ -460,14 +469,16 @@ fn decide_command(
                 effects: deleted_effects(state, thread).collect(),
             })
         }
-        Command::SendMessage { thread_id, text } => send_message(state, *thread_id, text, ctx),
+        Command::SendMessage { thread_id, message } => {
+            send_message(state, *thread_id, message, ctx)
+        }
         Command::EditQueuedMessage {
             thread_id,
             message_id,
             text,
         } => {
             let message = waiting_message(state, *thread_id, *message_id)?;
-            if text.trim().is_empty() {
+            if text.trim().is_empty() && message.attachments.is_empty() {
                 return Err(DecideError::EmptyMessage);
             }
             Ok(
@@ -543,6 +554,35 @@ fn decide_command(
             })
             .into())
         }
+        Command::SetThreadEffort { thread_id, effort } => {
+            let thread = existing_thread(state, *thread_id)?;
+            let effort = effort.as_deref().and_then(non_empty);
+            Ok(unless(thread.effort == effort, || Event::ThreadEffortSet {
+                thread_id: *thread_id,
+                effort,
+            })
+            .into())
+        }
+        Command::SetPermissionMode { thread_id, mode } => {
+            let thread = existing_thread(state, *thread_id)?;
+            if thread.permission_mode == Some(*mode) {
+                return Ok(Decision::default());
+            }
+            Ok(Decision {
+                events: vec![Event::PermissionModeSet {
+                    thread_id: *thread_id,
+                    mode: *mode,
+                }],
+                // Only a thread that has run a turn can have a process.
+                effects: (thread.turns > 0)
+                    .then_some(Effect::ApplyPermissionMode {
+                        thread_id: *thread_id,
+                        mode: *mode,
+                    })
+                    .into_iter()
+                    .collect(),
+            })
+        }
         Command::SeedFirstMessage { thread_id, text } => {
             seed_first_message(state, *thread_id, text, ctx)
         }
@@ -572,14 +612,14 @@ fn decide_command(
             end_git_action(state, *thread_id, failure.as_deref(), ctx)
         }
         Command::RetryTurn { thread_id, turn } => {
-            let text = existing_thread(state, *thread_id)?
+            let message = existing_thread(state, *thread_id)?
                 .retryable
                 .get(turn)
                 .ok_or(DecideError::NotRetryable {
                     thread_id: *thread_id,
                     turn: *turn,
                 })?;
-            let mut decision = send_message(state, *thread_id, text, ctx)?;
+            let mut decision = send_message(state, *thread_id, message, ctx)?;
             decision.events.insert(
                 0,
                 Event::TurnRetried {
@@ -668,6 +708,7 @@ fn decide_command(
                 thread_id: *thread_id,
                 turn: thread.turns + 1,
                 text: None,
+                attachments: Vec::new(),
                 started_at: ctx.now,
             })
             .into())
@@ -798,6 +839,7 @@ fn decide_command(
             outcome,
             reply,
             usage,
+            model,
         } => {
             let current = current_turn(state, *thread_id, *turn)?;
             let thread = existing_thread(state, *thread_id)?;
@@ -817,6 +859,7 @@ fn decide_command(
                 outcome: outcome.clone(),
                 reply: reply.clone(),
                 usage: *usage,
+                model: model.clone(),
                 ended_at: ctx.now,
             });
             Ok(end_turn(state, thread, events, &outcome, ctx))
@@ -847,6 +890,7 @@ fn decide_command(
                 outcome: outcome.clone(),
                 reply: None,
                 usage: None,
+                model: None,
                 ended_at: ctx.now,
             });
             Ok(end_turn(state, thread, events, &outcome, ctx))
@@ -854,18 +898,18 @@ fn decide_command(
     }
 }
 
-/// Send `text` to the thread: start its next turn with it, or, while a
+/// Send `message` to the thread: start its next turn with it, or, while a
 /// turn runs, queue it.
 fn send_message(
     state: &State,
     thread_id: ThreadId,
-    text: &str,
+    message: &UserMessage,
     ctx: DecideContext,
 ) -> Result<Decision, DecideError> {
     let thread = existing_thread(state, thread_id)?;
     // Sent as typed (leading spaces may matter in a message), unless there
     // is nothing in it.
-    if text.trim().is_empty() {
+    if message.is_empty() {
         return Err(DecideError::EmptyMessage);
     }
     if thread.turn.is_some() && hidden(state, thread) {
@@ -886,11 +930,12 @@ fn send_message(
         return Ok(vec![Event::MessageQueued {
             thread_id,
             message_id: thread.queued + 1,
-            text: text.to_owned(),
+            text: message.text.clone(),
+            attachments: message.attachments.clone(),
         }]
         .into());
     }
-    Ok(start_turn(state, thread, text, ctx))
+    Ok(start_turn(state, thread, message, ctx))
 }
 
 /// Send queued message `message_id` now: at once if no turn runs; else
@@ -924,7 +969,7 @@ fn send_queued_now(
         if git_running(thread) {
             return Err(DecideError::GitActionRunning(thread_id));
         }
-        let mut decision = start_turn(state, thread, &message.text, ctx);
+        let mut decision = start_turn(state, thread, &message.message(), ctx);
         decision.events.insert(
             0,
             Event::QueuedMessageSent {
@@ -985,7 +1030,7 @@ fn end_turn(
             message_id: message.id,
         });
         // Ending a turn changes nothing the next one is started from.
-        let started = start_turn(state, thread, &message.text, ctx);
+        let started = start_turn(state, thread, &message.message(), ctx);
         decision.events.extend(started.events);
         decision.effects.extend(started.effects);
     }
@@ -1017,6 +1062,7 @@ fn resume_waiting(
         auto_resume: thread.auto_resume,
         permission_mode: thread.permission_mode,
         model: thread.model.clone(),
+        effort: thread.effort.clone(),
     })
 }
 
@@ -1094,6 +1140,22 @@ fn run_git_action(
 ) -> Result<Decision, DecideError> {
     let folder = git_folder(state, thread_id)?;
     let thread = existing_thread(state, thread_id)?;
+    // No turn runs now, so every turn there was has ended.
+    if let GitAction::UndoTurn { turn } = action
+        && !(1..=thread.turns).contains(&turn)
+    {
+        return Err(DecideError::NoSuchTurn { thread_id, turn });
+    }
+    // Undo writes files another thread's agent may be working on.
+    if let GitAction::UndoTurn { .. } = action
+        && let Some((other, _)) = state.threads.iter().find(|(other, thread)| {
+            **other != thread_id
+                && (thread.turn.is_some() || git_running(thread))
+                && working_folder(state, thread) == folder
+        })
+    {
+        return Err(DecideError::FolderInUse(*other));
+    }
     let message = message.filter(|_| action.commits());
     if message.is_some_and(|message| message.trim().is_empty()) {
         return Err(DecideError::EmptyMessage);
@@ -1141,7 +1203,7 @@ fn end_git_action(
             thread_id,
             message_id: message.id,
         });
-        let started = start_turn(state, thread, &message.text, ctx);
+        let started = start_turn(state, thread, &message.message(), ctx);
         decision.events.extend(started.events);
         decision.effects.extend(started.effects);
     }
@@ -1199,7 +1261,7 @@ fn end_worktree_setup(
         });
         let started = start_turn_in(
             thread,
-            &message.text,
+            &message.message(),
             WorkingFolder::Worktree(path.clone()),
             ctx,
         );
@@ -1292,6 +1354,50 @@ fn model_chosen(thread_id: ThreadId, model: &Option<String>) -> Option<Event> {
     })
 }
 
+/// The title of a new thread asked for as `title`: as typed, or taken from
+/// its first message when none was.
+fn title_for(title: &str, setup: &ThreadSetup) -> Result<String, DecideError> {
+    non_empty(title)
+        .or_else(|| setup.message.as_ref().and_then(UserMessage::title))
+        .ok_or(DecideError::EmptyTitle)
+}
+
+/// The events that a new thread keeps the choices `setup` makes.
+fn setup_chosen(thread_id: ThreadId, setup: &ThreadSetup) -> impl Iterator<Item = Event> {
+    let mode = setup
+        .permission_mode
+        .map(|mode| Event::PermissionModeSet { thread_id, mode });
+    let effort = setup.effort.as_deref().and_then(non_empty);
+    let effort = effort.map(|effort| Event::ThreadEffortSet {
+        thread_id,
+        effort: Some(effort),
+    });
+    mode.into_iter().chain(effort)
+}
+
+/// `made`, which makes thread `thread_id`, and its first message, if
+/// `setup` has one, sent to the thread as `made` leaves it: at once, or
+/// queued until its worktree is ready or its issue read.
+fn send_first_message(
+    state: &State,
+    thread_id: ThreadId,
+    setup: &ThreadSetup,
+    mut made: Decision,
+    ctx: DecideContext,
+) -> Result<Decision, DecideError> {
+    let Some(message) = &setup.message else {
+        return Ok(made);
+    };
+    let mut after = state.clone();
+    for event in &made.events {
+        after.apply(event);
+    }
+    let sent = send_message(&after, thread_id, message, ctx)?;
+    made.events.extend(sent.events);
+    made.effects.extend(sent.effects);
+    Ok(made)
+}
+
 /// The issue `thread_id` starts from was read as `text`: keep it to go
 /// before the first message, and send the first queued one after it,
 /// unless the queue is paused or the thread hidden. A report for no issue
@@ -1320,7 +1426,7 @@ fn seed_first_message(
             seed: Some(text.to_owned()),
             ..thread.clone()
         };
-        let started = start_turn(state, &seeded, &message.text, ctx);
+        let started = start_turn(state, &seeded, &message.message(), ctx);
         decision.events.extend(started.events);
         decision.effects.extend(started.effects);
     }
@@ -1359,7 +1465,7 @@ fn skip_setup(state: &State, thread: &Thread, ctx: DecideContext) -> Decision {
         });
         let started = start_turn_in(
             thread,
-            &message.text,
+            &message.message(),
             WorkingFolder::Worktree(path.clone()),
             ctx,
         );
@@ -1410,7 +1516,7 @@ fn record_worktree(
         });
         let started = start_turn_in(
             thread,
-            &message.text,
+            &message.message(),
             WorkingFolder::Worktree(path.to_owned()),
             ctx,
         );
@@ -1420,47 +1526,59 @@ fn record_worktree(
     Ok(decision)
 }
 
-/// Start `thread`'s next turn with `text`, and ask for the effect that
+/// Start `thread`'s next turn with `message`, and ask for the effect that
 /// runs it on the provider: in the thread's working folder, resuming its
 /// provider session if it has one.
-fn start_turn(state: &State, thread: &Thread, text: &str, ctx: DecideContext) -> Decision {
-    start_turn_in(thread, text, working_folder(state, thread), ctx)
+fn start_turn(
+    state: &State,
+    thread: &Thread,
+    message: &UserMessage,
+    ctx: DecideContext,
+) -> Decision {
+    start_turn_in(thread, message, working_folder(state, thread), ctx)
 }
 
 /// [`start_turn`] in `folder`. The thread's first turn carries its seed
-/// (the issue it started from) before `text` (ADR 0022).
+/// (the issue it started from) before the message (ADR 0022), or after it
+/// when it is a command or skill (`/name …`), which must come first and
+/// takes what follows as its arguments.
 fn start_turn_in(
     thread: &Thread,
-    text: &str,
+    message: &UserMessage,
     folder: WorkingFolder,
     ctx: DecideContext,
 ) -> Decision {
     let thread_id = thread.id;
     let turn = thread.turns + 1;
-    let seeded;
-    let text = match thread.seed.as_deref().filter(|_| thread.turns == 0) {
-        Some(seed) => {
-            seeded = format!("{seed}\n\n{text}");
-            seeded.as_str()
-        }
-        None => text,
-    };
+    let mut message = message.clone();
+    if let Some(seed) = thread.seed.as_deref().filter(|_| thread.turns == 0) {
+        let text = &message.text;
+        message.text = if text.trim().is_empty() {
+            seed.to_owned()
+        } else if text.starts_with('/') {
+            format!("{text}\n\n{seed}")
+        } else {
+            format!("{seed}\n\n{text}")
+        };
+    }
     Decision {
         events: vec![Event::TurnStarted {
             thread_id,
             turn,
-            text: Some(text.to_owned()),
+            text: Some(message.text.clone()),
+            attachments: message.attachments.clone(),
             started_at: ctx.now,
         }],
         effects: vec![Effect::RunTurn {
             thread_id,
             turn,
-            text: text.to_owned(),
+            message,
             folder,
             resume: thread.provider_session.clone(),
             auto_resume: thread.auto_resume,
             permission_mode: thread.permission_mode,
             model: thread.model.clone(),
+            effort: thread.effort.clone(),
         }],
     }
 }
@@ -1541,7 +1659,12 @@ fn fit_answer(
         }
         (RequestKind::Tool, ApprovalDecision::Allow | ApprovalDecision::Deny)
         | (RequestKind::Question { .. } | RequestKind::Plan { .. }, ApprovalDecision::Deny)
-        | (RequestKind::Plan { .. }, ApprovalDecision::ApprovePlan { .. }) => Ok(decision.clone()),
+        | (
+            RequestKind::Plan { .. },
+            ApprovalDecision::ApprovePlan {
+                mode: PermissionMode::Default | PermissionMode::AcceptEdits,
+            },
+        ) => Ok(decision.clone()),
         (RequestKind::Plan { .. }, ApprovalDecision::KeepPlanning { feedback }) => {
             Ok(ApprovalDecision::KeepPlanning {
                 feedback: feedback.as_deref().and_then(non_empty),
@@ -1815,7 +1938,10 @@ fn non_empty(text: &str) -> Option<String> {
 mod tests {
     use super::*;
     use crate::root::abs;
-    use crate::{Entry, GitRunState, GitStep, StartFrom, Subject, TranscriptItem, fold_turns};
+    use crate::{
+        Attachment, Entry, GitRunState, GitStep, IssueRef, StartFrom, Subject, TranscriptItem,
+        fold_turns,
+    };
 
     /// What `decide` commits for `command`: its events. None of the
     /// commands these tests send asks for an effect.
@@ -1861,6 +1987,7 @@ mod tests {
         let events = events_of(
             &State::default(),
             &Command::CreateThread {
+                setup: Default::default(),
                 issue: None,
                 model: None,
                 title: "  Fix login  ".into(),
@@ -1886,6 +2013,7 @@ mod tests {
         let result = events_of(
             &State::default(),
             &Command::CreateThread {
+                setup: Default::default(),
                 issue: None,
                 model: None,
                 title: "   ".into(),
@@ -1913,6 +2041,7 @@ mod tests {
     fn applying_events_builds_the_projection() {
         let state = after(&[
             Command::CreateThread {
+                setup: Default::default(),
                 issue: None,
                 model: None,
                 title: "First".into(),
@@ -2021,6 +2150,7 @@ mod tests {
     fn a_thread_belongs_to_an_existing_project_or_none() {
         let state = after(&[create_project(&abs("work/oneiric"))]);
         let in_project = |id: u64| Command::CreateThread {
+            setup: Default::default(),
             issue: None,
             model: None,
             title: "Fix login".into(),
@@ -2043,6 +2173,7 @@ mod tests {
         let state = after(&[
             create_project(&abs("work/oneiric")),
             Command::CreateThread {
+                setup: Default::default(),
                 issue: None,
                 model: None,
                 title: "t".into(),
@@ -2080,6 +2211,7 @@ mod tests {
     #[test]
     fn a_thread_is_archived_and_unarchived() {
         let state = after(&[Command::CreateThread {
+            setup: Default::default(),
             issue: None,
             model: None,
             title: "t".into(),
@@ -2120,6 +2252,7 @@ mod tests {
         let state = after(&[
             create_project(&abs("work/oneiric")),
             Command::CreateThread {
+                setup: Default::default(),
                 issue: None,
                 model: None,
                 title: "t".into(),
@@ -2164,6 +2297,7 @@ mod tests {
     #[test]
     fn unarchiving_a_thread_in_an_archived_project_brings_back_that_thread_alone() {
         let in_project = |title: &str| Command::CreateThread {
+            setup: Default::default(),
             issue: None,
             model: None,
             title: title.into(),
@@ -2230,6 +2364,7 @@ mod tests {
         let mut state = after(&[
             create_project(&abs("work/oneiric")),
             Command::CreateThread {
+                setup: Default::default(),
                 issue: None,
                 model: None,
                 title: "t".into(),
@@ -2243,6 +2378,7 @@ mod tests {
         );
         assert_eq!(state.threads[&ThreadId::new(2)].archived_at, None);
         let create = Command::CreateThread {
+            setup: Default::default(),
             issue: None,
             model: None,
             title: "new".into(),
@@ -2287,6 +2423,7 @@ mod tests {
     #[test]
     fn a_deleted_thread_is_gone() {
         let mut state = after(&[Command::CreateThread {
+            setup: Default::default(),
             issue: None,
             model: None,
             title: "t".into(),
@@ -2326,6 +2463,7 @@ mod tests {
         let mut state = after(&[
             create_project(&abs("work/a")),
             Command::CreateThread {
+                setup: Default::default(),
                 issue: None,
                 model: None,
                 title: "t".into(),
@@ -2352,18 +2490,21 @@ mod tests {
         let state = after(&[
             create_project(&abs("work/a")),
             Command::CreateThread {
+                setup: Default::default(),
                 issue: None,
                 model: None,
                 title: "t".into(),
                 project_id: Some(ProjectId::new(1)),
             },
             Command::CreateThread {
+                setup: Default::default(),
                 issue: None,
                 model: None,
                 title: "loose".into(),
                 project_id: None,
             },
             Command::CreateThread {
+                setup: Default::default(),
                 issue: None,
                 model: None,
                 title: "u".into(),
@@ -2404,12 +2545,14 @@ mod tests {
         let state = after(&[
             create_project(&abs("work/a")),
             Command::CreateThread {
+                setup: Default::default(),
                 issue: None,
                 model: None,
                 title: "seen".into(),
                 project_id: Some(ProjectId::new(1)),
             },
             Command::CreateThread {
+                setup: Default::default(),
                 issue: None,
                 model: None,
                 title: "new".into(),
@@ -2437,6 +2580,7 @@ mod tests {
 
     fn thread_in_no_project() -> State {
         after(&[Command::CreateThread {
+            setup: Default::default(),
             issue: None,
             model: None,
             title: "t".into(),
@@ -2447,12 +2591,13 @@ mod tests {
     fn send(thread: u64, text: &str) -> Command {
         Command::SendMessage {
             thread_id: ThreadId::new(thread),
-            text: text.into(),
+            message: text.into(),
         }
     }
 
     fn end(turn: u64, outcome: TurnOutcome) -> Command {
         Command::EndTurn {
+            model: None,
             thread_id: ThreadId::new(1),
             turn,
             outcome,
@@ -2489,16 +2634,18 @@ mod tests {
             decision,
             Decision {
                 events: vec![Event::TurnStarted {
+                    attachments: Vec::new(),
                     thread_id: ThreadId::new(1),
                     turn: 1,
                     text: Some("  hello\n".into()),
                     started_at: Timestamp::from_millis(5),
                 }],
                 effects: vec![Effect::RunTurn {
+                    effort: None,
                     model: None,
                     thread_id: ThreadId::new(1),
                     turn: 1,
-                    text: "  hello\n".into(),
+                    message: "  hello\n".into(),
                     folder: WorkingFolder::Home,
                     resume: None,
                     auto_resume: None,
@@ -2515,6 +2662,7 @@ mod tests {
         let state = after(&[
             create_project(&abs("work/app")),
             Command::CreateThread {
+                setup: Default::default(),
                 issue: None,
                 model: None,
                 title: "t".into(),
@@ -2533,10 +2681,11 @@ mod tests {
         assert_eq!(
             decision.effects,
             vec![Effect::RunTurn {
+                effort: None,
                 model: None,
                 thread_id: ThreadId::new(2),
                 turn: 1,
-                text: "hi".into(),
+                message: "hi".into(),
                 folder: WorkingFolder::Project(ProjectRoot::from_stored(abs("work/app"))),
                 resume: Some("s-1".into()),
                 auto_resume: None,
@@ -2579,10 +2728,11 @@ mod tests {
 
     fn run_turn(turn: u64, text: &str) -> Effect {
         Effect::RunTurn {
+            effort: None,
             model: None,
             thread_id: ThreadId::new(1),
             turn,
-            text: text.into(),
+            message: text.into(),
             folder: WorkingFolder::Home,
             resume: None,
             auto_resume: None,
@@ -2617,6 +2767,7 @@ mod tests {
         assert_eq!(
             decide(&state, &send(1, " next\n"), ctx(4)),
             Ok(Decision::from(vec![Event::MessageQueued {
+                attachments: Vec::new(),
                 thread_id: ThreadId::new(1),
                 message_id: 1,
                 text: " next\n".into(),
@@ -2638,6 +2789,7 @@ mod tests {
             Decision {
                 events: vec![
                     Event::TurnEnded {
+                        model: None,
                         thread_id: ThreadId::new(1),
                         turn: 1,
                         outcome: TurnOutcome::Completed,
@@ -2650,6 +2802,7 @@ mod tests {
                         message_id: 1,
                     },
                     Event::TurnStarted {
+                        attachments: Vec::new(),
                         thread_id: ThreadId::new(1),
                         turn: 2,
                         text: Some("a".into()),
@@ -2772,6 +2925,7 @@ mod tests {
                     message_id: 2,
                 },
                 Event::TurnStarted {
+                    attachments: Vec::new(),
                     thread_id: ThreadId::new(1),
                     turn: 2,
                     text: Some("b".into()),
@@ -2838,6 +2992,7 @@ mod tests {
     fn a_turn_ends_with_its_outcome_reply_and_usage_and_the_next_is_numbered_after_it() {
         let state = then(thread_in_no_project(), &send(1, "hi"), 3);
         let usage = crate::TurnUsage {
+            context: None,
             input_tokens: 2,
             output_tokens: 4,
             cache_creation_input_tokens: 19_223,
@@ -2845,6 +3000,7 @@ mod tests {
             cost_micro_usd: Some(3_847),
         };
         let ended = Command::EndTurn {
+            model: None,
             thread_id: ThreadId::new(1),
             turn: 1,
             outcome: TurnOutcome::Completed,
@@ -2854,6 +3010,7 @@ mod tests {
         assert_eq!(
             events_of(&state, &ended, ctx_at(7)).unwrap(),
             vec![Event::TurnEnded {
+                model: None,
                 thread_id: ThreadId::new(1),
                 turn: 1,
                 outcome: TurnOutcome::Completed,
@@ -3118,6 +3275,7 @@ mod tests {
         assert_eq!(
             events_of(&state, &start, ctx_at(4)).unwrap(),
             vec![Event::TurnStarted {
+                attachments: Vec::new(),
                 thread_id: ThreadId::new(1),
                 turn: 1,
                 text: None,
@@ -3145,6 +3303,7 @@ mod tests {
                 outcome: TurnOutcome::Interrupted,
                 reply: None,
                 usage: None,
+                model: None,
                 ended_at: Timestamp::from_millis(4),
             }]
         );
@@ -3403,6 +3562,7 @@ mod tests {
                     message_id: 1,
                 },
                 Event::TurnStarted {
+                    attachments: Vec::new(),
                     thread_id: ThreadId::new(1),
                     turn: 2,
                     text: Some("instead".into()),
@@ -3510,12 +3670,14 @@ mod tests {
         let state = after(&[
             create_project(&abs("work/a")),
             Command::CreateThread {
+                setup: Default::default(),
                 issue: None,
                 model: None,
                 title: "ran".into(),
                 project_id: Some(ProjectId::new(1)),
             },
             Command::CreateThread {
+                setup: Default::default(),
                 issue: None,
                 model: None,
                 title: "never ran".into(),
@@ -3679,6 +3841,7 @@ mod tests {
     #[test]
     fn archiving_a_project_hides_its_running_threads_the_same_way() {
         let in_project = |title: &str| Command::CreateThread {
+            setup: Default::default(),
             issue: None,
             model: None,
             title: title.into(),
@@ -3724,6 +3887,7 @@ mod tests {
         );
         // The turn that goes on sends nothing more when it ends.
         let ended = Command::EndTurn {
+            model: None,
             thread_id: ThreadId::new(3),
             turn: 1,
             outcome: TurnOutcome::Completed,
@@ -3913,6 +4077,7 @@ mod tests {
                 Decision {
                     events: vec![],
                     effects: vec![Effect::ResumeTurn {
+                        effort: None,
                         model: None,
                         thread_id: ThreadId::new(1),
                         turn: 1,
@@ -3967,6 +4132,7 @@ mod tests {
                 outcome: limited,
                 reply: None,
                 usage: None,
+                model: None,
                 ended_at: Timestamp::from_millis(now),
             }])
         );
@@ -4065,6 +4231,7 @@ mod tests {
                 events: vec![
                     Event::TurnRetried { thread_id, turn: 1 },
                     Event::TurnStarted {
+                        attachments: Vec::new(),
                         thread_id,
                         turn: 2,
                         text: Some("fix it\n".into()),
@@ -4072,10 +4239,11 @@ mod tests {
                     },
                 ],
                 effects: vec![Effect::RunTurn {
+                    effort: None,
                     model: None,
                     thread_id,
                     turn: 2,
-                    text: "fix it\n".into(),
+                    message: "fix it\n".into(),
                     folder: WorkingFolder::Home,
                     resume: None,
                     auto_resume: None,
@@ -4153,6 +4321,7 @@ mod tests {
             Ok(vec![
                 Event::TurnRetried { thread_id, turn: 1 },
                 Event::MessageQueued {
+                    attachments: Vec::new(),
                     thread_id,
                     message_id: 1,
                     text: "a".into(),
@@ -4560,6 +4729,7 @@ mod tests {
 
     fn starting_from(project: u64, start: StartFrom) -> Command {
         Command::CreateThreadInWorktree {
+            setup: Default::default(),
             model: None,
             title: "t".into(),
             project_id: ProjectId::new(project),
@@ -4658,6 +4828,7 @@ mod tests {
         let state = applied(
             state,
             &Command::CreateThread {
+                setup: Default::default(),
                 issue: None,
                 model: None,
                 title: "u".into(),
@@ -4676,6 +4847,7 @@ mod tests {
         assert_eq!(
             events_of(&state, &send(2, "hi"), ctx(3)),
             Ok(vec![Event::MessageQueued {
+                attachments: Vec::new(),
                 thread_id: ThreadId::new(2),
                 message_id: 1,
                 text: "hi".into(),
@@ -4697,6 +4869,7 @@ mod tests {
                         message_id: 1,
                     },
                     Event::TurnStarted {
+                        attachments: Vec::new(),
                         thread_id: ThreadId::new(2),
                         turn: 1,
                         text: Some("hi".into()),
@@ -4704,10 +4877,11 @@ mod tests {
                     },
                 ],
                 effects: vec![Effect::RunTurn {
+                    effort: None,
                     model: None,
                     thread_id: ThreadId::new(2),
                     turn: 1,
-                    text: "hi".into(),
+                    message: "hi".into(),
                     folder: WorkingFolder::Worktree(path.clone()),
                     resume: None,
                     auto_resume: None,
@@ -4720,6 +4894,7 @@ mod tests {
         let state = applied(
             state,
             &Command::EndTurn {
+                model: None,
                 thread_id: ThreadId::new(2),
                 turn: 1,
                 outcome: TurnOutcome::Completed,
@@ -5025,6 +5200,7 @@ mod tests {
         applied(
             after(&[create_project(&abs("work/app"))]),
             &Command::CreateThreadInWorktree {
+                setup: Default::default(),
                 model: None,
                 start: StartFrom::CurrentCommit,
                 title: "t".into(),
@@ -5055,6 +5231,7 @@ mod tests {
         let decision = decide(
             &state,
             &Command::CreateThreadInWorktree {
+                setup: Default::default(),
                 model: None,
                 start: StartFrom::CurrentCommit,
                 title: "t".into(),
@@ -5078,6 +5255,7 @@ mod tests {
         let blank = decide(
             &state,
             &Command::CreateThreadInWorktree {
+                setup: Default::default(),
                 model: None,
                 start: StartFrom::CurrentCommit,
                 title: "t".into(),
@@ -5315,7 +5493,7 @@ mod tests {
                 "{command:?}"
             );
             assert!(
-                matches!(&decision.effects[..], [Effect::RunTurn { folder: WorkingFolder::Worktree(at), text, .. }] if *at == path && text == "hi"),
+                matches!(&decision.effects[..], [Effect::RunTurn { folder: WorkingFolder::Worktree(at), message, .. }] if *at == path && message.text == "hi"),
                 "{decision:?}"
             );
         }
@@ -5344,6 +5522,7 @@ mod tests {
         let projectless = applied(
             ready,
             &Command::CreateThread {
+                setup: Default::default(),
                 issue: None,
                 model: None,
                 title: "t".into(),
@@ -5368,6 +5547,7 @@ mod tests {
         let projectless = applied(
             ready,
             &Command::CreateThread {
+                setup: Default::default(),
                 issue: None,
                 model: None,
                 title: "t".into(),
@@ -5378,6 +5558,7 @@ mod tests {
         let second = applied(
             projectless,
             &Command::CreateThread {
+                setup: Default::default(),
                 issue: None,
                 model: None,
                 title: "t".into(),
@@ -5502,6 +5683,7 @@ mod tests {
         let state = applied(
             state,
             &Command::CreateThread {
+                setup: Default::default(),
                 issue: None,
                 model: None,
                 title: "plain".into(),
@@ -5541,6 +5723,7 @@ mod tests {
         after(&[
             create_project(&abs("work/app")),
             Command::CreateThread {
+                setup: Default::default(),
                 issue: None,
                 model: None,
                 title: "t".into(),
@@ -5655,6 +5838,7 @@ mod tests {
     #[test]
     fn a_git_action_needs_a_repository_and_a_quiet_thread() {
         let projectless = after(&[Command::CreateThread {
+            setup: Default::default(),
             issue: None,
             model: None,
             title: "t".into(),
@@ -5741,6 +5925,7 @@ mod tests {
             [Effect::DropSnapshots { thread_id, .. }] if *thread_id == ThreadId::new(2)
         ));
         let projectless = after(&[Command::CreateThread {
+            setup: Default::default(),
             issue: None,
             model: None,
             title: "t".into(),
@@ -5845,6 +6030,7 @@ mod tests {
         assert_eq!(
             decide(&state, &send(2, "next"), ctx(4)).unwrap().events,
             [Event::MessageQueued {
+                attachments: Vec::new(),
                 thread_id: ThreadId::new(2),
                 message_id: 1,
                 text: "next".into(),
@@ -5874,7 +6060,9 @@ mod tests {
                 },
             ]
         );
-        assert!(matches!(&ended.effects[..], [Effect::RunTurn { text, .. }] if text == "next"));
+        assert!(
+            matches!(&ended.effects[..], [Effect::RunTurn { message, .. }] if message.text == "next")
+        );
     }
 
     #[test]
@@ -5903,6 +6091,7 @@ mod tests {
         let commands = [
             send(2, "hi"),
             Command::EndTurn {
+                model: None,
                 thread_id: ThreadId::new(2),
                 turn: 1,
                 outcome: TurnOutcome::Completed,
@@ -6122,7 +6311,7 @@ mod tests {
         // The user's first message goes after it, in the same turn.
         let decision = decide(&state, &send(2, "fix it"), ctx_at(4)).unwrap();
         assert!(
-            matches!(&decision.effects[..], [Effect::RunTurn { text, .. }] if text == "Issue #418\n\nfix it"),
+            matches!(&decision.effects[..], [Effect::RunTurn { message, .. }] if message.text == "Issue #418\n\nfix it"),
             "{decision:?}"
         );
         let state = applied(state, &send(2, "fix it"), 4);
@@ -6131,6 +6320,7 @@ mod tests {
         let state = applied(
             state,
             &Command::EndTurn {
+                model: None,
                 thread_id: ThreadId::new(2),
                 turn: 1,
                 outcome: TurnOutcome::Completed,
@@ -6141,7 +6331,7 @@ mod tests {
         );
         let decision = decide(&state, &send(2, "more"), ctx_at(6)).unwrap();
         assert!(
-            matches!(&decision.effects[..], [Effect::RunTurn { text, .. }] if text == "more"),
+            matches!(&decision.effects[..], [Effect::RunTurn { message, .. }] if message.text == "more"),
             "{decision:?}"
         );
     }
@@ -6156,6 +6346,7 @@ mod tests {
         let decision = decide(&state, &record_worktree(2, &path), ctx_at(9)).unwrap();
         assert!(
             decision.events.contains(&Event::TurnStarted {
+                attachments: Vec::new(),
                 thread_id: ThreadId::new(2),
                 turn: 1,
                 text: Some("Issue #418\n\nfix it".into()),
@@ -6164,7 +6355,7 @@ mod tests {
             "{decision:?}"
         );
         assert!(
-            matches!(&decision.effects[..], [Effect::RunTurn { text, .. }] if text == "Issue #418\n\nfix it"),
+            matches!(&decision.effects[..], [Effect::RunTurn { message, .. }] if message.text == "Issue #418\n\nfix it"),
             "{decision:?}"
         );
     }
@@ -6187,6 +6378,7 @@ mod tests {
 
     fn from_issue(project_id: Option<ProjectId>) -> Command {
         Command::CreateThread {
+            setup: Default::default(),
             title: "t".into(),
             project_id,
             model: None,
@@ -6243,7 +6435,7 @@ mod tests {
         );
         let decision = decide(&waiting, &seed_first_message("Issue #418"), ctx_at(4)).unwrap();
         assert!(
-            matches!(&decision.effects[..], [Effect::RunTurn { text, .. }] if text == "Issue #418\n\nfix it"),
+            matches!(&decision.effects[..], [Effect::RunTurn { message, .. }] if message.text == "Issue #418\n\nfix it"),
             "{decision:?}"
         );
 
@@ -6258,7 +6450,7 @@ mod tests {
         );
         let decision = decide(&seeded, &send(2, "fix it"), ctx_at(4)).unwrap();
         assert!(
-            matches!(&decision.effects[..], [Effect::RunTurn { text, .. }] if text == "Issue #418\n\nfix it"),
+            matches!(&decision.effects[..], [Effect::RunTurn { message, .. }] if message.text == "Issue #418\n\nfix it"),
             "{decision:?}"
         );
     }
@@ -6296,6 +6488,7 @@ mod tests {
     #[test]
     fn a_threads_own_model_runs_its_turns() {
         let created = Command::CreateThread {
+            setup: Default::default(),
             title: "t".into(),
             project_id: None,
             model: Some(" opus ".into()),
@@ -6330,6 +6523,7 @@ mod tests {
         let state = applied(
             after(&[create_project(&abs("work/app"))]),
             &Command::CreateThreadInWorktree {
+                setup: Default::default(),
                 title: "t".into(),
                 project_id: ProjectId::new(1),
                 start: StartFrom::DefaultBranch,
@@ -6342,5 +6536,256 @@ mod tests {
             state.threads[&ThreadId::new(2)].model.as_deref(),
             Some("opus")
         );
+    }
+
+    /// A file and a pull request, as a user attaches them.
+    fn attached(text: &str) -> UserMessage {
+        UserMessage {
+            text: text.into(),
+            attachments: vec![
+                Attachment::File {
+                    path: "src/lib.rs".into(),
+                },
+                Attachment::PullRequest(IssueRef {
+                    number: 131,
+                    title: "Stream the export".into(),
+                }),
+            ],
+        }
+    }
+
+    fn create_with(project: Option<u64>, title: &str, setup: ThreadSetup) -> Command {
+        Command::CreateThread {
+            title: title.into(),
+            project_id: project.map(ProjectId::new),
+            model: None,
+            issue: None,
+            setup,
+        }
+    }
+
+    #[test]
+    fn a_thread_made_with_a_message_is_named_after_it_and_runs_it() {
+        let setup = ThreadSetup {
+            message: Some(attached("Fix the login bug\nIt fails on Safari.")),
+            permission_mode: Some(PermissionMode::Plan),
+            effort: Some("high".into()),
+        };
+        let command = create_with(None, "", setup);
+        let decision = decide(&State::default(), &command, ctx(1)).unwrap();
+        let state = applied(State::default(), &command, 1);
+        let thread = &state.threads[&ThreadId::new(1)];
+        assert_eq!(thread.title, "Fix the login bug");
+        assert_eq!(thread.turns, 1);
+        assert_eq!(thread.permission_mode, Some(PermissionMode::Plan));
+        assert!(
+            matches!(&decision.effects[..], [Effect::RunTurn { message, permission_mode, effort, .. }]
+                if *message == attached("Fix the login bug\nIt fails on Safari.")
+                    && *permission_mode == Some(PermissionMode::Plan)
+                    && effort.as_deref() == Some("high")),
+            "{:?}",
+            decision.effects
+        );
+    }
+
+    /// A thread that cannot run yet keeps its first message in the queue,
+    /// attachments and all, and sends it once it can.
+    #[test]
+    fn a_first_message_waits_for_the_worktree() {
+        let state = applied(
+            after(&[create_project(&abs("work/app"))]),
+            &Command::CreateThreadInWorktree {
+                title: String::new(),
+                project_id: ProjectId::new(1),
+                start: StartFrom::CurrentCommit,
+                setup_script: None,
+                model: None,
+                setup: ThreadSetup {
+                    message: Some(attached("go")),
+                    ..ThreadSetup::default()
+                },
+            },
+            2,
+        );
+        let thread = &state.threads[&ThreadId::new(2)];
+        assert_eq!((thread.turns, thread.queue.len()), (0, 1));
+        let ready = Command::RecordWorktree {
+            thread_id: ThreadId::new(2),
+            path: abs("trees/2"),
+        };
+        let decision = decide(&state, &ready, ctx(3)).unwrap();
+        assert!(
+            matches!(&decision.effects[..], [Effect::RunTurn { message, .. }] if *message == attached("go"))
+        );
+    }
+
+    #[test]
+    fn a_thread_needs_a_title_or_a_message_to_name_it_after() {
+        let blank = |message| {
+            let setup = ThreadSetup {
+                message,
+                ..ThreadSetup::default()
+            };
+            decide(&State::default(), &create_with(None, " ", setup), ctx(1))
+        };
+        assert_eq!(blank(None), Err(DecideError::EmptyTitle));
+        assert_eq!(
+            blank(Some(UserMessage::from("  "))),
+            Err(DecideError::EmptyTitle)
+        );
+    }
+
+    /// Attachments go with a message wherever it goes: alone, through the
+    /// queue, and again when its turn is retried.
+    #[test]
+    fn attachments_stay_with_their_message() {
+        let sent = |message: UserMessage| Command::SendMessage {
+            thread_id: ThreadId::new(1),
+            message,
+        };
+        let new = create_with(None, "t", ThreadSetup::default());
+        let state = applied(State::default(), &new, 1);
+        let state = applied(state, &sent(attached("")), 2);
+        let running = state.threads[&ThreadId::new(1)].turn.as_ref().unwrap();
+        assert_eq!(running.attachments, attached("").attachments);
+        let state = applied(state, &sent(attached("next")), 3);
+        let state = applied(
+            state,
+            &end(
+                1,
+                TurnOutcome::Failed {
+                    message: "no".into(),
+                },
+            ),
+            4,
+        );
+        let thread = &state.threads[&ThreadId::new(1)];
+        assert_eq!(thread.queue[0].message(), attached("next"));
+        assert_eq!(thread.retryable[&1], attached(""));
+    }
+
+    #[test]
+    fn a_threads_mode_is_kept_and_its_running_provider_told() {
+        let set = |mode| Command::SetPermissionMode {
+            thread_id: ThreadId::new(1),
+            mode,
+        };
+        let new = create_with(None, "t", ThreadSetup::default());
+        let state = applied(State::default(), &new, 1);
+        // No turn has run, so there is no provider to tell.
+        assert_eq!(
+            decide(&state, &set(PermissionMode::Auto), ctx(2))
+                .unwrap()
+                .effects,
+            []
+        );
+        let state = applied(state, &send(1, "hi"), 2);
+        let decision = decide(&state, &set(PermissionMode::Plan), ctx(3)).unwrap();
+        assert_eq!(
+            decision.effects,
+            [Effect::ApplyPermissionMode {
+                thread_id: ThreadId::new(1),
+                mode: PermissionMode::Plan,
+            }]
+        );
+        let state = applied(state, &set(PermissionMode::Plan), 3);
+        assert_eq!(
+            decide(&state, &set(PermissionMode::Plan), ctx(4)),
+            Ok(Decision::default()),
+            "chosen already"
+        );
+    }
+
+    /// A command or skill must come first for the provider to run it, so
+    /// the issue the thread starts from follows it as its argument.
+    #[test]
+    fn an_issue_goes_after_a_command() {
+        let path = abs("trees/2");
+        let state = applied(issue_thread(), &copy_seeded(&path, "Issue #418"), 3);
+        let ready = Command::RecordWorktree {
+            thread_id: ThreadId::new(2),
+            path,
+        };
+        let state = applied(state, &ready, 4);
+        let decision = decide(&state, &send(2, "/triage"), ctx(5)).unwrap();
+        assert!(
+            matches!(&decision.effects[..], [Effect::RunTurn { message, .. }] if message.text == "/triage\n\nIssue #418")
+        );
+    }
+
+    #[test]
+    fn a_turn_is_not_undone_under_another_thread_working_in_its_folder() {
+        let new = || create_with(Some(1), "t", ThreadSetup::default());
+        let state = after(&[create_project(&abs("work/app")), new(), new()]);
+        let ids: Vec<ThreadId> = state.threads.keys().copied().collect();
+        let (mut ids, undo) = (ids, GitAction::UndoTurn { turn: 1 });
+        ids.sort_unstable();
+        let [first, second] = ids[..] else {
+            panic!("two threads");
+        };
+        let state = applied(state, &send(first.get(), "hi"), 2);
+        let mut ended = end(1, TurnOutcome::Completed);
+        if let Command::EndTurn { thread_id, .. } = &mut ended {
+            *thread_id = first;
+        }
+        let state = applied(state, &ended, 3);
+        let working = applied(state.clone(), &send(second.get(), "hi"), 4);
+        assert_eq!(
+            decide(&working, &run_git(first.get(), undo), ctx(5)),
+            Err(DecideError::FolderInUse(second))
+        );
+        // Any other action waits only for its own thread.
+        assert!(decide(&working, &run_git(first.get(), GitAction::Fetch), ctx(5)).is_ok());
+        assert!(decide(&state, &run_git(first.get(), undo), ctx(5)).is_ok());
+    }
+
+    #[test]
+    fn only_a_turn_that_ran_can_be_undone() {
+        let undo = |turn| run_git(1, GitAction::UndoTurn { turn });
+        let state = applied(
+            after(&[create_project(&abs("work/app"))]),
+            &create_with(Some(1), "t", ThreadSetup::default()),
+            1,
+        );
+        let none = DecideError::NoSuchTurn {
+            thread_id: ThreadId::new(1),
+            turn: 1,
+        };
+        assert_eq!(decide(&state, &undo(1), ctx(2)), Err(none));
+        let state = applied(state, &send(1, "hi"), 2);
+        let state = applied(state, &end(1, TurnOutcome::Completed), 3);
+        assert!(matches!(
+            &decide(&state, &undo(1), ctx(4)).unwrap().effects[..],
+            [Effect::RunGitAction {
+                action: GitAction::UndoTurn { turn: 1 },
+                ..
+            }]
+        ));
+    }
+
+    #[test]
+    fn how_full_the_context_is_is_kept_until_a_turn_says_again() {
+        let context = crate::ContextUse {
+            tokens: 37_000,
+            window: 1_000_000,
+        };
+        let new = create_with(None, "t", ThreadSetup::default());
+        let mut state = applied(State::default(), &new, 1);
+        for (turn, said) in [(1, Some(context)), (2, None)] {
+            state = applied(state, &send(1, "hi"), 2);
+            let ended = Command::EndTurn {
+                thread_id: ThreadId::new(1),
+                turn,
+                outcome: TurnOutcome::Completed,
+                reply: None,
+                usage: Some(crate::TurnUsage {
+                    context: said,
+                    ..crate::TurnUsage::default()
+                }),
+                model: None,
+            };
+            state = applied(state, &ended, 3);
+            assert_eq!(state.threads[&ThreadId::new(1)].context, Some(context));
+        }
     }
 }

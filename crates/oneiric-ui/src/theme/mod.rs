@@ -855,6 +855,12 @@ mod tests {
             ("text_muted on element_hover", c.text_muted, c.element_hover),
             ("error on element_selected", c.error, c.element_selected),
             ("error on element_hover", c.error, c.element_hover),
+            // The composer's Stop button.
+            (
+                "error on error_background on surface_raised",
+                c.error,
+                c.surface_raised.blend(c.error_background),
+            ),
             (
                 "text_muted on element_selected",
                 c.text_muted,

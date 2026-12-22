@@ -75,6 +75,7 @@ async fn thread_in(client: &mut Client<()>, root: &Path, worktree: bool) -> Thre
     assert_eq!(send(client, project).await, Reply::Accepted);
     let thread = if worktree {
         WireCommand::CreateThreadInWorktree {
+            setup: Default::default(),
             model: None,
             title: "t".into(),
             project_id: ProjectId::new(1),
@@ -82,6 +83,7 @@ async fn thread_in(client: &mut Client<()>, root: &Path, worktree: bool) -> Thre
         }
     } else {
         WireCommand::CreateThread {
+            setup: Default::default(),
             issue: None,
             model: None,
             title: "t".into(),
@@ -154,6 +156,7 @@ async fn a_followed_threads_status_comes_on_follow_after_a_turn_and_when_asked()
     // What the agent (or anyone) changes shows once the turn has ended.
     std::fs::write(root.join("notes.md"), "a\nb\n").unwrap();
     let hello = WireCommand::SendMessage {
+        attachments: Vec::new(),
         thread_id: id,
         text: "Reply with exactly the word: hello".into(),
     };
@@ -207,6 +210,7 @@ async fn a_thread_with_no_repository_says_why() {
     let daemon = TestDaemon::start().await;
     let mut client = connect(&daemon).await;
     let projectless = WireCommand::CreateThread {
+        setup: Default::default(),
         issue: None,
         model: None,
         title: "t".into(),

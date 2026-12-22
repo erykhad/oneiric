@@ -13,6 +13,7 @@
 //! those commands were committed shows in what the daemon sends on resume.
 
 use futures_util::{SinkExt, StreamExt};
+use oneiric_protocol::composer::{WireFoundFile, WirePlace, WireSlashCommand};
 use oneiric_protocol::{
     ClientMessage, PROTOCOL_VERSION, ServerMessage, ThreadId, WireCommand, WireMachine,
 };
@@ -98,6 +99,12 @@ pub enum Reply {
         base: Option<String>,
         points: Vec<oneiric_protocol::start::WireStartPoint>,
     },
+    /// What a `find_files` found, best first.
+    Files(Vec<WireFoundFile>),
+    /// The commands and skills a `list_slash_commands` asked for.
+    SlashCommands(Vec<WireSlashCommand>),
+    /// Where a `save_image`'s image is kept.
+    ImageSaved { path: String },
 }
 
 /// What arrives on a connection.
@@ -259,6 +266,57 @@ impl<K> Client<K> {
             project_id,
             kind,
             query: query.to_owned(),
+        })
+        .await
+    }
+
+    /// Find files and folders in `place`'s folder matching `query`. Its
+    /// reply arrives as [`Incoming::Reply`] with `key`: [`Reply::Files`],
+    /// or why there are none ([`Reply::Rejected`], [`Reply::Failed`]).
+    pub async fn find_files(
+        &mut self,
+        place: WirePlace,
+        query: &str,
+        key: K,
+    ) -> Result<(), ClientError> {
+        self.request(key, |request_id| ClientMessage::FindFiles {
+            request_id,
+            place,
+            query: query.to_owned(),
+        })
+        .await
+    }
+
+    /// List the commands and skills a message in `place` can start with.
+    /// Its reply arrives as [`Incoming::Reply`] with `key`:
+    /// [`Reply::SlashCommands`], or why they are not known
+    /// ([`Reply::Rejected`], [`Reply::Failed`]). It may take seconds.
+    pub async fn list_slash_commands(
+        &mut self,
+        place: WirePlace,
+        key: K,
+    ) -> Result<(), ClientError> {
+        self.request(key, |request_id| ClientMessage::ListSlashCommands {
+            request_id,
+            place,
+        })
+        .await
+    }
+
+    /// Have the daemon keep an image (`data` is its bytes in base64) so it
+    /// can be attached. Its reply arrives as [`Incoming::Reply`] with
+    /// `key`: [`Reply::ImageSaved`], or why it was not kept
+    /// ([`Reply::Rejected`], [`Reply::Failed`]).
+    pub async fn save_image(
+        &mut self,
+        media_type: String,
+        data: String,
+        key: K,
+    ) -> Result<(), ClientError> {
+        self.request(key, |request_id| ClientMessage::SaveImage {
+            request_id,
+            media_type,
+            data,
         })
         .await
     }
@@ -550,6 +608,18 @@ impl<K> Client<K> {
                     points: points.clone(),
                 },
             ),
+            ServerMessage::Files {
+                request_id,
+                ref files,
+            } => (request_id, Reply::Files(files.clone())),
+            ServerMessage::SlashCommands {
+                request_id,
+                ref commands,
+            } => (request_id, Reply::SlashCommands(commands.clone())),
+            ServerMessage::ImageSaved {
+                request_id,
+                ref path,
+            } => (request_id, Reply::ImageSaved { path: path.clone() }),
             other => return Incoming::Message(other),
         };
         match self.awaiting.iter().position(|(id, _)| *id == request_id) {

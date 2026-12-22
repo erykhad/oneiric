@@ -14,6 +14,10 @@ pub(super) enum StoredGitAction {
     Pull,
     Fetch,
     Uncommit,
+    /// Schema 19.
+    UndoTurn {
+        turn: u64,
+    },
 }
 
 impl From<GitAction> for StoredGitAction {
@@ -25,6 +29,7 @@ impl From<GitAction> for StoredGitAction {
             GitAction::Pull => Self::Pull,
             GitAction::Fetch => Self::Fetch,
             GitAction::Uncommit => Self::Uncommit,
+            GitAction::UndoTurn { turn } => Self::UndoTurn { turn },
         }
     }
 }
@@ -38,6 +43,7 @@ impl From<StoredGitAction> for GitAction {
             StoredGitAction::Pull => Self::Pull,
             StoredGitAction::Fetch => Self::Fetch,
             StoredGitAction::Uncommit => Self::Uncommit,
+            StoredGitAction::UndoTurn { turn } => Self::UndoTurn { turn },
         }
     }
 }
@@ -45,12 +51,31 @@ impl From<StoredGitAction> for GitAction {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(super) enum StoredGitStep {
-    BranchCreated { branch: String },
-    Committed { sha: String, subject: String },
-    Pushed { remote: String, branch: String },
-    Pulled { commits: u64 },
-    Fetched { remote: String },
-    Uncommitted { sha: String, subject: String },
+    BranchCreated {
+        branch: String,
+    },
+    Committed {
+        sha: String,
+        subject: String,
+    },
+    Pushed {
+        remote: String,
+        branch: String,
+    },
+    Pulled {
+        commits: u64,
+    },
+    Fetched {
+        remote: String,
+    },
+    Uncommitted {
+        sha: String,
+        subject: String,
+    },
+    /// Schema 19.
+    TurnUndone {
+        files: u64,
+    },
 }
 
 impl From<&GitStep> for StoredGitStep {
@@ -75,6 +100,7 @@ impl From<&GitStep> for StoredGitStep {
                 sha: sha.clone(),
                 subject: subject.clone(),
             },
+            GitStep::TurnUndone { files } => Self::TurnUndone { files: *files },
         }
     }
 }
@@ -88,6 +114,7 @@ impl From<StoredGitStep> for GitStep {
             StoredGitStep::Pulled { commits } => Self::Pulled { commits },
             StoredGitStep::Fetched { remote } => Self::Fetched { remote },
             StoredGitStep::Uncommitted { sha, subject } => Self::Uncommitted { sha, subject },
+            StoredGitStep::TurnUndone { files } => Self::TurnUndone { files },
         }
     }
 }

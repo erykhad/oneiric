@@ -3,8 +3,9 @@
 //! the changes to a branch of the thread's own, committing what is staged
 //! (every tracked change when nothing is) with the message given or one
 //! a small model drafts (ADR 0016),
-//! pushing, pulling, fetching and undoing the last commit. Each step done is reported as it ends, and the
-//! action's end with why it stopped, if it did.
+//! pushing, pulling, fetching, undoing the last commit, and putting back
+//! the files a turn changed (ADR 0025). Each step done is reported as it
+//! ends, and the action's end with why it stopped, if it did.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -100,6 +101,11 @@ async fn steps(
                 subject: undone.subject,
             })
             .await?;
+        }
+        GitAction::UndoTurn { turn } => {
+            let thread = request.thread_id.get();
+            let files = blocking(dir, move |git, dir| git.undo_turn(dir, thread, turn)).await?;
+            report(GitStep::TurnUndone { files }).await?;
         }
         GitAction::Commit => {}
     }

@@ -18,9 +18,11 @@ test-support = [
 ]
 
 [dependencies]
+base64.workspace = true
 gpui.workspace = true
 gpui-component.workspace = true
 gpui_platform.workspace = true
+image = { workspace = true, features = ["bmp"] }
 oneiric-client.workspace = true
 oneiric-install.workspace = true
 oneiric-protocol.workspace = true

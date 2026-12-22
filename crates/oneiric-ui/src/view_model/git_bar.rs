@@ -332,7 +332,8 @@ fn committing(run: &WireGitRun) -> bool {
         WireGitAction::Push
         | WireGitAction::Pull
         | WireGitAction::Fetch
-        | WireGitAction::Uncommit => false,
+        | WireGitAction::Uncommit
+        | WireGitAction::UndoTurn { .. } => false,
     }
 }
 
@@ -343,6 +344,7 @@ fn running_label(run: &WireGitRun) -> &'static str {
         WireGitAction::Pull => "Pulling…",
         WireGitAction::Fetch => "Fetching…",
         WireGitAction::Uncommit => "Uncommitting…",
+        WireGitAction::UndoTurn { .. } => "Undoing…",
         WireGitAction::Push | WireGitAction::Commit | WireGitAction::CommitAndPush => "Pushing…",
     }
 }

@@ -346,7 +346,9 @@ fn flag<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
         .map(|pair| pair[1].as_str())
 }
 
-/// `gh issue list`, `gh issue view` or `gh pr list`, as `gh` prints them.
+/// `gh issue list`, `gh issue view`, `gh pr list` or `gh pr view`, as `gh`
+/// prints them. A viewed pull request is an open one's, into `main`, with
+/// no description.
 fn lists(state: &State, args: &[String]) -> Ran {
     let repo = flag(args, "--repo").unwrap_or_default();
     let limit = flag(args, "--limit")
@@ -413,6 +415,22 @@ fn lists(state: &State, args: &[String]) -> Ran {
                 })
                 .collect();
             ran(&serde_json::json!(found).to_string(), "", true)
+        }
+        ("pr", Some("view")) => {
+            let number: Option<u64> = args.get(2).and_then(|number| number.parse().ok());
+            let pulls = state.open_pulls.get(repo).into_iter().flatten();
+            match pulls.into_iter().find(|pull| Some(pull.number) == number) {
+                Some(pull) => ran(
+                    &serde_json::json!({
+                        "number": pull.number, "title": pull.title, "url": pull.url,
+                        "body": "", "headRefName": pull.branch, "baseRefName": "main"
+                    })
+                    .to_string(),
+                    "",
+                    true,
+                ),
+                None => ran("", "no pull requests found", false),
+            }
         }
         _ => ran("", "unknown command", false),
     }

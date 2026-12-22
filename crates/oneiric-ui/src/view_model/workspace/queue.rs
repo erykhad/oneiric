@@ -6,6 +6,8 @@
 
 use oneiric_protocol::WireQueuedMessage;
 
+use crate::view_model::composer;
+
 /// The composer's placeholder while the thread runs a turn, as the design
 /// words it: what is typed then is queued.
 pub const QUEUE_PLACEHOLDER: &str = "Queue a message — it\u{2019}s sent when Claude finishes…";
@@ -51,7 +53,16 @@ impl QueueList {
                 .map(|message| QueueEntry {
                     id: message.message_id,
                     // One line in the list; the whole text when edited.
-                    text: message.text.clone(),
+                    text: if message.text.trim().is_empty() {
+                        message
+                            .attachments
+                            .iter()
+                            .map(|what| composer::chip(0, what).label)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    } else {
+                        message.text.clone()
+                    },
                     sending: message.sending,
                 })
                 .collect(),
@@ -65,6 +76,7 @@ mod tests {
 
     fn queued(id: u64, text: &str, sending: bool) -> WireQueuedMessage {
         WireQueuedMessage {
+            attachments: Vec::new(),
             message_id: id,
             text: text.into(),
             sending,

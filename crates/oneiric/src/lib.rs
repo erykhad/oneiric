@@ -25,6 +25,7 @@ use gpui_component::Root;
 pub mod app;
 pub mod connection;
 pub mod logging;
+mod pasted;
 pub mod preferences;
 #[cfg(feature = "test-support")]
 pub mod test_support;
