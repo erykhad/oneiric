@@ -1,4 +1,4 @@
-//! The Pull requests panel's reads and actions (ADR 0022): the pull
+//! The Pull requests panel's reads and actions (ADR 0023): the pull
 //! requests of the thread one connection follows, opened from the branches
 //! it works on, and the one pull request it has open, read through the
 //! user's `gh` for that connection alone; what a client does to one

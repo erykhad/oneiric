@@ -60,6 +60,8 @@ async fn clicking_and_typing_by_selector_submits_a_command(cx: &mut TestAppConte
     assert_eq!(
         recorder.sent(),
         [WireCommand::CreateThread {
+            issue: None,
+            model: None,
             title: "Fix the Login, now!".into(),
             project_id: None,
         }]
@@ -180,6 +182,7 @@ async fn a_fresh_frame_shows_changes_made_since_the_last_paint(cx: &mut TestAppC
     cx.update(|window, cx| {
         view.update(cx, |view, cx| {
             let thread = oneiric_protocol::WireThread {
+                model: None,
                 thread_id: ThreadId::new(2),
                 project_id: None,
                 title: "Second".into(),
@@ -194,6 +197,7 @@ async fn a_fresh_frame_shows_changes_made_since_the_last_paint(cx: &mut TestAppC
                 permission_mode: None,
                 worktree: None,
                 git: None,
+                seed: None,
             };
             view.upsert_thread(&thread, window, cx);
         });
@@ -224,6 +228,8 @@ async fn typing_a_newline_submits_before_the_rest_is_typed(cx: &mut TestAppConte
     assert_eq!(
         recorder.sent(),
         [WireCommand::CreateThread {
+            issue: None,
+            model: None,
             title: "abc".into(),
             project_id: None,
         }]

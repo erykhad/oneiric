@@ -36,6 +36,7 @@ fn clicking_new_thread_creates_the_thread_in_the_daemon(cx: &mut TestAppContext)
     assert_eq!(
         daemon.threads(),
         [WireThread {
+            model: None,
             thread_id: ThreadId::new(1),
             project_id: None,
             title: "Fix login".into(),
@@ -50,6 +51,7 @@ fn clicking_new_thread_creates_the_thread_in_the_daemon(cx: &mut TestAppContext)
             permission_mode: None,
             worktree: None,
             git: None,
+            seed: None,
         }]
     );
 }

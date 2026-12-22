@@ -28,7 +28,7 @@ pub struct Scenario {
 }
 
 /// Every scenario, in the order `record-claude` runs them.
-pub const ALL: [Scenario; 21] = [
+pub const ALL: [Scenario; 23] = [
     Scenario {
         name: "plain-turn",
         run: plain_turn,
@@ -97,6 +97,16 @@ pub const ALL: [Scenario; 21] = [
     Scenario {
         name: "set-model",
         run: set_model,
+        only_when_named: false,
+    },
+    Scenario {
+        name: "set-model-when-idle",
+        run: set_model_when_idle,
+        only_when_named: false,
+    },
+    Scenario {
+        name: "set-model-refused",
+        run: set_model_refused,
         only_when_named: false,
     },
     Scenario {
@@ -417,6 +427,30 @@ fn set_model(run: &mut Run) -> Result<()> {
     p.call(json!({"subtype": "set_model", "model": "sonnet"}))?;
     p.user("Reply with exactly the word: two")?;
     p.turn(no_tools)?;
+    p.finish()
+}
+
+/// `set_model` once `claude` said it is idle, as the daemon sends it.
+fn set_model_when_idle(run: &mut Run) -> Result<()> {
+    let mut p = start(run, &[])?;
+    p.user("Reply with exactly the word: one")?;
+    p.turn(no_tools)?;
+    p.idle(Duration::from_secs(2), no_tools)?;
+    p.call(json!({"subtype": "set_model", "model": "sonnet"}))?;
+    p.user("Reply with exactly the word: two")?;
+    p.turn(no_tools)?;
+    p.finish()
+}
+
+/// `set_model` to a model there is not; what it answers is recorded, an
+/// error or not.
+fn set_model_refused(run: &mut Run) -> Result<()> {
+    let mut p = start(run, &[])?;
+    p.user("Reply with exactly the word: one")?;
+    p.turn(no_tools)?;
+    p.idle(Duration::from_secs(2), no_tools)?;
+    p.request(json!({"subtype": "set_model", "model": "no-such-model"}))?;
+    p.idle(Duration::from_secs(2), no_tools)?;
     p.finish()
 }
 

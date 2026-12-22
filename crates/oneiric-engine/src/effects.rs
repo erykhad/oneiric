@@ -405,6 +405,7 @@ mod tests {
     /// The effect a message to thread `thread` asks for, as turn `turn`.
     fn run_turn(thread: u64, turn: u64) -> Effect {
         Effect::RunTurn {
+            model: None,
             thread_id: ThreadId::new(thread),
             turn,
             text: "hi".into(),
@@ -435,6 +436,8 @@ mod tests {
 
     fn create(title: &str) -> Command {
         Command::CreateThread {
+            issue: None,
+            model: None,
             title: title.into(),
             project_id: None,
         }

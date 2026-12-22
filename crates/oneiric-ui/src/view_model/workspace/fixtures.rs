@@ -24,6 +24,7 @@ impl WorkspaceModel {
         // Thread 1 changed most recently, so it is first.
         let threads: Vec<WireThread> = (1..=count)
             .map(|id| WireThread {
+                model: None,
                 thread_id: ThreadId::new(id),
                 project_id: None,
                 title: format!("Thread {id}: refactor the session state machine"),
@@ -38,6 +39,7 @@ impl WorkspaceModel {
                 permission_mode: None,
                 worktree: None,
                 git: None,
+                seed: None,
             })
             .collect();
         model.show_snapshot(&[], &threads);
@@ -59,6 +61,7 @@ impl WorkspaceModel {
             new_threads_in_worktree: false,
         };
         let thread = |thread_id: u64, project_id: Option<u64>, title: &str, minutes| WireThread {
+            model: None,
             thread_id: ThreadId::new(thread_id),
             project_id: project_id.map(ProjectId::new),
             title: title.into(),
@@ -73,6 +76,7 @@ impl WorkspaceModel {
             permission_mode: None,
             worktree: None,
             git: None,
+            seed: None,
         };
         model.show_snapshot(
             &[
@@ -120,6 +124,7 @@ impl WorkspaceModel {
         });
         let mut model = Self::fixture_with_projects();
         model.upsert_thread(&WireThread {
+            model: None,
             thread_id: ThreadId::new(4),
             project_id: Some(ProjectId::new(1)),
             title: "Projects and threads in the sidebar".into(),
@@ -146,6 +151,7 @@ impl WorkspaceModel {
                 setup,
             })),
             git: None,
+            seed: None,
         });
         model.select_thread(ThreadId::new(4));
         model
@@ -165,6 +171,7 @@ impl WorkspaceModel {
             new_threads_in_worktree: false,
         });
         model.upsert_thread(&WireThread {
+            model: None,
             thread_id: ThreadId::new(5),
             project_id: Some(ProjectId::new(3)),
             title: "Try a webview shell".into(),
@@ -179,8 +186,10 @@ impl WorkspaceModel {
             permission_mode: None,
             worktree: None,
             git: None,
+            seed: None,
         });
         model.upsert_thread(&WireThread {
+            model: None,
             thread_id: ThreadId::new(3),
             project_id: None,
             title: "Draft release notes".into(),
@@ -195,6 +204,7 @@ impl WorkspaceModel {
             permission_mode: None,
             worktree: None,
             git: None,
+            seed: None,
         });
         model.toggle_archived();
         model
@@ -210,6 +220,7 @@ impl WorkspaceModel {
         let mut model = Self::fixture_with_projects();
         let now = unix_now_ms();
         model.upsert_thread(&WireThread {
+            model: None,
             thread_id: ThreadId::new(2),
             project_id: Some(ProjectId::new(2)),
             title: "Read how the sidebar groups threads".into(),
@@ -226,8 +237,10 @@ impl WorkspaceModel {
             permission_mode: None,
             worktree: None,
             git: None,
+            seed: None,
         });
         model.upsert_thread(&WireThread {
+            model: None,
             thread_id: ThreadId::new(3),
             project_id: None,
             title: "Draft release notes".into(),
@@ -244,8 +257,10 @@ impl WorkspaceModel {
             permission_mode: None,
             worktree: None,
             git: None,
+            seed: None,
         });
         model.upsert_thread(&WireThread {
+            model: None,
             thread_id: ThreadId::new(1),
             project_id: Some(ProjectId::new(1)),
             title: "Refactor the session state machine".into(),
@@ -260,8 +275,10 @@ impl WorkspaceModel {
             permission_mode: None,
             worktree: None,
             git: None,
+            seed: None,
         });
         model.upsert_thread(&WireThread {
+            model: None,
             thread_id: ThreadId::new(4),
             project_id: Some(ProjectId::new(1)),
             title: "Projects and threads in the sidebar".into(),
@@ -276,6 +293,7 @@ impl WorkspaceModel {
             permission_mode: None,
             worktree: None,
             git: None,
+            seed: None,
         });
         model.set_now(now);
         model.select_thread(ThreadId::new(4));
@@ -288,6 +306,7 @@ impl WorkspaceModel {
         let mut model = Self::fixture_with_projects();
         let now = unix_now_ms();
         model.upsert_thread(&WireThread {
+            model: None,
             thread_id: ThreadId::new(4),
             project_id: Some(ProjectId::new(1)),
             title: "Projects and threads in the sidebar".into(),
@@ -311,6 +330,7 @@ impl WorkspaceModel {
             permission_mode: None,
             worktree: None,
             git: None,
+            seed: None,
         });
         model.set_now(now);
         model.select_thread(ThreadId::new(4));
@@ -339,6 +359,7 @@ impl WorkspaceModel {
             ]
         };
         model.upsert_thread(&WireThread {
+            model: None,
             thread_id: ThreadId::new(4),
             project_id: Some(ProjectId::new(1)),
             title: "Projects and threads in the sidebar".into(),
@@ -357,6 +378,7 @@ impl WorkspaceModel {
             permission_mode: None,
             worktree: None,
             git: None,
+            seed: None,
         });
         model
     }
@@ -1325,6 +1347,7 @@ impl WorkspaceModel {
         let mut model = Self::fixture_with_projects();
         let thread_id = ThreadId::new(4);
         model.upsert_thread(&WireThread {
+            model: None,
             thread_id,
             project_id: Some(ProjectId::new(1)),
             title: "Rate-limit /api/export".into(),
@@ -1339,6 +1362,7 @@ impl WorkspaceModel {
             permission_mode,
             worktree: None,
             git: None,
+            seed: None,
         });
         model.set_now(now);
         model.select_thread(thread_id);

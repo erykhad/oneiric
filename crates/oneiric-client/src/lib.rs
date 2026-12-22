@@ -90,6 +90,14 @@ pub enum Reply {
     /// What a pull request's detail can be set to, for a
     /// `read_pull_request_options`.
     PullRequestOptions(oneiric_protocol::pull_requests::WireDetailOptions),
+    /// What a `find_start_points` found, and where a new branch starts,
+    /// if known. Nothing was committed.
+    StartPoints {
+        /// The project's folder has no git repository to start from.
+        no_repository: bool,
+        base: Option<String>,
+        points: Vec<oneiric_protocol::start::WireStartPoint>,
+    },
 }
 
 /// What arrives on a connection.
@@ -230,6 +238,27 @@ impl<K> Client<K> {
         self.request(key, |request_id| ClientMessage::DraftCommitMessage {
             request_id,
             thread_id,
+        })
+        .await
+    }
+
+    /// Ask what a thread in project `project_id` can start its worktree
+    /// from: branches, open pull requests or issues (`kind`) matching
+    /// `query`. Its reply arrives as [`Incoming::Reply`] with `key`:
+    /// [`Reply::StartPoints`], or why there are none ([`Reply::Rejected`],
+    /// [`Reply::Failed`]).
+    pub async fn find_start_points(
+        &mut self,
+        project_id: oneiric_protocol::ProjectId,
+        kind: oneiric_protocol::start::WireStartKind,
+        query: &str,
+        key: K,
+    ) -> Result<(), ClientError> {
+        self.request(key, |request_id| ClientMessage::FindStartPoints {
+            request_id,
+            project_id,
+            kind,
+            query: query.to_owned(),
         })
         .await
     }
@@ -508,6 +537,19 @@ impl<K> Client<K> {
                 request_id,
                 ref options,
             } => (request_id, Reply::PullRequestOptions(options.clone())),
+            ServerMessage::StartPoints {
+                request_id,
+                ref base,
+                no_repository,
+                ref points,
+            } => (
+                request_id,
+                Reply::StartPoints {
+                    no_repository,
+                    base: base.clone(),
+                    points: points.clone(),
+                },
+            ),
             other => return Incoming::Message(other),
         };
         match self.awaiting.iter().position(|(id, _)| *id == request_id) {

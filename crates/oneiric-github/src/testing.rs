@@ -11,6 +11,7 @@ use oneiric_process::ResolveError;
 
 use crate::pulls::{Checks, PrState, PullRequest, Review};
 use crate::run::{Gh, Ran, RunError, Running};
+use crate::start::{IssueText, OpenPull};
 
 /// A `gh` for tests. Clones share their state: a test changes what it
 /// answers while the daemon runs, and counts the GraphQL queries it got.
@@ -18,8 +19,10 @@ use crate::run::{Gh, Ran, RunError, Running};
 /// It answers `--version`, `auth status --json hosts` (signed in as its
 /// login, or with no account), `api graphql` (each branch's pull request
 /// from those it was given, in GitHub's own JSON, read from the query's
-/// variables as GitHub would) and a pull request's files. `pr` and
-/// mutations it keeps, doing nothing.
+/// variables as GitHub would), a pull request's files, and `issue list`,
+/// `issue view` and `pr list` for the open issues and pull requests it was
+/// given (a search matches a title holding it, in any case). Every other
+/// `pr` call, and every mutation, it keeps, doing nothing.
 #[derive(Debug, Clone)]
 pub struct FakeGh {
     state: Arc<Mutex<State>>,
@@ -48,10 +51,17 @@ struct State {
     files: Option<String>,
     /// How many times its files were read.
     file_reads: usize,
-    /// Every `pr` call and mutation, with what came on its standard input.
+    /// Every other `pr` call and mutation, with what came on its standard
+    /// input.
     actions: Vec<(Vec<String>, String)>,
-    /// What a failing `api graphql` or `pr` prints on stderr.
+    /// What a failing `api graphql`, or `pr` but `pr list`, prints on
+    /// stderr.
     failing: Option<String>,
+    /// Open issues and pull requests, by `owner/name`, newest first.
+    issues: HashMap<String, Vec<IssueText>>,
+    open_pulls: HashMap<String, Vec<OpenPull>>,
+    /// Every `issue` and `pr list` call's arguments, in order.
+    lists: Vec<Vec<String>>,
 }
 
 impl Default for FakeGh {
@@ -79,6 +89,9 @@ impl FakeGh {
                 file_reads: 0,
                 actions: Vec::new(),
                 failing: None,
+                issues: HashMap::new(),
+                open_pulls: HashMap::new(),
+                lists: Vec::new(),
             })),
         }
     }
@@ -163,8 +176,8 @@ impl FakeGh {
         self.lock().file_reads
     }
 
-    /// Every `gh pr` call and mutation it got, with what came on its
-    /// standard input.
+    /// Every `gh pr` call but `pr list`, and every mutation, it got, with
+    /// what came on its standard input.
     pub fn actions(&self) -> Vec<(Vec<String>, String)> {
         self.lock().actions.clone()
     }
@@ -174,10 +187,35 @@ impl FakeGh {
         self.lock().login = login.map(str::to_owned);
     }
 
-    /// From now on, every GraphQL query and `gh pr` call fails with
-    /// `stderr`; `None` makes them answer again.
+    /// From now on, every GraphQL query and `gh pr` call but `pr list`
+    /// fails with `stderr`; `None` makes them answer again.
     pub fn set_failing(&self, stderr: Option<&str>) {
         self.lock().failing = stderr.map(str::to_owned);
+    }
+
+    /// `owner/name` has the open issue `issue` from now on, newest of
+    /// those it has.
+    pub fn add_issue(&self, owner: &str, name: &str, issue: IssueText) {
+        self.lock()
+            .issues
+            .entry(format!("{owner}/{name}"))
+            .or_default()
+            .insert(0, issue);
+    }
+
+    /// `owner/name` has the open pull request `pull` from now on, newest
+    /// of those it has.
+    pub fn add_open_pull(&self, owner: &str, name: &str, pull: OpenPull) {
+        self.lock()
+            .open_pulls
+            .entry(format!("{owner}/{name}"))
+            .or_default()
+            .insert(0, pull);
+    }
+
+    /// Every `issue` and `pr list` call it got, its arguments in order.
+    pub fn lists(&self) -> Vec<Vec<String>> {
+        self.lock().lists.clone()
     }
 
     /// How many GraphQL queries it has answered or failed.
@@ -212,8 +250,10 @@ impl FakeGh {
                     state.login.is_some(),
                 )
             }
-            // A `gh pr` command, or a mutation: its text is on the input.
-            _ if args.first().is_some_and(|arg| arg == "pr")
+            // A `gh pr` command that acts, or a mutation: its text is on the
+            // input.
+            _ if (args.first().is_some_and(|arg| arg == "pr")
+                && args.get(1).is_none_or(|arg| arg != "list"))
                 || args.iter().any(|arg| arg == "--input") =>
             {
                 state.actions.push((args.to_vec(), input.to_owned()));
@@ -279,6 +319,17 @@ impl FakeGh {
                 }
                 ran(&graphql(&state.pulls, args).to_string(), "", true)
             }
+            Some("issue" | "pr") => {
+                state.lists.push(args.to_vec());
+                if state.login.is_none() {
+                    return ran(
+                        "",
+                        "To get started with GitHub CLI, please run:  gh auth login",
+                        false,
+                    );
+                }
+                lists(&state, args)
+            }
             _ => ran("", "unknown command", false),
         }
     }
@@ -287,6 +338,85 @@ impl FakeGh {
 /// A pull request with nothing set, no review started and nothing offered.
 const NOTHING_OFFERED: &str =
     r#"{"data":{"repository":{"pullRequest":{"id":"PR_1","body":"","pending":{"nodes":[]}}}}}"#;
+
+/// The value after `flag` in `args`.
+fn flag<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+    args.windows(2)
+        .find(|pair| pair[0] == flag)
+        .map(|pair| pair[1].as_str())
+}
+
+/// `gh issue list`, `gh issue view` or `gh pr list`, as `gh` prints them.
+fn lists(state: &State, args: &[String]) -> Ran {
+    let repo = flag(args, "--repo").unwrap_or_default();
+    let limit = flag(args, "--limit")
+        .and_then(|limit| limit.parse().ok())
+        .unwrap_or(30);
+    let search = flag(args, "--search").unwrap_or_default().to_lowercase();
+    let matches = |title: &str| title.to_lowercase().contains(&search);
+    let issues = state
+        .issues
+        .get(repo)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    match (args[0].as_str(), args.get(1).map(String::as_str)) {
+        ("issue", Some("list")) => {
+            let found: Vec<serde_json::Value> = issues
+                .iter()
+                .filter(|issue| matches(&issue.title))
+                .take(limit)
+                .map(|issue| {
+                    serde_json::json!({
+                        "number": issue.number, "title": issue.title, "url": issue.url
+                    })
+                })
+                .collect();
+            ran(&serde_json::json!(found).to_string(), "", true)
+        }
+        ("issue", Some("view")) => {
+            let number: Option<u64> = args.get(2).and_then(|number| number.parse().ok());
+            match issues.iter().find(|issue| Some(issue.number) == number) {
+                Some(issue) => ran(
+                    &serde_json::json!({
+                        "number": issue.number, "title": issue.title,
+                        "url": issue.url, "body": issue.body
+                    })
+                    .to_string(),
+                    "",
+                    true,
+                ),
+                None => ran(
+                    "",
+                    &format!(
+                        "GraphQL: Could not resolve to an issue or pull request with the number of {}.",
+                        args.get(2).map_or("", String::as_str)
+                    ),
+                    false,
+                ),
+            }
+        }
+        ("pr", Some("list")) => {
+            let pulls = state
+                .open_pulls
+                .get(repo)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            let found: Vec<serde_json::Value> = pulls
+                .iter()
+                .filter(|pull| matches(&pull.title))
+                .take(limit)
+                .map(|pull| {
+                    serde_json::json!({
+                        "number": pull.number, "title": pull.title, "url": pull.url,
+                        "headRefName": pull.branch, "isCrossRepository": pull.from_fork
+                    })
+                })
+                .collect();
+            ran(&serde_json::json!(found).to_string(), "", true)
+        }
+        _ => ran("", "unknown command", false),
+    }
+}
 
 fn ran(stdout: &str, stderr: &str, success: bool) -> Ran {
     Ran {
@@ -482,5 +612,63 @@ mod tests {
             None
         );
         assert_eq!(gh.panel_queries(), (2, 2));
+    }
+
+    #[tokio::test]
+    async fn the_fake_lists_and_shows_issues_and_open_pulls_as_gh_does() {
+        let gh = FakeGh::signed_in("octocat");
+        let repo = Repo::new("o", "n");
+        let csv = IssueText {
+            number: 418,
+            title: "CSV export breaks on emoji".into(),
+            url: "https://github.com/o/n/issues/418".into(),
+            body: "Exports with 🎉 fail.".into(),
+        };
+        gh.add_issue("o", "n", csv.clone());
+        gh.add_issue(
+            "o",
+            "n",
+            IssueText {
+                number: 421,
+                title: "Retry failed exports".into(),
+                url: "https://github.com/o/n/issues/421".into(),
+                body: String::new(),
+            },
+        );
+        let pull = OpenPull {
+            number: 131,
+            title: "Rate-limit /api/export".into(),
+            url: "https://github.com/o/n/pull/131".into(),
+            branch: "eng-412-rate-limit".into(),
+            from_fork: false,
+        };
+        gh.add_open_pull("o", "n", pull.clone());
+        let numbers = |issues: Vec<crate::Issue>| -> Vec<u64> {
+            issues.into_iter().map(|issue| issue.number).collect()
+        };
+        assert_eq!(
+            numbers(crate::open_issues(&gh, &repo, "", 10).await.unwrap()),
+            [421, 418]
+        );
+        assert_eq!(
+            numbers(crate::open_issues(&gh, &repo, "csv", 10).await.unwrap()),
+            [418]
+        );
+        assert_eq!(
+            numbers(crate::open_issues(&gh, &repo, "", 1).await.unwrap()),
+            [421]
+        );
+        assert_eq!(crate::issue(&gh, &repo, 418).await.unwrap(), csv);
+        assert!(crate::issue(&gh, &repo, 1).await.is_err());
+        assert_eq!(
+            crate::open_pulls(&gh, &repo, "rate", 10).await.unwrap(),
+            [pull]
+        );
+        assert_eq!(gh.lists().len(), 6);
+        assert!(
+            crate::open_issues(&FakeGh::signed_out(), &repo, "", 10)
+                .await
+                .is_err()
+        );
     }
 }

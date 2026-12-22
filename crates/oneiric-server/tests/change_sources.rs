@@ -79,6 +79,8 @@ async fn thread_in(client: &mut Client<()>, root: &Path) -> ThreadId {
     };
     assert_eq!(send(client, project).await, Reply::Accepted);
     let thread = WireCommand::CreateThread {
+        issue: None,
+        model: None,
         title: "t".into(),
         project_id: Some(ProjectId::new(1)),
     };

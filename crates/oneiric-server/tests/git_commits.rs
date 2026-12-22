@@ -130,6 +130,8 @@ async fn a_threads_commits_say_who_made_each_and_follow_the_git_button() {
     };
     assert_eq!(send(&mut client, project).await, Reply::Accepted);
     let thread = WireCommand::CreateThreadInWorktree {
+        model: None,
+        start: None,
         title: "t".into(),
         project_id: ProjectId::new(1),
     };

@@ -5,8 +5,10 @@
 //! and reading what a commit of a working
 //! folder would hold, to describe it (ADR 0016); and what the git button
 //! runs: staging, committing what is staged, pushing, pulling, fetching
-//! and undoing the last commit (ADR 0017); and where a folder's branch is
-//! pushed, for its pull request (ADR 0020).
+//! and undoing the last commit (ADR 0017); where a folder's branch is
+//! pushed, for its pull request (ADR 0020); and what a worktree starts
+//! from: `origin`'s default branch after a fetch, an existing branch or a
+//! pull request's head (ADR 0022).
 //!
 //! The CLI, not a library: it is what the user's other tools run, it reads
 //! their configuration and hooks, and it refuses to clobber uncommitted
@@ -25,12 +27,14 @@ mod actions;
 mod commits;
 mod push_target;
 mod snapshots;
+mod start;
 mod status;
 
 pub use actions::{Commit, Pushed};
 pub use commits::{Author, BranchCommit, BranchCommits, MAX_HISTORY};
 pub use push_target::{PushTarget, WorktreeTargets};
 pub use snapshots::{FileChanges, MAX_BRANCHES, MAX_COMMITS, Sources, TurnPoint, turn_ref};
+pub use start::{BranchRef, Checkout, ORIGIN};
 pub use status::{
     ChangeKind, ChangedFile, LineCounts, MAX_FILES, RepoStatus, Staging, Status, Upstream,
 };
@@ -63,6 +67,17 @@ pub enum GitError {
 #[derive(Debug, Clone)]
 pub struct Git {
     program: PathBuf,
+}
+
+/// Whether git lists a folder among a repository's worktrees
+/// ([`Git::listed`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Listed {
+    No,
+    Worktree,
+    /// Locked, as git keeps one from before its checkout until it is done:
+    /// one nobody else locked was cut off halfway.
+    Locked,
 }
 
 impl Git {
@@ -159,35 +174,6 @@ impl Git {
         }))
     }
 
-    /// Make a worktree of the repository at `repo` at `path`, on the
-    /// branch `branch`: a new one from the repository's current commit,
-    /// or, if it exists already (a retry after git made it and the
-    /// checkout failed), that one. `path`'s parent folders are made as
-    /// needed; `path` itself must not exist, and a branch checked out
-    /// elsewhere is refused by git. It copies nothing in: the files
-    /// [`WORKTREE_INCLUDE`] names are [`Git::copy_included`]'s.
-    pub fn make_worktree(&self, repo: &Path, path: &Path, branch: &str) -> Result<(), GitError> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|source| GitError::Copy {
-                path: parent.to_owned(),
-                source,
-            })?;
-        }
-        let mut args = vec![OsStr::new("worktree"), OsStr::new("add")];
-        if self.has_branch(repo, branch)? {
-            args.extend([path.as_os_str(), OsStr::new(branch)]);
-        } else {
-            args.extend([
-                OsStr::new("-b"),
-                OsStr::new(branch),
-                path.as_os_str(),
-                OsStr::new("HEAD"),
-            ]);
-        }
-        self.run(repo, args)?;
-        Ok(())
-    }
-
     /// Whether the repository at `repo` has a local branch `branch`.
     pub fn has_branch(&self, repo: &Path, branch: &str) -> Result<bool, GitError> {
         let listed = self.run(
@@ -204,22 +190,34 @@ impl Git {
 
     /// Whether `path` (which must exist) is one of the repository at
     /// `repo`'s worktrees, as git lists them.
-    pub fn is_worktree(&self, repo: &Path, path: &Path) -> Result<bool, GitError> {
+    pub fn listed(&self, repo: &Path, path: &Path) -> Result<Listed, GitError> {
         let Ok(path) = fs::canonicalize(path) else {
-            return Ok(false);
+            return Ok(Listed::No);
         };
-        let listed = self.run(repo, ["worktree", "list", "--porcelain"])?;
-        Ok(listed
-            .split(|byte| *byte == b'\n')
-            .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
-            .filter_map(|field| field.strip_prefix(b"worktree "))
-            .filter_map(|listed| fs::canonicalize(String::from_utf8_lossy(listed).as_ref()).ok())
-            .any(|listed| listed == path))
+        let out = self.run(repo, ["worktree", "list", "--porcelain"])?;
+        // One block of lines per worktree, its path first.
+        let mut listed = Listed::No;
+        for line in out.split(|byte| *byte == b'\n') {
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            if let Some(at) = line.strip_prefix(b"worktree ") {
+                if listed != Listed::No {
+                    break;
+                }
+                let at = fs::canonicalize(String::from_utf8_lossy(at).as_ref());
+                if at.is_ok_and(|at| at == path) {
+                    listed = Listed::Worktree;
+                }
+            } else if listed != Listed::No && line.starts_with(b"locked") {
+                listed = Listed::Locked;
+            }
+        }
+        Ok(listed)
     }
 
     /// Remove the worktree of the repository at `repo` that is at `path`,
-    /// uncommitted changes and untracked files included, then prune git's
-    /// list of worktrees. A folder already gone is no error: it is only
+    /// uncommitted changes and untracked files included, locked or not (git
+    /// keeps one locked while it makes it), then prune git's list of
+    /// worktrees. A folder already gone is no error: it is only
     /// pruned from the list.
     pub fn remove_worktree(&self, repo: &Path, path: &Path) -> Result<(), GitError> {
         if path.exists() {
@@ -228,6 +226,8 @@ impl Git {
                 [
                     OsStr::new("worktree"),
                     OsStr::new("remove"),
+                    // Twice, for a locked one.
+                    OsStr::new("--force"),
                     OsStr::new("--force"),
                     path.as_os_str(),
                 ],
@@ -458,9 +458,14 @@ mod tests {
         (dir, git)
     }
 
-    /// Make the worktree and copy its files in, as the daemon does.
+    /// Make the worktree on a new branch `branch` from the current commit
+    /// and copy its files in, as the daemon does.
     fn add_worktree(git: &Git, repo: &Path, path: &Path, branch: &str) -> Result<(), GitError> {
-        git.make_worktree(repo, path, branch)?;
+        let checkout = Checkout::NewBranch {
+            branch,
+            from: "HEAD",
+        };
+        git.add_worktree(repo, path, checkout)?;
         git.copy_included(repo, path)?;
         Ok(())
     }
@@ -652,12 +657,22 @@ mod tests {
             .unwrap();
         let elsewhere = tempfile::tempdir().unwrap();
         let path = elsewhere.path().join("wt");
-        assert!(!git.is_worktree(repo.path(), &path).unwrap());
-        git.make_worktree(repo.path(), &path, "oneiric/thread-6")
-            .unwrap();
+        assert_eq!(git.listed(repo.path(), &path).unwrap(), Listed::No);
+        let checkout = Checkout::Existing {
+            branch: "oneiric/thread-6",
+        };
+        git.add_worktree(repo.path(), &path, checkout).unwrap();
         assert_eq!(branch_of(&git, &path), "oneiric/thread-6");
-        assert!(git.is_worktree(repo.path(), &path).unwrap());
-        assert!(!git.is_worktree(repo.path(), elsewhere.path()).unwrap());
+        assert_eq!(git.listed(repo.path(), &path).unwrap(), Listed::Worktree);
+        assert_eq!(
+            git.listed(repo.path(), elsewhere.path()).unwrap(),
+            Listed::No
+        );
+        git.run(repo.path(), ["worktree", "lock", path.to_str().unwrap()])
+            .unwrap();
+        assert_eq!(git.listed(repo.path(), &path).unwrap(), Listed::Locked);
+        git.remove_worktree(repo.path(), &path).unwrap();
+        assert!(!path.exists());
     }
 
     #[test]

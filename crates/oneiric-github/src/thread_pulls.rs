@@ -1,6 +1,6 @@
 //! A thread's pull requests, as the Pull requests panel lists them: those
 //! opened from the branches the thread works on, open, closed and merged,
-//! read on demand for the one thread shown (ADR 0022).
+//! read on demand for the one thread shown (ADR 0023).
 //!
 //! One query answers it, one `pullRequests(headRefName:)` field per
 //! branch (`h0`, `h1`, …), the names as variables. It costs one point

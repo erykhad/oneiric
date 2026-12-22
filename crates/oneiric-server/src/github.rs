@@ -161,7 +161,7 @@ impl GithubFeed {
     }
 
     /// What the monitor runs, for the Pull requests panel's reads (ADR
-    /// 0022), which go through the same `gh` at the same cadence.
+    /// 0023), which go through the same `gh` at the same cadence.
     pub(crate) fn services(&self) -> &GithubServices {
         &self.services
     }

@@ -293,9 +293,11 @@ impl AppView {
             } => {
                 // What a thread following the setting does, for its menus.
                 let auto_resume = settings.providers.claude.auto_resume;
+                let model = settings.providers.claude.model.clone();
                 let commit_guard = settings.git.confirm_default_branch_commit;
                 self.workspace.update(cx, |view, cx| {
                     view.set_auto_resume_setting(Some(auto_resume), cx);
+                    view.set_model_setting(model, cx);
                     view.set_commit_guard_setting(commit_guard, cx);
                 });
                 self.settings.update(cx, |model, cx| {
@@ -334,13 +336,20 @@ impl AppView {
             Update::CommitDraft { thread_id, draft } => self.workspace.update(cx, |view, cx| {
                 view.commit_draft(thread_id, draft, window, cx);
             }),
+            Update::StartPoints { search, found } => self
+                .workspace
+                .update(cx, |view, cx| view.start_points(search, found, cx)),
             Update::Usage(usage) => self
                 .workspace
                 .update(cx, |view, cx| view.set_usage(usage, cx)),
-            Update::Providers(providers) => self.settings.update(cx, |model, cx| {
-                model.show_providers(providers);
-                cx.notify();
-            }),
+            Update::Providers(providers) => {
+                self.workspace
+                    .update(cx, |view, cx| view.set_providers(&providers, cx));
+                self.settings.update(cx, |model, cx| {
+                    model.show_providers(providers);
+                    cx.notify();
+                });
+            }
             Update::Github(github) => {
                 self.workspace
                     .update(cx, |view, cx| view.set_github(&github, cx));
@@ -494,6 +503,15 @@ impl AppView {
                         view.pull_request_options(request.id, options, window, cx);
                     });
                 }
+            }
+            WorkspaceEvent::FindStartPoints {
+                search,
+                project_id,
+                kind,
+                query,
+            } => {
+                self.commands
+                    .find_start_points(*search, *project_id, *kind, query.clone());
             }
             WorkspaceEvent::ReadTranscript { thread_id, before } => {
                 self.commands.read_transcript(*thread_id, *before);

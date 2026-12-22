@@ -1,4 +1,4 @@
-//! The Pull requests panel (ADR 0022): the pull requests of the thread a
+//! The Pull requests panel (ADR 0023): the pull requests of the thread a
 //! client shows, opened from the branches it works on, the one pull
 //! request it opens, as GitHub's own page shows it, and what the client
 //! does to it ([`WirePullRequestAction`]).

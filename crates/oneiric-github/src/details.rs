@@ -1,5 +1,5 @@
 //! A pull request's details as the Pull requests panel edits them (ADR
-//! 0022): who and what each can be set to, read when its picker opens, and
+//! 0023): who and what each can be set to, read when its picker opens, and
 //! setting them.
 //!
 //! GitHub links an issue to a pull request by a closing keyword in its

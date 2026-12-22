@@ -96,13 +96,25 @@
   one provider session at a time; it is not the thread.
 - **Working folder**: the folder a thread's provider runs in: its project's
   root, its own worktree, or the user's home folder for a thread in no project.
-- **Worktree (thread's)**: a git worktree of a thread's project on a
-  branch of its own (`oneiric/thread-<id>`), made by the daemon outside
-  the repository when the thread asks for one (ADR 0014). Being made,
+- **Worktree (thread's)**: a git worktree of a thread's project, made by
+  the daemon outside the repository when the thread asks for one (ADR
+  0014), on a branch of its own (`oneiric/thread-<id>`, or named after an
+  issue) or on an existing branch it checks out (ADR 0022). Being made,
   ready (its working folder from then on) or failed. Opt-in per thread;
   the project remembers its last thread's choice. Deleting the thread
-  removes it and its branch, uncommitted changes included; archiving
-  keeps it.
+  removes it, uncommitted changes included, and the branch if the thread
+  made it; archiving keeps it.
+- **Start point**: what a thread's worktree starts from (ADR 0022): the
+  current commit, the latest of the default branch or another base branch
+  (fetched from `origin`), an existing branch, an open pull request's
+  head, or an issue.
+- **Base branch**: the branch a worktree's new branch starts from; the
+  thread never works on it.
+- **Seed (thread's)**: what goes before the first message the user sends
+  a thread: the issue it started from, read through `gh` (ADR 0022).
+- **Model (thread's)**: the model a thread's provider runs, picked in its
+  composer by the name the provider lists it under; a thread with none of
+  its own follows the user's setting. It changes with the next turn.
 - **Git status (thread's)**: what git says of a thread's working folder
   now: its branch, how far it is from its upstream, and each file that
   differs from the last commit (modified, added, deleted, renamed,
@@ -161,16 +173,16 @@
 - **Stack**: pull requests based on one another, each merging into the
   branch of the one under it, down to the repository's default branch.
   The open pull request's header shows the one it sits in; the one under
-  it merges first (ADR 0022).
+  it merges first (ADR 0023).
 - **Pull requests panel**: the right pane's panel listing the selected
   thread's pull requests, those opened from the branches it works on
   (every branch its own worktree has had checked out, else the branch
   checked out in its project's folder), and opening one as GitHub's page
   shows it, to comment on, edit, review, merge or close; read on demand for
-  the connection that shows it (ADR 0022).
+  the connection that shows it (ADR 0023).
 - **Review thread**: comments on lines of a pull request's diff, answered
   and resolved as one. **Pending review**: the user's review not yet
-  submitted, its comments seen only by them; it lives on GitHub (ADR 0022).
+  submitted, its comments seen only by them; it lives on GitHub (ADR 0023).
 - **Pending request**: something a provider asked during a turn that waits
   for the user's answer: an approval, a question, or a plan to accept. It
   ends when answered, withdrawn by the provider, or when its turn ends

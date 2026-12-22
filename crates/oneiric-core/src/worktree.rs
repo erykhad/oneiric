@@ -128,6 +128,7 @@ mod tests {
     fn worktree(state: WorktreeState, script: Option<&str>) -> Worktree {
         Worktree {
             branch: "oneiric/thread-1".into(),
+            start: crate::StartFrom::CurrentCommit,
             state,
             setup_failure: None,
             setup_script: script.map(str::to_owned),

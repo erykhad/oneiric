@@ -31,7 +31,7 @@
 //! those of the branches it works on, and the one it opens in full, read
 //! for it alone ([`pull_requests`]: at once, every minute while it follows
 //! them, and when it refreshes), and can comment on one, merge it or close
-//! it (ADR 0022). The connection only translates
+//! it (ADR 0023). The connection only translates
 //! frames; [`wire`] maps
 //! domain types to wire types.
 //!
@@ -72,6 +72,7 @@ mod git_status;
 mod github;
 mod pull_requests;
 mod setup;
+mod start_from;
 #[cfg(feature = "test-support")]
 pub mod test_support;
 mod transcript;
@@ -91,6 +92,8 @@ struct Shared {
     settings: DaemonSettings,
     claude: ClaudeServices,
     github: github::GithubFeed,
+    /// The user's `gh`, for listing what a worktree may start from.
+    gh: std::sync::Arc<dyn oneiric_github::Gh>,
     streaming: StreamingFeed,
     /// Becomes `true` when the server shuts down.
     shutdown: watch::Receiver<bool>,
@@ -228,12 +231,14 @@ pub async fn serve_until(
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
     let (closing, closed) = watch::channel(false);
+    let gh = std::sync::Arc::clone(&github.gh);
     let github = github::monitor(github, engine.clone());
     let app = Router::new().route("/ws", get(upgrade)).with_state(Shared {
         engine,
         settings,
         claude,
         github,
+        gh,
         streaming,
         shutdown: closed,
     });
@@ -324,10 +329,13 @@ struct Connection {
     /// Reading the followed thread's git status.
     git: GitReads,
     drafter: std::sync::Arc<dyn CommitDrafter>,
-    /// Commit messages being drafted for this client, each ending in its
-    /// reply; dropped (and their `claude` killed) with the connection.
+    /// The user's `gh`, which lists what a worktree may start from.
+    github_gh: std::sync::Arc<dyn oneiric_github::Gh>,
+    /// Commit messages being drafted for this client, and start points
+    /// being listed, each ending in its reply; dropped (and their
+    /// `claude` or `gh` killed) with the connection.
     drafts: JoinSet<ServerMessage>,
-    /// The request each draft in `drafts` answers, so one whose task
+    /// The request each task in `drafts` answers, so one whose task
     /// panicked still gets a reply.
     draft_requests: std::collections::HashMap<tokio::task::Id, u64>,
     /// Changes and change sources being read for this client, each ending
@@ -408,6 +416,7 @@ impl Connection {
             pull_request_done,
             pull_request_dones,
             pull_request_marks: None,
+            github_gh: shared.gh,
             streaming_feed: shared.streaming,
             transcript: None,
             subagent: None,
@@ -797,6 +806,24 @@ impl Connection {
                 let thread_id = wire::thread_from_wire(thread_id);
                 self.reads
                     .spawn(async move { git_status::sources(&engine, thread_id).await });
+                Ok(())
+            }
+            Ok(ClientMessage::FindStartPoints {
+                request_id,
+                project_id,
+                kind,
+                query,
+            }) => {
+                let root = self
+                    .engine
+                    .project_root(wire::project_id_from_wire(project_id))
+                    .await
+                    .map_err(ConnectionError::Engine)?;
+                let gh = self.github_gh.clone();
+                let task = self.drafts.spawn(async move {
+                    start_from::reply(request_id, start_from::find(root, kind, query, gh).await)
+                });
+                self.draft_requests.insert(task.id(), request_id);
                 Ok(())
             }
             Ok(ClientMessage::Hello { .. }) => {

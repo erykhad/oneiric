@@ -211,7 +211,7 @@ impl Initialized {
 
 /// The name `claude` gives the model it picks itself, listed first as
 /// "Default (recommended)": what it runs with no `--model`.
-const DEFAULT_MODEL: &str = "default";
+pub const DEFAULT_MODEL: &str = "default";
 
 /// A model `claude` offers (`initialize`'s `models`).
 #[derive(Debug, Clone, PartialEq, Eq)]

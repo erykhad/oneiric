@@ -1,4 +1,4 @@
-//! The open pull request's Changes tab (ADR 0022; the design canvas's
+//! The open pull request's Changes tab (ADR 0023; the design canvas's
 //! boards 12 and 13): its files, each unfolding to its diff, with the
 //! review threads on their lines; lines picked to comment on, at once or
 //! in a review; which files the user has viewed; and the bar that starts

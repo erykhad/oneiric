@@ -1,4 +1,4 @@
-//! The Pull requests panel (ADR 0022; the design canvas's Git & GitHub
+//! The Pull requests panel (ADR 0023; the design canvas's Git & GitHub
 //! boards 5 and 6): the selected thread's pull requests, those opened from
 //! the branches it works on, under "Open", "Closed" and "Merged"; and one
 //! pull request opened from its row, as GitHub's own page shows it: its

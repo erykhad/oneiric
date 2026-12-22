@@ -1,4 +1,4 @@
-//! Changing the open pull request (ADR 0022): text written in place (its
+//! Changing the open pull request (ADR 0023): text written in place (its
 //! description, a reply, a line comment, a review's summary), and its
 //! details, each picked from a list.
 //!

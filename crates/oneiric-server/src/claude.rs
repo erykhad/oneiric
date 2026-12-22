@@ -50,8 +50,9 @@ use oneiric_core::{
 };
 use oneiric_engine::{EffectContext, EffectFuture, Executor, NoExecutor};
 use oneiric_provider_claude::{
-    ApprovalAnswer, AskKind, ClaudeConfig, ConfigFeed, GivenAnswer, Launcher, Outcome,
-    PermissionMode, Run, RunEvent, RunOptions, StartError, ToolApproval, TurnEnd, fixed_config,
+    ApprovalAnswer, AskKind, ClaudeConfig, ConfigFeed, DEFAULT_MODEL, GivenAnswer, Launcher,
+    Outcome, PermissionMode, Run, RunEvent, RunOptions, StartError, ToolApproval, TurnEnd,
+    fixed_config,
 };
 use serde_json::Map;
 use tokio::sync::{mpsc, watch};
@@ -135,6 +136,9 @@ struct Message {
     text: Option<String>,
     /// The thread's choice of auto-resume when the turn was asked for.
     auto_resume: Option<bool>,
+    /// The thread's own model when the turn was asked for (`None`: the
+    /// setting).
+    model: Option<String>,
 }
 
 impl ClaudeExecutor {
@@ -189,17 +193,21 @@ impl Executor for ClaudeExecutor {
                 resume,
                 auto_resume,
                 permission_mode,
+                model,
             } => {
                 let message = Message {
                     turn: *turn,
                     text: Some(text.clone()),
                     auto_resume: *auto_resume,
+                    model: model.clone(),
                 };
                 let options = RunOptions {
                     cwd: cwd_of(folder),
                     resume: resume.clone(),
                     settings: Map::new(),
-                    ..self.inner.start_options(*auto_resume, *permission_mode)
+                    ..self
+                        .inner
+                        .start_options(*auto_resume, *permission_mode, model.as_deref())
                 };
                 self.run_turn(*thread_id, message, options, ctx)
             }
@@ -210,18 +218,22 @@ impl Executor for ClaudeExecutor {
                 session,
                 auto_resume,
                 permission_mode,
+                model,
             } => {
                 let message = Message {
                     turn: *turn,
                     text: None,
                     auto_resume: *auto_resume,
+                    model: model.clone(),
                 };
                 let options = RunOptions {
                     cwd: cwd_of(folder),
                     resume: Some(session.clone()),
                     resume_interrupted_turn: true,
                     settings: Map::new(),
-                    ..self.inner.start_options(*auto_resume, *permission_mode)
+                    ..self
+                        .inner
+                        .start_options(*auto_resume, *permission_mode, model.as_deref())
                 };
                 self.run_turn(*thread_id, message, options, ctx)
             }
@@ -261,6 +273,7 @@ impl Executor for ClaudeExecutor {
             Effect::EndRun { thread_id } => self.end_run(*thread_id),
             // Not a turn: the daemon's executor runs it.
             Effect::CreateWorktree { .. }
+            | Effect::ReadIssue { .. }
             | Effect::RemoveWorktree { .. }
             | Effect::RunGitAction { .. }
             | Effect::SnapshotTurn { .. }
@@ -377,6 +390,7 @@ impl ClaudeExecutor {
             streamed_at: None,
             auto_resume: None,
             told_auto_resume: options.auto_resume.unwrap_or(true),
+            told_model: Some(running_model(options.model.as_deref())),
             reopened: false,
         };
         Box::pin(owner.own(messages, previous, options))
@@ -386,16 +400,22 @@ impl ClaudeExecutor {
 impl Inner {
     /// What the settings say a thread's `claude` starts with now, for a
     /// thread whose own choice of auto-resume is `auto_resume` and whose
-    /// own permission mode is `permission_mode` (each `None` to follow
-    /// the setting).
+    /// own permission mode and model are `permission_mode` and `model`
+    /// (each `None` to follow the setting).
     fn start_options(
         &self,
         auto_resume: Option<bool>,
         permission_mode: Option<oneiric_core::PermissionMode>,
+        model: Option<&str>,
     ) -> RunOptions {
         let config = self.config.borrow();
+        // `claude`'s own pick is what it runs with no model named.
+        let model = match model {
+            Some(model) => Some(model.to_owned()).filter(|model| model != DEFAULT_MODEL),
+            None => config.model.clone(),
+        };
         RunOptions {
-            model: config.model.clone(),
+            model,
             permission_mode: permission_mode.map_or(config.permission_mode, mode_for),
             auto_resume: Some(auto_resume.unwrap_or(config.auto_resume)),
             ..RunOptions::default()
@@ -462,6 +482,10 @@ struct Owner {
     auto_resume: Option<bool>,
     /// What `claude` was last told of auto-resume.
     told_auto_resume: bool,
+    /// The model `claude` runs: the one it started with, or was last
+    /// switched to; `None` while that is not known (it did not answer a
+    /// switch).
+    told_model: Option<String>,
     /// The process was reopened to re-run an interrupted turn, which
     /// `claude` has not begun yet.
     reopened: bool,
@@ -543,9 +567,20 @@ impl Owner {
                     match inbox {
                         None => return self.exited(run, &mut messages).await,
                         Some(Inbox::Turn(message)) => {
-                            idle_since = None;
+                            let idle_before = idle_since.take();
                             self.current = Some(message.turn);
                             let Some(text) = message.text else { continue };
+                            if let Err(reason) = self.tell_model(&mut run, message.model).await {
+                                // Never on another model than the one asked for.
+                                let failed = TurnOutcome::Failed { message: reason };
+                                if let Some(ended) = self.end_current(failed)
+                                    && let Err(err) = self.ctx.report(ended).await
+                                {
+                                    tracing::warn!(thread = %self.thread_id, %err, "could not record a turn's end");
+                                }
+                                idle_since = idle_before;
+                                continue;
+                            }
                             if run.send(&text).is_err() {
                                 return self.exited(run, &mut messages).await;
                             }
@@ -640,6 +675,32 @@ impl Owner {
             }
             Err(_) => {
                 tracing::warn!(thread = %self.thread_id, on, "claude did not answer the auto-resume change");
+            }
+        }
+    }
+
+    /// Switch `claude` to the thread's own `model` (`None`: the setting's,
+    /// as it is now) before its next turn, if that is not the one it runs;
+    /// or why it did not switch.
+    async fn tell_model(&mut self, run: &mut Run, model: Option<String>) -> Result<(), String> {
+        let model = model.or_else(|| self.inner.config.borrow().model.clone());
+        let model = running_model(model.as_deref());
+        if self.told_model.as_ref() == Some(&model) {
+            return Ok(());
+        }
+        match tokio::time::timeout(TURN_END_GRACE, run.set_model(&model)).await {
+            Ok(Ok(())) => {
+                tracing::info!(thread = %self.thread_id, %model, "model changed");
+                self.told_model = Some(model);
+                Ok(())
+            }
+            Ok(Err(err)) => Err(format!("Claude did not switch to the model {model}: {err}")),
+            Err(_) => {
+                // It may still take it: the next turn says which again.
+                self.told_model = None;
+                Err(format!(
+                    "Claude did not answer the switch to the model {model}."
+                ))
             }
         }
     }
@@ -949,6 +1010,12 @@ impl Owner {
     }
 }
 
+/// The name of the model a `claude` started or switched with `model` runs:
+/// [`DEFAULT_MODEL`], its own pick, when none was named.
+fn running_model(model: Option<&str>) -> String {
+    model.unwrap_or(DEFAULT_MODEL).to_owned()
+}
+
 /// Where a thread's `claude` runs: its project's root or its worktree, or
 /// `None` for the home folder.
 fn cwd_of(folder: &WorkingFolder) -> Option<PathBuf> {
@@ -1138,6 +1205,8 @@ mod tests {
         let thread_id = ThreadId::new(1);
         engine
             .execute(Command::CreateThread {
+                issue: None,
+                model: None,
                 title: "t".into(),
                 project_id: None,
             })
@@ -1194,6 +1263,8 @@ mod tests {
         let thread_id = ThreadId::new(1);
         engine
             .execute(Command::CreateThread {
+                issue: None,
+                model: None,
                 title: "t".into(),
                 project_id: None,
             })

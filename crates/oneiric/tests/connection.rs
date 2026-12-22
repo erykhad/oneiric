@@ -33,6 +33,8 @@ async fn next(updates: &mut UnboundedReceiver<Update>) -> Update {
 
 fn create(title: &str) -> WireCommand {
     WireCommand::CreateThread {
+        issue: None,
+        model: None,
         title: title.into(),
         project_id: None,
     }

@@ -1,4 +1,4 @@
-//! The Pull requests panel end to end (ADR 0022): a real daemon
+//! The Pull requests panel end to end (ADR 0023): a real daemon
 //! in-process, a client following one thread's pull requests over the
 //! protocol, the user's real `git` reading repositories in temporary
 //! folders, and a fake `gh` answering with answers recorded from GitHub
@@ -81,6 +81,8 @@ async fn thread_in(client: &mut Client<()>, root: &Path, project: u64) -> Thread
     let thread = WireCommand::CreateThread {
         title: "t".into(),
         project_id: Some(ProjectId::new(project)),
+        model: None,
+        issue: None,
     };
     match send(client, thread).await {
         Reply::Created(id) => id,
@@ -156,6 +158,8 @@ async fn a_worktree_threads_pull_requests_are_its_own_branches() {
     let thread = WireCommand::CreateThreadInWorktree {
         title: "t".into(),
         project_id: ProjectId::new(1),
+        model: None,
+        start: None,
     };
     let Reply::Created(thread) = send(&mut client, thread).await else {
         panic!("expected the created thread");

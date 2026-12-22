@@ -245,6 +245,7 @@ mod tests {
     use std::fs;
 
     use super::*;
+    use crate::Checkout;
 
     fn repo(git: &Git) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
@@ -436,6 +437,49 @@ mod tests {
         let targets = git.worktree_push_targets(&tree).unwrap();
         assert_eq!(names(&targets)[0], "rate-limit-reports");
         assert!(!targets.current, "detached: none is checked out");
+    }
+
+    /// However a thread's worktree was started, it works on the branch it
+    /// was given, and never on the one that branch started from.
+    #[test]
+    fn a_started_worktree_works_on_its_own_branch_and_not_its_base() {
+        let git = Git::find().unwrap();
+        let upstream = repo(&git);
+        git.run(upstream.path(), ["branch", "rate-limit"]).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        let from = upstream.path().to_str().unwrap();
+        git.run(dir.path(), ["clone", "-q", from, work.to_str().unwrap()])
+            .unwrap();
+        for (tree, checkout, branch) in [
+            (
+                "new",
+                Checkout::NewBranch {
+                    branch: "oneiric/thread-7",
+                    from: "origin/main",
+                },
+                "oneiric/thread-7",
+            ),
+            // A pull request's head, which only `origin` has.
+            (
+                "existing",
+                Checkout::Existing {
+                    branch: "rate-limit",
+                },
+                "rate-limit",
+            ),
+        ] {
+            let tree = dir.path().join(tree);
+            git.add_worktree(&work, &tree, checkout).unwrap();
+            let found = git.worktree_push_targets(&tree).unwrap();
+            let names: Vec<&str> = found
+                .targets
+                .iter()
+                .map(|target| target.remote_branch.as_str())
+                .collect();
+            assert_eq!(names, [branch]);
+            assert!(found.current);
+        }
     }
 
     #[test]

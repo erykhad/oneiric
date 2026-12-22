@@ -67,8 +67,16 @@ pub use file::{footprint, remove, restore, snapshot};
 /// `worktree_setup_ended`, `worktree_copy_started`, `worktree_retried` and
 /// `worktree_setup_skipped` events, `worktree_requested`'s and
 /// `create_worktree`'s optional `setup_script`, and `create_worktree`'s
-/// optional `start`, which a build at 16 cannot read (or would ignore).
-pub const SCHEMA_VERSION: u32 = 17;
+/// optional `start`, which a build at 16 cannot read (or would ignore). 18
+/// added what a worktree starts from (ADR 0022): `worktree_requested`'s
+/// optional `start`, `create_worktree`'s optional `from`, the
+/// `first_message_seeded` event, and a `remove_worktree` effect with no
+/// `branch` (a branch the thread checked out, which stays); a thread's own
+/// model: `thread_model_set` and `run_turn`'s and `resume_turn`'s optional
+/// `model`; and an issue for a thread in its project's own checkout:
+/// `issue_requested` and the `read_issue` effect; which a build at 17 cannot read (or would misread, branching from the current
+/// commit); what was stored before reads as it did.
+pub const SCHEMA_VERSION: u32 = 18;
 
 #[cfg(feature = "test-support")]
 pub use event_log::testing;

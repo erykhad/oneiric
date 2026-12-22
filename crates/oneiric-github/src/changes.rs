@@ -1,5 +1,5 @@
 //! What a pull request changes, line by line, for the Pull requests
-//! panel's Changes tab (ADR 0022). GraphQL has no patches, so this is the
+//! panel's Changes tab (ADR 0023). GraphQL has no patches, so this is the
 //! REST API's list of its files, a hundred a page; read only while the tab
 //! shows, and again only when the pull request's commits change. Which
 //! files the user has viewed only GraphQL knows; the overview has it for the

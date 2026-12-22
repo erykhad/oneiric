@@ -36,6 +36,7 @@ use oneiric_protocol::pull_requests::{
     WireDetailOptions, WirePullRequestChanges, WirePullRequestList, WirePullRequestView,
 };
 use oneiric_protocol::settings::{SettingStatus, Settings};
+use oneiric_protocol::start::WireStartKind;
 use oneiric_protocol::transcript::{
     TranscriptChange, WireEntry, WireEntryAt, WireStreaming, WireTask, WireTurn,
 };
@@ -46,6 +47,7 @@ use oneiric_protocol::{
 use oneiric_ui::view_model::pull_request_panel::editing::OptionsRequest;
 use oneiric_ui::view_model::pull_request_panel::{Followed, PullRequestKey, PullRequestRequest};
 use oneiric_ui::view_model::settings::{SETTINGS_CHANGED, SettingWrite};
+use oneiric_ui::view_model::start_from::{NoStartPoints, StartPoints};
 use oneiric_ui::view_model::{CommandOutcome, NOT_CONNECTED, SubmissionId};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
@@ -90,6 +92,13 @@ pub enum Update {
     CommitDraft {
         thread_id: ThreadId,
         draft: Result<(String, String), String>,
+    },
+    /// What the daemon found for start picker search `search`
+    /// ([`CommandSender::find_start_points`]): where a new branch starts,
+    /// if known, and what was found; or why nothing was.
+    StartPoints {
+        search: u64,
+        found: Result<StartPoints, NoStartPoints>,
     },
     /// The daemon's settings, as they now are.
     Settings {
@@ -255,6 +264,13 @@ enum Submission {
     },
     /// Ask for a commit message drafted for this thread's changes.
     DraftCommitMessage(ThreadId),
+    /// Ask what a worktree in a project can start from.
+    FindStartPoints {
+        search: u64,
+        project_id: ProjectId,
+        kind: WireStartKind,
+        query: String,
+    },
 }
 
 /// Whose request a reply answers: the workspace and the settings window
@@ -269,6 +285,8 @@ enum Origin {
     PullRequest(PullRequestKey, u64),
     /// A pull request's detail's options, asked for as this.
     Options(u64),
+    /// The start picker's search with this id.
+    Search(u64),
 }
 
 impl Submission {
@@ -283,6 +301,7 @@ impl Submission {
                 request.id,
             )),
             Submission::ReadPullRequestOptions(request) => Some(Origin::Options(request.id)),
+            Submission::FindStartPoints { search, .. } => Some(Origin::Search(*search)),
             Submission::CheckProviders
             | Submission::RefreshPullRequests
             | Submission::StageFiles { .. }
@@ -311,6 +330,15 @@ impl Origin {
                 id,
                 options: Err(outcome),
             },
+            Origin::Search(search) => Update::StartPoints {
+                search,
+                found: Err(match outcome {
+                    CommandOutcome::NotSent(reason) | CommandOutcome::Unknown(reason) => {
+                        NoStartPoints::Unanswered(reason)
+                    }
+                    outcome => NoStartPoints::Refused(problem(&outcome)),
+                }),
+            },
         }
     }
 
@@ -329,6 +357,21 @@ impl Origin {
                     options: Ok(options),
                 }
             }
+            (
+                Origin::Search(search),
+                Reply::StartPoints {
+                    no_repository,
+                    base,
+                    points,
+                },
+            ) => Update::StartPoints {
+                search,
+                found: Ok(StartPoints {
+                    no_repository,
+                    base,
+                    points,
+                }),
+            },
             (origin, reply) => origin.outcome(outcome(reply)),
         }
     }
@@ -434,6 +477,24 @@ impl CommandSender {
     /// as [`Update::CommitDraft`], or why there is none.
     pub fn draft_commit_message(&self, thread_id: ThreadId) {
         let _ = self.submit(Submission::DraftCommitMessage(thread_id));
+    }
+
+    /// Ask what a worktree in `project_id` can start from: `kind` matching
+    /// `query`. It arrives as [`Update::StartPoints`] under `search`, or
+    /// why nothing was found.
+    pub fn find_start_points(
+        &self,
+        search: u64,
+        project_id: ProjectId,
+        kind: WireStartKind,
+        query: String,
+    ) {
+        let _ = self.submit(Submission::FindStartPoints {
+            search,
+            project_id,
+            kind,
+            query,
+        });
     }
 
     fn submit(&self, submission: Submission) -> Result<(), String> {
@@ -734,6 +795,16 @@ async fn serve(
                             .draft_commit_message(thread_id, Origin::Draft(thread_id))
                             .await
                     }
+                    Submission::FindStartPoints {
+                        search,
+                        project_id,
+                        kind,
+                        query,
+                    } => {
+                        client
+                            .find_start_points(project_id, kind, &query, Origin::Search(search))
+                            .await
+                    }
                     Submission::Command(id, command) => {
                         client.send_command(command, Origin::Command(id)).await
                     }
@@ -855,6 +926,8 @@ fn outcome(reply: Reply) -> CommandOutcome {
         Reply::CommitMessageDraft { .. } => CommandOutcome::Accepted,
         // Only a request for a detail's options gets this, likewise.
         Reply::PullRequestOptions(_) => CommandOutcome::Accepted,
+        // Only a start picker's search gets this, read as such first.
+        Reply::StartPoints { .. } => CommandOutcome::Accepted,
     }
 }
 

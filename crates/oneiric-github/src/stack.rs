@@ -1,6 +1,6 @@
 //! The stack a pull request sits in: open pull requests based on one
 //! another, worked out from the repository's newest open ones, which come
-//! with the pull request's overview (ADR 0022). A stack with a pull request
+//! with the pull request's overview (ADR 0023). A stack with a pull request
 //! outside the newest [`OPEN_PULLS`] ends there.
 
 use serde::Deserialize;

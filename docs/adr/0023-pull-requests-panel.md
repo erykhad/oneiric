@@ -1,4 +1,4 @@
-# 0022: The Pull requests panel shows a thread's own pull requests, read on demand, and acts on one through `gh`
+# 0023: The Pull requests panel shows a thread's own pull requests, read on demand, and acts on one through `gh`
 
 Status: accepted (2026-12-20; which pull requests, and the actions,
 2026-12-21; editing, diffs and reviews, 2026-12-22)

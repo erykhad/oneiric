@@ -1,4 +1,4 @@
-//! What the Pull requests panel does to a pull request (ADR 0022), each
+//! What the Pull requests panel does to a pull request (ADR 0023), each
 //! through the user's own `gh`: comment on it, close it, merge it, and
 //! have GitHub merge it once it can (`gh pr`); edit it, and review it: its
 //! line comments, replies, a review being written and submitted (GraphQL

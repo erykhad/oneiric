@@ -1,6 +1,6 @@
 //! One pull request as GitHub's own page shows it: its state, people,
 //! labels, description, checks and activity, read on demand for the one
-//! pull request open in the Pull requests panel (ADR 0022).
+//! pull request open in the Pull requests panel (ADR 0023).
 //!
 //! One query, by number, costs two points (checked against GitHub when it
 //! was written). With the pull request come its repository's merge
