@@ -164,6 +164,8 @@ const BUTTON_GAP: Pixels = px(2.);
 const ROW_LEFT: Pixels = px(8.);
 const ROW_RIGHT: Pixels = px(6.);
 const ROW_GAP: Pixels = px(7.);
+/// A pane's row ([`ListRow::pane_inset`]) ends 10 from the pane's edge.
+const PANE_ROW_RIGHT: Pixels = px(10.);
 /// The gap between a row's label and the chevron after it: Zed's `gap_1`.
 const DISCLOSURE_GAP: Pixels = px(4.);
 /// A nested row's right inset, the width of the marker column (where a
@@ -773,6 +775,7 @@ pub struct ListRow {
     end_on_hover: Vec<AnyElement>,
     reserve_end: bool,
     selected: bool,
+    pane_inset: bool,
     on_click: Option<ClickHandler>,
     context_menu: Option<MenuBuilder>,
 }
@@ -799,9 +802,17 @@ impl ListRow {
             end_on_hover: Vec::new(),
             reserve_end: false,
             selected: false,
+            pane_inset: false,
             on_click: None,
             context_menu: None,
         }
+    }
+
+    /// Inset as a pane's header is, so its marker starts under the pane's
+    /// title, not as the sidebar's rows are.
+    pub fn pane_inset(mut self) -> Self {
+        self.pane_inset = true;
+        self
     }
 
     /// How tall it is: [`RowHeight::Row`] unless told. A virtual list
@@ -992,6 +1003,8 @@ impl RenderOnce for ListRow {
             .map(|row| {
                 if self.nested {
                     row.pl(ROW_LEFT).pr(NESTED_RIGHT).gap(NESTED_GAP)
+                } else if self.pane_inset {
+                    row.pl(SIDEBAR_HEADER_LEFT).pr(PANE_ROW_RIGHT).gap(ROW_GAP)
                 } else {
                     row.pl(ROW_LEFT).pr(ROW_RIGHT).gap(ROW_GAP)
                 }

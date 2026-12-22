@@ -179,6 +179,14 @@ the foreground is a task too, but its tool call already shows it.
 - **A background command shows its status only.** It has no
   conversation: `subagent_transcript` for it has no entries, and the
   desktop does not open it.
+- **A task names the tool call that started it** (`tool_call`, which the
+  log already kept), so the conversation's row for that call says how the
+  task stands without the daemon sending the call's entry again each time
+  the task changes. A subagent's row opens its conversation in the pane;
+  it no longer opens the call's output, which is the report that
+  conversation ends with, wrapped in notes for the model. A background command's row opens nothing either: its call's
+  output only says that it started. A call whose task is not known still
+  opens its output (2026-12-22).
 
 Considered: a request that pages a subagent's conversation like the
 thread's (a subagent rarely runs to a page's size, and an entry's index

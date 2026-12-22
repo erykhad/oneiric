@@ -10,8 +10,8 @@
 //! the view-model.
 
 use gpui::{
-    AnyElement, App, Context, FollowMode, IntoElement, ParentElement, Pixels, Role, Size, Styled,
-    div, list, px, size, svg,
+    AnyElement, App, Context, Div, FollowMode, IntoElement, ParentElement, Pixels, Role, Size,
+    Styled, div, list, px, size, svg,
 };
 use gpui_component::{Icon, v_virtual_list};
 
@@ -30,11 +30,13 @@ use crate::view_model::subagents::{
 const CHEVRON_LEFT_ICON: &str = "icons/chevron-left.svg";
 const CHECK_ICON: &str = "icons/check.svg";
 const X_ICON: &str = "icons/x.svg";
-const SQUARE_ICON: &str = "icons/square.svg";
+const STOPPED_ICON: &str = "icons/stopped.svg";
 const SPINNER_ICON: &str = "icons/loader-circle.svg";
 const TERMINAL_ICON: &str = "icons/terminal.svg";
 /// A section's title row: 28 tall, its text at the foot.
 const SECTION_HEIGHT: Pixels = px(28.);
+/// The empty pane's line sits a little over its middle.
+const EMPTY_BOTTOM: Pixels = px(48.);
 
 impl WorkspaceView {
     /// The subagents pane: the open subagent, or the thread's tasks.
@@ -43,14 +45,31 @@ impl WorkspaceView {
             return self.render_open_subagent(cx);
         }
         let subagents = self.model.subagents();
-        let header = Bar::header().title(SUBAGENTS_LABEL);
-        let header = match subagents.count_label() {
-            Some(count) => header.meta(count),
-            None => header,
-        };
+        let count = subagents.count_label().map(|count| {
+            div()
+                .typography(TextSize::Meta, cx)
+                .text_color(cx.colors().color(Color::Placeholder))
+                .child(count)
+        });
+        let header = Bar::header().child(
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .child(SUBAGENTS_LABEL)
+                .children(count),
+        );
         let pane = Pane::new().header(header);
         if subagents.is_empty() || subagents.thread_id().is_none() {
-            return pane.body(EmptyState::new(EMPTY_LABEL).size(TextSize::Ui));
+            return pane.body(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .pb(EMPTY_BOTTOM)
+                    .flex()
+                    .flex_col()
+                    .child(EmptyState::new(EMPTY_LABEL).size(TextSize::Ui)),
+            );
         }
         let rows = subagents.rows(self.model.now_ms());
         let sizes = rows
@@ -131,7 +150,8 @@ impl WorkspaceView {
                 .py(px(10.))
                 .border_b_1()
                 .border_color(colors.border)
-                .child(meta_line(header.meta, cx))
+                // It wraps, so nothing it says is cut off.
+                .child(meta_parts(header.meta, cx).flex_wrap())
         });
         let body = if self.model.subagents().subagent_loaded() {
             div()
@@ -216,7 +236,7 @@ fn task_row(task: TaskRow, cx: &mut Context<WorkspaceView>) -> AnyElement {
         TaskRowState::RunningCommand => (TERMINAL_ICON, colors.tone(Tone::Accent)),
         TaskRowState::Done => (CHECK_ICON, colors.tone(Tone::Success)),
         TaskRowState::Failed => (X_ICON, colors.tone(Tone::Error)),
-        TaskRowState::Stopped => (SQUARE_ICON, colors.color(Color::Muted)),
+        TaskRowState::Stopped => (STOPPED_ICON, colors.color(Color::Muted)),
     };
     let row = ListRow::new(Tag::new(
         selector::subagent(&task.task_id),
@@ -228,6 +248,7 @@ fn task_row(task: TaskRow, cx: &mut Context<WorkspaceView>) -> AnyElement {
         task.title.clone(),
     ))
     .height(RowHeight::Thread)
+    .pane_inset()
     .marker(
         svg()
             .flex_none()
@@ -255,14 +276,18 @@ fn task_row(task: TaskRow, cx: &mut Context<WorkspaceView>) -> AnyElement {
     .into_any_element()
 }
 
-/// A line of parts in their tones, a dim dot between each.
+/// A line of parts in their tones, cut off where it does not fit.
 fn meta_line(parts: Vec<(String, Option<Tone>)>, cx: &App) -> AnyElement {
+    meta_parts(parts, cx).overflow_hidden().into_any_element()
+}
+
+/// Parts in their tones, a dim dot between each.
+fn meta_parts(parts: Vec<(String, Option<Tone>)>, cx: &App) -> Div {
     let colors = cx.colors();
     let mut line = div()
         .min_w_0()
         .flex()
         .gap_1p5()
-        .overflow_hidden()
         .whitespace_nowrap()
         .typography(TextSize::Meta, cx)
         .text_color(colors.color(Color::Muted));
@@ -289,5 +314,5 @@ fn meta_line(parts: Vec<(String, Option<Tone>)>, cx: &App) -> AnyElement {
             None => part,
         });
     }
-    line.into_any_element()
+    line
 }
