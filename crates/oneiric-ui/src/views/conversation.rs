@@ -42,6 +42,8 @@ const CHEVRON_RIGHT_ICON: &str = "icons/chevron-right.svg";
 const CHEVRON_DOWN_ICON: &str = "icons/chevron-down.svg";
 /// What a turn's Retry button says (the canvas's ConvError board).
 const RETRY_LABEL: &str = "Retry";
+/// The folded line over what a review was asked.
+const BRIEF_LABEL: &str = "What oneiric asked the reviewer";
 const ARROW_DOWN_ICON: &str = "icons/arrow-down.svg";
 /// The button that brings the newest row back, over the list's foot.
 const JUMP_TO_LATEST_LABEL: &str = "Jump to latest";
@@ -81,6 +83,7 @@ impl Conversation {
     /// The selector of a row of it that opens and closes.
     fn toggle_selector(self, key: Key) -> String {
         match self {
+            Conversation::Thread if key == Key::brief(key.turn) => selector::review_brief(key.turn),
             Conversation::Thread => selector::conversation_toggle(key.turn, key.index),
             Conversation::Subagent => selector::subagent_toggle(key.index),
         }
@@ -98,8 +101,35 @@ impl WorkspaceView {
     /// Open the row at `key` of `conversation`, or close it.
     fn toggle_row(&mut self, conversation: Conversation, key: Key) {
         match conversation {
-            Conversation::Thread => self.model.transcript_mut().toggle(key),
+            Conversation::Thread => {
+                self.model.transcript_mut().toggle(key);
+                if key == Key::brief(key.turn) {
+                    self.stay_at_brief(key.turn);
+                }
+            }
             Conversation::Subagent => self.model.subagents_mut().toggle(key),
+        }
+    }
+
+    /// Keep the brief of turn `turn` in view as it opens: it is longer than
+    /// the pane, and following the newest row would scroll past it. A list
+    /// that followed its newest row does again once the brief is folded.
+    fn stay_at_brief(&mut self, turn: u64) {
+        if std::mem::take(&mut self.follow_after_brief) {
+            self.conversation.set_follow_mode(FollowMode::Tail);
+            return;
+        }
+        let brief = self
+            .conversation_rows
+            .iter()
+            .position(|row| matches!(row, Row::Brief { turn: at, open: false, .. } if *at == turn));
+        if let Some(item_ix) = brief {
+            self.follow_after_brief = self.conversation.is_following_tail();
+            self.conversation.set_follow_mode(FollowMode::Normal);
+            self.conversation.scroll_to(ListOffset {
+                item_ix,
+                offset_in_item: px(0.),
+            });
         }
     }
 
@@ -114,6 +144,7 @@ impl WorkspaceView {
             self.conversation.reset(0);
             self.conversation_rows.clear();
             self.conversation.set_follow_mode(FollowMode::Tail);
+            self.follow_after_brief = false;
         }
         let rows = self.model.transcript_rows();
         sync_list(&self.conversation, &mut self.conversation_rows, rows);
@@ -211,8 +242,18 @@ impl WorkspaceView {
                 SUBAGENT_GAP
             }
             // A message, and what follows a turn, stand apart.
-            (Row::User { .. } | Row::Marker { .. } | Row::Day { .. }, _)
-            | (_, Some(Row::User { .. } | Row::Day { .. })) => TURN_GAP,
+            (
+                Row::User { .. }
+                | Row::Brief { .. }
+                | Row::Findings { .. }
+                | Row::Marker { .. }
+                | Row::Day { .. },
+                _,
+            )
+            | (
+                _,
+                Some(Row::User { .. } | Row::Brief { .. } | Row::Findings { .. } | Row::Day { .. }),
+            ) => TURN_GAP,
             // Who asks, over its card.
             (_, Some(Row::Asker { .. })) => px(6.),
             // Tool rows sit together; their output under them.
@@ -229,6 +270,20 @@ impl WorkspaceView {
             }
             Row::User { text } => user_message(text, cx),
             Row::Asked { text } => asked(text, cx),
+            Row::Brief { turn, text, open } => self.fold(
+                conversation,
+                Key::brief(turn),
+                BRIEF_LABEL.to_owned(),
+                Some(text),
+                open,
+                cx,
+            ),
+            Row::Findings {
+                turn,
+                title,
+                review,
+                text,
+            } => super::reviews::findings(turn, title, review, text, cx),
             Row::Asker { request_id, line } => {
                 let opens = line.opens.clone();
                 Asker::new(selector::asker(&request_id), line)
@@ -250,7 +305,7 @@ impl WorkspaceView {
                 label,
                 text,
                 open,
-            } => self.thinking(conversation, key, label, text, open, cx),
+            } => self.fold(conversation, key, label, text, open, cx),
             Row::Tool(tool) => self.tool_row(conversation, tool, cx),
             Row::Output { text, tone, .. } => output(text, tone, cx),
             Row::Change { removed, added, .. } => change(removed, added, cx),
@@ -339,7 +394,9 @@ impl WorkspaceView {
         .into_any_element()
     }
 
-    fn thinking(
+    /// A line that opens to its `text`, if it has any: a thought, or what
+    /// a review was asked.
+    fn fold(
         &self,
         conversation: Conversation,
         key: Key,
@@ -349,9 +406,10 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let colors = cx.colors();
+        let selector = conversation.toggle_selector(key);
         let opens = text.is_some() && key.index != u32::MAX;
         let head = div()
-            .id(conversation.toggle_selector(key))
+            .id(selector.clone())
             .h(px(24.))
             .ml(px(-8.))
             .px_2()
@@ -380,11 +438,7 @@ impl WorkspaceView {
             })
             .child(label.clone());
         let head = if opens {
-            head.tagged(Tag::new(
-                conversation.toggle_selector(key),
-                Role::Button,
-                label,
-            ))
+            head.tagged(Tag::new(selector, Role::Button, label))
         } else {
             div().child(head)
         };

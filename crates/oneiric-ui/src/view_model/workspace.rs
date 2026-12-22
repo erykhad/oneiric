@@ -29,7 +29,8 @@
 //!
 //! The model keeps the state and answers for it; how the sidebar is laid
 //! out (`sidebar`), how the status line and banner word things (`status`),
-//! what the approval cards say (`approvals`) and which submissions are in flight (`submissions`) are worked out in
+//! what the approval cards say (`approvals`), what a thread's reviews offer
+//! (`reviews`) and which submissions are in flight (`submissions`) are worked out in
 //! modules of their own. Fixtures for the gallery and tests are in
 //! `fixtures`.
 
@@ -72,6 +73,9 @@ pub use self::fixtures::{
     CHANGES_FIXTURES, CONVERSATION_FIXTURES, GITHUB_FIXTURES, HISTORY_FIXTURES, SUBAGENTS_FIXTURES,
 };
 mod queue;
+mod review_fixtures;
+mod reviews;
+pub use self::review_fixtures::REVIEW_FIXTURES;
 mod setup;
 mod sidebar;
 mod status;
@@ -258,7 +262,7 @@ pub enum Center {
 }
 
 /// What the right pane shows, as Zed's dock shows one panel at a time:
-/// the review (Changes and History) or the subagents. Each has a button
+/// the changes (Changes and History) or the subagents. Each has a button
 /// at the status bar's end that shows it, or hides the pane while it is
 /// shown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -600,6 +604,7 @@ impl WorkspaceModel {
         self.transcript.show(selected);
         self.subagents.show(selected);
         self.changes.show(selected);
+        self.sync_reviews();
         Some(selected)
     }
 
@@ -686,6 +691,12 @@ impl WorkspaceModel {
             .map_or(&[][..], |thread| thread.retry_turns.as_slice());
         let retrying = selected.map_or_else(Vec::new, |id| self.submissions.retrying(id));
         let answering = selected.map_or_else(Vec::new, |id| self.submissions.answered(id));
+        let reviews: Vec<ThreadId> = self
+            .threads
+            .iter()
+            .filter(|thread| thread.parent.is_some())
+            .map(|thread| thread.id)
+            .collect();
         let header = waiting.as_ref().map(|status| {
             (
                 asking
@@ -704,6 +715,7 @@ impl WorkspaceModel {
                 tasks: self
                     .subagents
                     .call_tasks(self.shows_panel(RightPanel::Subagents)),
+                reviews: &reviews,
             },
         )
     }
@@ -1490,7 +1502,9 @@ impl WorkspaceModel {
         let text = thread
             .queue
             .iter()
-            .find(|message| message.message_id == id && !message.sending)?
+            .find(|message| message.message_id == id && !message.sending)
+            // Only the user's own words are theirs to change.
+            .filter(|message| message.origin.is_user())?
             .text
             .clone();
         let (submission, command) = self.submit_remove_queued(id)?;
@@ -1713,11 +1727,7 @@ impl WorkspaceModel {
                         )
                     })
                     .unwrap_or_default();
-                let started_for_it = |thread: &&ThreadRow| {
-                    let parent = thread.parent.as_ref();
-                    parent.is_some_and(|parent| parent.thread_id == id)
-                };
-                let reviews: Vec<&ThreadRow> = self.threads.iter().filter(started_for_it).collect();
+                let reviews: Vec<&ThreadRow> = self.reviews_of(id).collect();
                 Some(DeletePrompt {
                     target,
                     title: "Delete this thread?".into(),
@@ -1845,9 +1855,13 @@ impl WorkspaceModel {
             }
             CommandOutcome::Created(thread) => {
                 self.notice = None;
-                if let Some(Pending::Thread { draft, .. }) = pending {
-                    self.opening = Some(Opening { thread, draft });
-                    self.rebuild();
+                match pending {
+                    Some(Pending::Thread { draft, .. }) => {
+                        self.opening = Some(Opening { thread, draft });
+                        self.rebuild();
+                    }
+                    Some(Pending::Review { thread_id }) => self.show_started_review(thread_id),
+                    _ => {}
                 }
                 return None;
             }
@@ -2070,6 +2084,7 @@ impl WorkspaceModel {
                     );
                     Some((id, group, (!shown).then(|| self.listed_entries(group))))
                 });
+        let review_of = self.review_parent();
         change(self);
         if let Some((id, group, listed)) = leaving
             && !self.listed(id)
@@ -2080,7 +2095,10 @@ impl WorkspaceModel {
                 })
             };
             let before = listed.as_deref().unwrap_or(&self.entries);
-            let next = sidebar::neighbour(before, id, shown);
+            // A review leaves the user with the thread it was for.
+            let next = review_of
+                .filter(|&parent| self.listed(parent))
+                .or_else(|| sidebar::neighbour(before, id, shown));
             match next {
                 Some(thread) => self.selection = Selection::Thread(thread),
                 None => self.show_draft(group),
@@ -2108,7 +2126,7 @@ impl WorkspaceModel {
             &sidebar::Shown {
                 now_ms: self.now_ms,
                 collapsed: &collapsed,
-                selection: self.selection,
+                selection: self.sidebar_selection(),
                 renaming: self.renaming,
                 pull_requests: &self.pull_requests,
             },
@@ -2173,7 +2191,7 @@ impl WorkspaceModel {
         let shown = sidebar::Shown {
             now_ms: self.now_ms,
             collapsed: &self.collapsed,
-            selection: self.selection,
+            selection: self.sidebar_selection(),
             renaming: self.renaming,
             pull_requests: &self.pull_requests,
         };
@@ -2182,6 +2200,7 @@ impl WorkspaceModel {
         } else {
             sidebar::entries(&self.projects, &self.threads, &shown)
         };
+        self.sync_reviews();
     }
 }
 
@@ -2198,7 +2217,7 @@ fn group_name(projects: &[ProjectRow], group: Group) -> String {
 }
 
 /// Whether a thread whose row says `status` is running a turn.
-fn runs_turn(status: WireThreadStatus) -> bool {
+pub(in crate::view_model) fn runs_turn(status: WireThreadStatus) -> bool {
     match status {
         WireThreadStatus::Running
         | WireThreadStatus::NeedsApproval

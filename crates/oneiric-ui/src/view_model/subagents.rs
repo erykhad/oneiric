@@ -11,6 +11,10 @@
 //! command or a workflow shows only its status: it does not open. What is
 //! open in a subagent's conversation is this window's own state.
 //!
+//! The reviews of the thread's changes (ADR 0024) are rows of the same
+//! sections: threads of their own, which the workspace's rows say
+//! ([`ReviewRow`]).
+//!
 //! A task names the tool call that started it, so that call's row in the
 //! conversation says how the task stands too ([`CallTasks`]), and a
 //! subagent's row there opens it here.
@@ -24,6 +28,7 @@ use oneiric_protocol::{ThreadId, WireAsker};
 
 use super::asker::{AskerLine, workflow_label};
 use super::model_choice::model_name;
+use super::reviews::ReviewRow;
 use super::transcript::{
     Key, Layout, Row, SubagentLink, ToolState, day_label, elapsed, local_day, time_label,
 };
@@ -51,6 +56,7 @@ pub enum PaneRow {
         count: usize,
     },
     Task(TaskRow),
+    Review(ReviewRow),
 }
 
 /// What a task's row shows.
@@ -86,6 +92,8 @@ pub enum TaskRowState {
     Running,
     /// A command running.
     RunningCommand,
+    /// A review that waits: for the user, or for a usage limit.
+    Waiting,
     Done,
     Failed,
     Stopped,
@@ -110,6 +118,8 @@ pub struct SubagentsModel {
     /// In the order they started.
     tasks: Vec<WireTask>,
     open: Option<OpenSubagent>,
+    /// The thread's reviews, as the workspace's rows say.
+    reviews: Vec<ReviewRow>,
     /// The tasks the daemon was asked to stop, of any thread, each with
     /// the submission that asked.
     stopping: Vec<(ThreadId, String, SubmissionId)>,
@@ -255,6 +265,11 @@ impl SubagentsModel {
         }
     }
 
+    /// The thread's reviews, as they stand now.
+    pub(super) fn set_reviews(&mut self, reviews: Vec<ReviewRow>) {
+        self.reviews = reviews;
+    }
+
     /// How task `task_id`'s Stop button stands; `None` for one that does
     /// not run.
     pub fn stop(&self, task_id: &str) -> Option<StopTask> {
@@ -317,9 +332,10 @@ impl SubagentsModel {
         self.settle_stops();
     }
 
-    /// How many tasks run now, for the status bar's button.
+    /// How many tasks and reviews run now, for the status bar's button.
     pub fn running(&self) -> usize {
         self.tasks.iter().filter(|t| t.status.is_none()).count()
+            + self.reviews.iter().filter(|r| r.running).count()
     }
 
     /// What the status bar's button is called: "Subagents", or
@@ -338,43 +354,57 @@ impl SubagentsModel {
             .map(|r| r.to_string())
     }
 
-    /// The pane's title's count: how many tasks the thread has, if any.
+    /// The pane's title's count: how many tasks and reviews the thread
+    /// has, if any.
     pub fn count_label(&self) -> Option<String> {
         Some(self.count())
             .filter(|count| *count > 0)
             .map(|c| c.to_string())
     }
 
-    /// How many tasks the thread has, for the pane's title.
+    /// How many tasks and reviews the thread has, for the pane's title.
     pub fn count(&self) -> usize {
-        self.tasks.len()
+        self.tasks.len() + self.reviews.len()
     }
 
-    /// The tasks have come and there are none.
+    /// The tasks have come, and there are none, nor reviews.
     pub fn is_empty(&self) -> bool {
-        self.loaded && self.tasks.is_empty()
+        self.loaded && self.count() == 0
     }
 
-    /// The list's rows, as of `now_ms`: running tasks first, in the order
-    /// they started, then the finished ones, the latest first.
+    /// The list's rows, as of `now_ms`: what runs first, in the order it
+    /// started (reviews after tasks), then what has finished, the latest
+    /// first. When a review ended is not on its row: it goes by when it
+    /// started.
     pub fn rows(&self, now_ms: u64) -> Vec<PaneRow> {
-        let running: Vec<_> = self.tasks.iter().filter(|t| t.status.is_none()).collect();
-        let mut finished: Vec<_> = self.tasks.iter().filter(|t| t.status.is_some()).collect();
-        finished.sort_by_key(|t| std::cmp::Reverse(t.ended_at_ms.or(t.started_at_ms)));
+        let (mut running, mut finished) = (Vec::new(), Vec::new());
+        for task in &self.tasks {
+            let row = PaneRow::Task(self.task_row(task, now_ms));
+            match task.status {
+                None => running.push(row),
+                Some(_) => finished.push((task.ended_at_ms.or(task.started_at_ms), row)),
+            }
+        }
+        for review in &self.reviews {
+            let row = PaneRow::Review(review.clone());
+            if review.running {
+                running.push(row);
+            } else {
+                finished.push((Some(review.created_at_ms), row));
+            }
+        }
+        finished.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
+        let finished = finished.into_iter().map(|(_, row)| row).collect();
         let mut rows = Vec::new();
-        for (title, tasks) in [("Running", running), ("Finished", finished)] {
-            if tasks.is_empty() {
+        for (title, section) in [("Running", running), ("Finished", finished)] {
+            if section.is_empty() {
                 continue;
             }
             rows.push(PaneRow::Section {
                 title,
-                count: tasks.len(),
+                count: section.len(),
             });
-            rows.extend(
-                tasks
-                    .into_iter()
-                    .map(|t| PaneRow::Task(self.task_row(t, now_ms))),
-            );
+            rows.extend(section);
         }
         rows
     }
@@ -842,6 +872,7 @@ mod tests {
             .map(|row| match row {
                 PaneRow::Section { title, count } => format!("{title} {count}"),
                 PaneRow::Task(task) => task.title.clone(),
+                PaneRow::Review(review) => review.title.clone(),
             })
             .collect()
     }

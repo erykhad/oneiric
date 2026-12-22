@@ -14,7 +14,7 @@ use oneiric_protocol::transcript::{
     TranscriptChange, WireApprovalOutcome, WireEntry, WireStreaming, WireTaskStatus, WireToolCall,
     WireToolKind, WireToolStatus, WireTurn, WireTurnOutcome,
 };
-use oneiric_protocol::{ThreadId, WireAnswer, WireQuestion, WireRequestKind};
+use oneiric_protocol::{ThreadId, WireAnswer, WireMessageOrigin, WireQuestion, WireRequestKind};
 
 use super::Tone;
 use super::asker::AskerLine;
@@ -32,6 +32,17 @@ pub enum Row {
     LoadingEarlier,
     /// The user's message.
     User { text: String },
+    /// What the daemon asked a review (ADR 0024), folded until it is
+    /// opened: its words, not the user's.
+    Brief { turn: u64, text: String, open: bool },
+    /// What a review found (Markdown), which it sent this thread: from the
+    /// review called `title`, whose thread `review` is while it exists.
+    Findings {
+        turn: u64,
+        title: String,
+        review: Option<ThreadId>,
+        text: String,
+    },
     /// Which subagent asks what the card under it does, request
     /// `request_id`'s.
     Asker { request_id: String, line: AskerLine },
@@ -121,13 +132,15 @@ pub struct RetryButton {
 /// What the conversation's buttons act on: which turns offer Retry, as
 /// the thread's row lists them, which of those this window has asked to
 /// retry, which requests it has sent an answer to (their buttons wait),
-/// and the tasks its calls started (a subagent's row opens it).
+/// the tasks its calls started (a subagent's row opens it), and the
+/// reviews there are (findings open theirs).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Actions<'a> {
     pub retry_turns: &'a [u64],
     pub retrying: &'a [u64],
     pub answering: &'a [String],
     pub tasks: CallTasks<'a>,
+    pub reviews: &'a [ThreadId],
 }
 
 impl Actions<'_> {
@@ -137,6 +150,7 @@ impl Actions<'_> {
         retrying: &[],
         answering: &[],
         tasks: CallTasks::NONE,
+        reviews: &[],
     };
 
     fn button(&self, turn: u64) -> Option<RetryButton> {
@@ -156,6 +170,16 @@ impl Actions<'_> {
 pub struct Key {
     pub turn: u64,
     pub index: u32,
+}
+
+impl Key {
+    /// The brief that turn `turn` was sent, which is no entry of it.
+    pub fn brief(turn: u64) -> Self {
+        Self {
+            turn,
+            index: u32::MAX - 1,
+        }
+    }
 }
 
 /// What a tool row shows.
@@ -515,8 +539,21 @@ impl TranscriptModel {
         // the background task that ended, if that was it.
         let mut skip = 0;
         match (&turn.header.prompt, turn.entries.first()) {
-            (Some(prompt), _) => rows.push(Row::User {
-                text: prompt.clone(),
+            (Some(prompt), _) => rows.push(match &turn.header.origin {
+                WireMessageOrigin::User => Row::User {
+                    text: prompt.clone(),
+                },
+                WireMessageOrigin::Brief => Row::Brief {
+                    turn: number,
+                    text: prompt.clone(),
+                    open: self.layout(retries).open(Key::brief(number), false),
+                },
+                WireMessageOrigin::Review { thread_id, title } => Row::Findings {
+                    turn: number,
+                    title: title.clone(),
+                    review: Some(*thread_id).filter(|id| retries.reviews.contains(id)),
+                    text: prompt.clone(),
+                },
             }),
             (None, Some(first @ WireEntry::TaskEnded { .. })) => {
                 let key = Key {
@@ -692,7 +729,8 @@ impl TranscriptModel {
             None => {}
         }
         if let Some(ending) = &turn.header.ending {
-            ending_rows(&ending.outcome, now_ms, retries.button(number), rows);
+            let own = turn.header.origin.is_user();
+            ending_rows(&ending.outcome, now_ms, retries.button(number), own, rows);
         }
     }
 }
@@ -1052,11 +1090,13 @@ const ALLOWED_ALWAYS: &str = "Always allowed";
 /// What a turn the agent began by itself says.
 const WENT_ON: &str = "Claude went on by itself";
 
-/// What comes after a turn's entries for how it ended.
+/// What comes after a turn's entries for how it ended; `own`, that the
+/// turn was sent the user's own message.
 fn ending_rows(
     outcome: &WireTurnOutcome,
     now_ms: u64,
     retry: Option<RetryButton>,
+    own: bool,
     rows: &mut Vec<Row>,
 ) {
     match outcome {
@@ -1067,10 +1107,14 @@ fn ending_rows(
         WireTurnOutcome::Interrupted { by_user: false } => rows.push(Row::Notice {
             tone: None,
             title: "Interrupted: oneiricd stopped while this turn ran".to_owned(),
-            detail: if retry.is_some() {
-                "Claude didn’t finish. Retry sends your message again, or send a new one."
-            } else {
-                "Claude didn’t finish. Send a message to go on."
+            detail: match (&retry, own) {
+                (Some(_), true) => {
+                    "Claude didn’t finish. Retry sends your message again, or send a new one."
+                }
+                (Some(_), false) => {
+                    "Claude didn’t finish. Retry sends the same message again, or send a new one."
+                }
+                (None, _) => "Claude didn’t finish. Send a message to go on.",
             }
             .to_owned(),
             lines: Vec::new(),
@@ -1239,6 +1283,58 @@ mod tests {
 
     fn turn(header: WireTurnHeader, entries: Vec<WireEntry>) -> WireTurn {
         WireTurn { header, entries }
+    }
+
+    /// What the daemon asked a review is folded, and what a review found
+    /// names it, opening it while its thread exists; neither reads as the
+    /// user's message.
+    #[test]
+    fn a_brief_and_findings_are_not_the_users_message() {
+        let from = |turn_number, origin| {
+            let mut header = header(turn_number, Some("words"), Some(WireTurnOutcome::Completed));
+            header.origin = origin;
+            turn(header, Vec::new())
+        };
+        let review = ThreadId::new(9);
+        let mut model = shown(
+            vec![
+                from(1, WireMessageOrigin::Brief),
+                from(
+                    2,
+                    WireMessageOrigin::Review {
+                        thread_id: review,
+                        title: "Review: Add export".into(),
+                    },
+                ),
+            ],
+            None,
+        );
+        let brief = |open| Row::Brief {
+            turn: 1,
+            text: "words".into(),
+            open,
+        };
+        let findings = |review| Row::Findings {
+            turn: 2,
+            title: "Review: Add export".into(),
+            review,
+            text: "words".into(),
+        };
+        let reviews = [review];
+        let known = Actions {
+            reviews: &reviews,
+            ..Actions::NONE
+        };
+        assert_eq!(
+            model.rows(0, None, &known),
+            [brief(false), findings(Some(review))]
+        );
+        model.toggle(Key::brief(1));
+        // The review was deleted since.
+        assert_eq!(
+            model.rows(0, None, &Actions::NONE),
+            [brief(true), findings(None)]
+        );
     }
 
     /// A subagent's question says whose it is, until it is answered.

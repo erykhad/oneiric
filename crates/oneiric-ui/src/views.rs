@@ -51,7 +51,8 @@
 //!   Zed's History tab lists them (`commits`); after them, a button that lets the pane fill
 //!   the window and a "More" menu. Or the subagents (`subagents`): the
 //!   selected thread's subagents and background commands, a subagent
-//!   opening to its conversation.
+//!   opening to its conversation, and its reviews (`reviews`), each
+//!   opening its own thread in the centre, whose title then has a way back.
 //! - Status bar: while the sidebar is collapsed, the button that brings it
 //!   back; the problem the notice names, in its tone; and at its end a
 //!   button per panel, the subagents' (with how many run) then the
@@ -63,6 +64,7 @@ mod changes;
 mod commits;
 mod conversation;
 mod git;
+mod reviews;
 pub mod settings;
 mod start_from;
 use crate::view_model::auto_resume::{
@@ -536,6 +538,9 @@ pub struct WorkspaceView {
     conversation_rows: Vec<TranscriptRow>,
     /// The thread those rows are of.
     conversation_thread: Option<ThreadId>,
+    /// The list follows its newest row again once the open brief of a
+    /// review is folded.
+    follow_after_brief: bool,
     /// The open subagent's conversation's list, as the conversation's.
     subagent_list: ListState,
     subagent_rows: Vec<TranscriptRow>,
@@ -638,6 +643,7 @@ impl WorkspaceView {
             },
             conversation_rows: Vec::new(),
             conversation_thread: None,
+            follow_after_brief: false,
             subagent_list: {
                 let list = ListState::new(0, ListAlignment::Top, conversation::OVERDRAW);
                 list.set_follow_mode(FollowMode::Tail);
@@ -1403,7 +1409,11 @@ impl WorkspaceView {
         let bar = self
             .render_app_menu(cx)
             .into_iter()
-            .fold(TitleBar::new(), TitleBar::start)
+            .fold(TitleBar::new(), TitleBar::start);
+        let bar = self
+            .render_review_back(cx)
+            .into_iter()
+            .fold(bar, TitleBar::start)
             .title(self.model.title())
             .end(self.render_account());
         // The sidebar's width as last laid out, which is zero on the frame
@@ -1631,10 +1641,11 @@ impl WorkspaceView {
                     "sidebar-entries",
                     std::rc::Rc::new(sizes),
                     move |this, range: std::ops::Range<usize>, _window, cx| {
+                        let keys = this.model.selected_thread();
                         range
                             .filter_map(|index| {
                                 let entry = this.model.entries().get(index)?.clone();
-                                Some(sidebar_row(entry, &this.rename, cx))
+                                Some(sidebar_row(entry, keys, &this.rename, cx))
                             })
                             .collect::<Vec<_>>()
                     },
@@ -2387,13 +2398,14 @@ impl WorkspaceView {
                     .flex_none()
                     .flex()
                     .gap_0p5()
-                    .child(
+                    // A review's findings are not the user's to edit.
+                    .children(entry.from.is_none().then(|| {
                         button(selector::edit_queued(id), EDIT_QUEUED_LABEL, PENCIL_ICON).on_click(
                             cx.listener(move |this, _, window, cx| {
                                 this.edit_queued(id, window, cx)
                             }),
-                        ),
-                    )
+                        )
+                    }))
                     .child(
                         button(
                             selector::send_queued_now(id),
@@ -2416,6 +2428,7 @@ impl WorkspaceView {
                     .into_any_element()
             };
             row()
+                .children(entry.from.map(|title| reviews::queued_from(title, cx)))
                 .child(
                     div()
                         .flex_1()
@@ -2470,9 +2483,12 @@ fn entry_height(entry: &SidebarEntry) -> RowHeight {
 /// it, unarchiving it first if it is in the archive; on hover, buttons that
 /// rename and archive it, or, in the archive, one that deletes it). A project or thread renames
 /// and archives (or unarchives) from its context menu, and while it is
-/// being renamed shows the `rename` field in its label's place.
+/// being renamed shows the `rename` field in its label's place. `keys` is
+/// the thread F2 and Del act on: not the selected row's while that stands
+/// for one of its reviews.
 fn sidebar_row(
     entry: SidebarEntry,
+    keys: Option<ThreadId>,
     rename: &Entity<InputState>,
     cx: &mut Context<WorkspaceView>,
 ) -> AnyElement {
@@ -2645,7 +2661,7 @@ fn sidebar_row(
                     view,
                     RowMenu {
                         target,
-                        selected,
+                        selected: selected && keys == Some(id),
                         archived,
                     },
                 ))

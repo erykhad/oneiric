@@ -252,6 +252,26 @@ pub mod selector {
         format!("stop-task-{task_id}")
     }
 
+    /// The Changes header's button that starts a review, and, in a
+    /// review's thread, the title bar's button back to its parent.
+    pub const START_REVIEW: &str = "start-review";
+    pub const REVIEW_BACK: &str = "review-back";
+
+    /// A review's row in its parent's subagents pane.
+    pub fn review(id: ThreadId) -> String {
+        format!("review-{}", id.get())
+    }
+
+    /// What a review was asked, folded, and the line over a review's
+    /// findings that opens the review; each by the turn it was sent in.
+    pub fn review_brief(turn: u64) -> String {
+        format!("review-brief-{turn}")
+    }
+
+    pub fn findings_review(turn: u64) -> String {
+        format!("findings-review-{turn}")
+    }
+
     /// Which subagent asks an approval, by the request.
     pub fn asker(request_id: &str) -> String {
         format!("asker-{request_id}")

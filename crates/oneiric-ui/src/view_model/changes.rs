@@ -240,6 +240,9 @@ pub struct ChangesModel {
     sources: WireChangeSources,
     /// The last `read_changes` asked; only its reply is kept.
     request_id: u64,
+    /// The thread shown is a review, whose folder's changes are its
+    /// parent's to stage (ADR 0024).
+    read_only: bool,
 }
 
 /// Another source's files: on their way, read, or why not.
@@ -291,6 +294,17 @@ pub const COMPARE_LABEL: &str = "Compare Against Base";
 pub const COMMIT_SOURCE_LABEL: &str = "Commit";
 pub const TURN_SOURCE_LABEL: &str = "Turn";
 
+/// What a source is called: "Uncommitted", "Since main", or the commit
+/// or turn.
+pub(super) fn source_label(source: &WireChangesSource) -> String {
+    match source {
+        WireChangesSource::Uncommitted => UNCOMMITTED_LABEL.to_owned(),
+        WireChangesSource::Base { branch } => format!("Since {branch}"),
+        WireChangesSource::Commit { sha } => format!("{COMMIT_SOURCE_LABEL} {sha}"),
+        WireChangesSource::Turn { turn } => format!("{TURN_SOURCE_LABEL} {turn}"),
+    }
+}
+
 impl ChangesModel {
     /// Show `thread_id`'s status (or none): what was shown goes. Showing
     /// the same thread again keeps it.
@@ -309,9 +323,20 @@ impl ChangesModel {
         &self.source
     }
 
-    /// Whether the files listed are the working tree's, which stage.
+    /// Whether the files listed are the working tree's.
     pub fn editable(&self) -> bool {
         self.source == WireChangesSource::Uncommitted
+    }
+
+    /// Whether the thread shown is a review, whose files do not stage.
+    pub(super) fn set_read_only(&mut self, read_only: bool) {
+        self.read_only = read_only;
+    }
+
+    /// Whether the files listed stage: the working tree's, but not in a
+    /// review.
+    fn stages(&self) -> bool {
+        self.editable() && !self.read_only
     }
 
     /// What to read now that a new status came: the mode menu's sources
@@ -383,12 +408,7 @@ impl ChangesModel {
     /// The mode menu's button, as Zed's: "Uncommitted", "Since main",
     /// or the commit or turn shown.
     pub fn mode_label(&self) -> String {
-        match &self.source {
-            WireChangesSource::Uncommitted => UNCOMMITTED_LABEL.to_owned(),
-            WireChangesSource::Base { branch } => format!("Since {branch}"),
-            WireChangesSource::Commit { sha } => format!("{COMMIT_SOURCE_LABEL} {sha}"),
-            WireChangesSource::Turn { turn } => format!("{TURN_SOURCE_LABEL} {turn}"),
-        }
+        source_label(&self.source)
     }
 
     /// The mode menu's choices.
@@ -559,7 +579,7 @@ impl ChangesModel {
             (None, Some(WireGitStatus::Repository(repo))) => (repo.files.as_slice(), repo.omitted),
             (None, _) => return Vec::new(),
         };
-        let editable = self.editable();
+        let editable = self.stages();
         let mut rows = Vec::new();
         for (section, mut files) in self.groups(all) {
             if files.is_empty() {
@@ -647,8 +667,11 @@ impl ChangesModel {
         }
     }
 
-    /// The working tree's files, which alone stage.
+    /// The working tree's files, which alone stage; none in a review.
     fn staged_files(&self) -> &[WireChangedFile] {
+        if self.read_only {
+            return &[];
+        }
         match (&self.read, &self.status) {
             (None, Some(WireGitStatus::Repository(repo))) => &repo.files,
             _ => &[],

@@ -13,6 +13,7 @@ use oneiric_protocol::github::WirePullRequest;
 use oneiric_protocol::{ThreadId, WireThreadStatus, WireWorktree, WireWorktreeStatus};
 
 use super::{Group, ProjectRow, Selection, Target, ThreadRow, group_name};
+use crate::view_model::reviews;
 use crate::view_model::usage::format_duration;
 use crate::view_model::{AgentKind, Tone, age};
 
@@ -84,6 +85,15 @@ impl RowStatus {
             self.label = "Needs answer".to_owned();
         }
         self
+    }
+
+    /// What `thread` waits for the user for ("Needs approval", "Needs
+    /// answer"), if it does.
+    fn needs_user(thread: &ThreadRow, now_ms: u64) -> Option<Self> {
+        Some(thread.status)
+            .filter(|status| *status == WireThreadStatus::NeedsApproval)
+            .and_then(|status| Self::of(status, now_ms))
+            .map(|status| status.asking(&thread.approvals))
     }
 
     /// What a thread listed in the archive says: "Finishing…" while the
@@ -172,6 +182,36 @@ pub(super) struct Shown<'a> {
     pub pull_requests: &'a HashMap<ThreadId, WirePullRequest>,
 }
 
+/// The threads the sidebar lists: `threads` without the reviews (ADR
+/// 0024), whose rows are in their parents' subagents panes, and what the
+/// first review of each parent that needs the user asks for, to show on
+/// the parent's row. An archived review keeps a row in the archive, the
+/// one place it can be taken out of.
+fn listed(threads: &[ThreadRow], now_ms: u64) -> (Vec<&ThreadRow>, HashMap<ThreadId, RowStatus>) {
+    let parents: HashSet<ThreadId> = threads.iter().map(|thread| thread.id).collect();
+    let mut asking = HashMap::new();
+    let mut listed = Vec::with_capacity(threads.len());
+    for thread in threads {
+        let parent = reviews::of(thread)
+            .map(|(parent, ..)| parent)
+            .filter(|parent| parents.contains(parent));
+        let Some(parent) = parent else {
+            listed.push(thread);
+            continue;
+        };
+        if thread.archived {
+            listed.push(thread);
+        }
+        if let Some(needs) = RowStatus::needs_user(thread, now_ms) {
+            asking.entry(parent).or_insert(RowStatus {
+                label: format!("Review {}", needs.label.to_lowercase()),
+                tone: needs.tone,
+            });
+        }
+    }
+    (listed, asking)
+}
+
 /// The sidebar's rows, top to bottom:
 ///
 /// - every project not archived (in the order given), with its threads
@@ -182,8 +222,9 @@ pub(super) fn entries(
     threads: &[ThreadRow],
     shown: &Shown<'_>,
 ) -> Vec<SidebarEntry> {
+    let (threads, asking) = listed(threads, shown.now_ms);
     let mut active: HashMap<Group, Vec<&ThreadRow>> = HashMap::new();
-    for thread in threads {
+    for &thread in &threads {
         if !thread.archived && !in_archived_project(projects, thread) {
             active.entry(thread.group()).or_default().push(thread);
         }
@@ -201,7 +242,7 @@ pub(super) fn entries(
     for group in groups {
         let threads = active.get(&group).map_or(&[][..], Vec::as_slice);
         let name = group_name(projects, group);
-        push_group(&mut entries, group, name, threads, false, shown);
+        push_group(&mut entries, group, name, threads, false, &asking, shown);
     }
     entries
 }
@@ -216,6 +257,7 @@ pub(super) fn archived_entries(
     threads: &[ThreadRow],
     shown: &Shown<'_>,
 ) -> Vec<SidebarEntry> {
+    let (threads, asking) = listed(threads, shown.now_ms);
     let mut in_archived: HashMap<Group, Vec<&ThreadRow>> = HashMap::new();
     let mut archived_threads = Vec::new();
     for thread in threads {
@@ -235,12 +277,13 @@ pub(super) fn archived_entries(
             project.name.clone(),
             threads,
             true,
+            &asking,
             shown,
         );
     }
     for thread in archived_threads {
         let project = group_name(projects, thread.group());
-        entries.push(thread_entry(thread, Some(project), true, shown));
+        entries.push(thread_entry(thread, Some(project), true, &asking, shown));
     }
     entries
 }
@@ -262,6 +305,7 @@ fn push_group(
     name: String,
     threads: &[&ThreadRow],
     archived: bool,
+    asking: &HashMap<ThreadId, RowStatus>,
     shown: &Shown<'_>,
 ) {
     let collapsed = shown.collapsed.contains(&group);
@@ -287,23 +331,31 @@ fn push_group(
     entries.extend(
         threads
             .iter()
-            .map(|thread| thread_entry(thread, None, archived, shown)),
+            .map(|thread| thread_entry(thread, None, archived, asking, shown)),
     );
 }
 
-/// `thread`'s row; `archived` if it is listed in the archive.
+/// `thread`'s row; `archived` if it is listed in the archive. What one of
+/// its reviews needs the user for (`asking`) goes before what the thread
+/// does, but after what the thread itself needs.
 fn thread_entry(
     thread: &ThreadRow,
     meta: Option<String>,
     archived: bool,
+    asking: &HashMap<ThreadId, RowStatus>,
     shown: &Shown<'_>,
 ) -> SidebarEntry {
+    let review_asks = asking
+        .get(&thread.id)
+        .filter(|_| archived || thread.status != WireThreadStatus::NeedsApproval);
     SidebarEntry::Thread {
         id: thread.id,
         title: thread.title.clone(),
         agent: AgentKind::ClaudeCode,
         age: age(thread.created_at_ms, shown.now_ms),
-        status: if archived {
+        status: if let Some(asks) = review_asks {
+            Some(asks.clone())
+        } else if archived {
             RowStatus::in_archive(thread.status, shown.now_ms)
         } else {
             RowStatus::of(thread.status, shown.now_ms)

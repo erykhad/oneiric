@@ -1,6 +1,6 @@
 //! The review pane's Changes tab, as Zed's git panel draws it (and the
 //! design canvas's board 0): a header with the mode menu, the lines
-//! changed, view options and Stage All; the files, each section under its title and count, each file
+//! changed, Review (ADR 0024), view options and Stage All; the files, each section under its title and count, each file
 //! as a 28px row (its kind's mark, its name, its folder muted, the lines
 //! it adds and removes) or, in the tree view, under its folder's row, in
 //! a virtualized list; or one line saying why there is nothing to list,
@@ -178,7 +178,10 @@ impl WorkspaceView {
             .pl_1()
             .pr_2()
             .child(
+                // A narrow pane cuts off the lines changed first.
                 div()
+                    .min_w_0()
+                    .overflow_hidden()
                     .flex()
                     .items_center()
                     .gap_1()
@@ -187,9 +190,11 @@ impl WorkspaceView {
             )
             .child(
                 div()
+                    .flex_none()
                     .flex()
                     .items_center()
                     .gap_1()
+                    .children(self.render_review_button(cx))
                     .child(view_options)
                     .children(stage_all),
             )

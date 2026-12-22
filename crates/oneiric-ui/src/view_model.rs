@@ -19,8 +19,8 @@ pub use workspace::{
 pub use workspace::{
     CHANGES_FIXTURES, CONVERSATION_FIXTURES, GITHUB_FIXTURES, HISTORY_FIXTURES,
     MESSAGE_PLACEHOLDER, QUEUE_PLACEHOLDER, QueueEntry, QueueList, RETRY_SETUP_LABEL,
-    SKIP_SETUP_LABEL, SUBAGENTS_FIXTURES, SetupStepRow, SetupSteps, StepError, StepState,
-    TITLE_PLACEHOLDER,
+    REVIEW_FIXTURES, SKIP_SETUP_LABEL, SUBAGENTS_FIXTURES, SetupStepRow, SetupSteps, StepError,
+    StepState, TITLE_PLACEHOLDER,
 };
 pub use workspace::{CommitBoxState, CommitDraft, GitClick, GitGuard, GuardAnswer};
 
@@ -32,6 +32,7 @@ pub mod commits;
 pub mod git_bar;
 pub mod model_choice;
 pub mod pull_request;
+pub mod reviews;
 pub mod settings;
 pub mod start_from;
 pub mod subagents;

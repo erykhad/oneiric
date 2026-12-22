@@ -32,6 +32,9 @@ pub(super) enum Pending {
     Stop,
     /// A stop of one task alone: its Stop button comes back if it fails.
     StopTask,
+    /// A review of a thread's changes: nothing to put back; its button
+    /// waits meanwhile, and what it started then shows.
+    Review { thread_id: ThreadId },
     /// A thread's choice of auto-resume: nothing to put back.
     AutoResume,
     /// A thread's choice of model: nothing to put back.
@@ -128,6 +131,13 @@ impl Submissions {
     pub(super) fn setting_up(&self, thread_id: ThreadId) -> bool {
         self.in_flight.iter().any(
             |(_, pending)| matches!(pending, Pending::Setup { thread_id: t } if *t == thread_id),
+        )
+    }
+
+    /// Whether a review of thread `thread_id`'s changes is being started.
+    pub(super) fn reviewing(&self, thread_id: ThreadId) -> bool {
+        self.in_flight.iter().any(
+            |(_, pending)| matches!(pending, Pending::Review { thread_id: t } if *t == thread_id),
         )
     }
 

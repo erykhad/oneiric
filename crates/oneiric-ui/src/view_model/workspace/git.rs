@@ -10,6 +10,7 @@ use super::submissions::Pending;
 use crate::view_model::SubmissionId;
 use crate::view_model::changes::Stage;
 use crate::view_model::git_bar::{GitBar, GitChoice, git_bar, guards};
+use crate::view_model::reviews;
 
 /// What a click on a git step leads to.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,18 +67,21 @@ pub struct CommitDraft {
 
 impl WorkspaceModel {
     /// The selected thread's git status, as last read.
-    fn git_status(&self) -> Option<&WireGitStatus> {
+    pub(super) fn git_status(&self) -> Option<&WireGitStatus> {
         self.changes.status()
     }
 
-    fn selected_row(&self) -> Option<&super::ThreadRow> {
+    pub(super) fn selected_row(&self) -> Option<&super::ThreadRow> {
         self.thread(self.selected_thread()?)
     }
 
     /// The foot of the Changes tab for the selected thread: `None` unless
-    /// its folder is in a repository.
+    /// its folder is in a repository, and for a review, whose git actions
+    /// are its parent's (ADR 0024).
     pub fn git_bar(&self) -> Option<GitBar> {
-        let thread = self.selected_row()?;
+        let thread = self
+            .selected_row()
+            .filter(|thread| reviews::of(thread).is_none())?;
         git_bar(self.git_status(), &thread.status, thread.git.as_ref())
     }
 

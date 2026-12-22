@@ -36,6 +36,7 @@ const STOPPED_ICON: &str = "icons/stopped.svg";
 const STOP_ICON: &str = "icons/square.svg";
 const SPINNER_ICON: &str = "icons/loader-circle.svg";
 const TERMINAL_ICON: &str = "icons/terminal.svg";
+const WAITING_ICON: &str = "icons/clock.svg";
 /// How long a task that was asked to stop may take to end before its Stop
 /// button is offered again. The daemon gives Claude 5 s to take the
 /// request, and does not say when Claude refused it.
@@ -85,7 +86,7 @@ impl WorkspaceView {
             .iter()
             .map(|row| match row {
                 PaneRow::Section { .. } => size(px(0.), SECTION_HEIGHT),
-                PaneRow::Task(_) => size(px(0.), RowHeight::Thread.height()),
+                PaneRow::Task(_) | PaneRow::Review(_) => size(px(0.), RowHeight::Thread.height()),
             })
             .collect::<Vec<Size<Pixels>>>();
         pane.body(
@@ -108,6 +109,9 @@ impl WorkspaceView {
                                             section(title, count, cx)
                                         }
                                         PaneRow::Task(task) => task_row(task, cx),
+                                        PaneRow::Review(review) => {
+                                            super::reviews::review_row(review, cx)
+                                        }
                                     })
                                 })
                                 .collect::<Vec<_>>()
@@ -289,7 +293,7 @@ fn stop_button(task_id: &str, stop: StopTask, cx: &mut Context<WorkspaceView>) -
 }
 
 /// The chevron at the end of a row that opens.
-fn opens_chevron(cx: &App) -> Div {
+pub(super) fn opens_chevron(cx: &App) -> Div {
     chevron_column().child(
         svg()
             .path(CHEVRON_RIGHT_ICON)
@@ -309,7 +313,12 @@ fn chevron_column() -> Div {
 
 /// A row of the pane, named by `tag`: its state's icon, then its title
 /// over the line that says how it stands.
-fn pane_row(tag: Tag, state: TaskRowState, meta: Vec<(String, Option<Tone>)>, cx: &App) -> ListRow {
+pub(super) fn pane_row(
+    tag: Tag,
+    state: TaskRowState,
+    meta: Vec<(String, Option<Tone>)>,
+    cx: &App,
+) -> ListRow {
     let detail = meta_line(meta, cx);
     let colors = cx.colors();
     let (icon, color) = match state {
@@ -318,6 +327,7 @@ fn pane_row(tag: Tag, state: TaskRowState, meta: Vec<(String, Option<Tone>)>, cx
         TaskRowState::Done => (CHECK_ICON, colors.tone(Tone::Success)),
         TaskRowState::Failed => (X_ICON, colors.tone(Tone::Error)),
         TaskRowState::Stopped => (STOPPED_ICON, colors.color(Color::Muted)),
+        TaskRowState::Waiting => (WAITING_ICON, colors.tone(Tone::Warning)),
     };
     ListRow::new(tag)
         .height(RowHeight::Thread)

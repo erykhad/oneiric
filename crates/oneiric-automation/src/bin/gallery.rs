@@ -32,6 +32,8 @@
 //!             conversation-always-allowed, conversation-jump,
 //!             subagents-list, subagent-open, subagent-running, subagents-empty,
 //!             subagent-row-stop, subagent-row-stopping, subagent-stopping, approval-subagent,
+//!             reviews-list, review-waits, review-thread, review-brief, review-findings,
+//!             review-findings-queued,
 //!             changes-list, changes-tree, changes-base, changes-clean, changes-not-a-repository, changes-many,
 //!             changes-git-running, changes-git-failed,
 //!             history-commits, history-empty, history-many
@@ -44,7 +46,8 @@
 //! `subagent-*` components are its subagents pane, as boards 22 to 24
 //! draw it (`WorkspaceModel::fixture_subagents`), `subagent-row-stop` with
 //! the pointer over a running one's row, and `approval-subagent` what one
-//! asks for;
+//! asks for; the `review-*` ones and `reviews-list` are reviews
+//! (`WorkspaceModel::fixture_reviews`);
 //! the `changes-*` ones its
 //! review pane's Changes tab over a git status
 //! (`WorkspaceModel::fixture_changes`); the `history-*` ones its History
@@ -119,6 +122,8 @@ const COMPONENTS: &str = "workspace, workspace-empty, first-run, project-without
                           conversation-always-edit, conversation-always-allowed, conversation-jump, \
                           subagents-list, subagent-open, subagent-running, subagents-empty, \
                           subagent-row-stop, subagent-row-stopping, subagent-stopping, approval-subagent, \
+                          reviews-list, review-waits, review-thread, review-brief, review-findings, \
+                          review-findings-queued, \
                           changes-list, changes-tree, changes-base, changes-clean, changes-not-a-repository, changes-many, \
                           changes-git-running, changes-git-failed, \
                           history-commits, history-empty, history-many";
@@ -894,6 +899,7 @@ fn fixture(component: &str) -> Option<(WorkspaceModel, &'static str)> {
         // design canvas's Conversation page.
         _ => WorkspaceModel::fixture_conversation(component)
             .or_else(|| WorkspaceModel::fixture_subagents(component))
+            .or_else(|| WorkspaceModel::fixture_reviews(component))
             .or_else(|| WorkspaceModel::fixture_changes(component))
             .or_else(|| WorkspaceModel::fixture_history(component))
             .or_else(|| WorkspaceModel::fixture_github(component))

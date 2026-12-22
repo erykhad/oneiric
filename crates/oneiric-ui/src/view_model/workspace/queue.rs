@@ -4,7 +4,7 @@
 //! The daemon keeps the queue and decides when each goes; this only words
 //! it.
 
-use oneiric_protocol::WireQueuedMessage;
+use oneiric_protocol::{WireMessageOrigin, WireQueuedMessage};
 
 /// The composer's placeholder while the thread runs a turn, as the design
 /// words it: what is typed then is queued.
@@ -27,6 +27,9 @@ pub struct QueueList {
 pub struct QueueEntry {
     pub id: u64,
     pub text: String,
+    /// The review whose findings it is, which can be sent now or removed
+    /// but not edited (ADR 0024); none for the user's own message.
+    pub from: Option<String>,
     /// It is on its way (Send Now): it can no longer be changed.
     pub sending: bool,
 }
@@ -52,6 +55,10 @@ impl QueueList {
                     id: message.message_id,
                     // One line in the list; the whole text when edited.
                     text: message.text.clone(),
+                    from: match &message.origin {
+                        WireMessageOrigin::Review { title, .. } => Some(title.clone()),
+                        WireMessageOrigin::User | WireMessageOrigin::Brief => None,
+                    },
                     sending: message.sending,
                 })
                 .collect(),
@@ -86,14 +93,30 @@ mod tests {
                 QueueEntry {
                     id: 3,
                     text: "a".into(),
+                    from: None,
                     sending: true,
                 },
                 QueueEntry {
                     id: 4,
                     text: "b".into(),
+                    from: None,
                     sending: false,
                 },
             ]
         );
+    }
+
+    #[test]
+    fn a_reviews_findings_say_whose_they_are() {
+        let findings = WireQueuedMessage {
+            origin: WireMessageOrigin::Review {
+                thread_id: oneiric_protocol::ThreadId::new(9),
+                title: "Review: Add export".into(),
+            },
+            ..queued(1, "1. a.rs:4 …", false)
+        };
+        let list = QueueList::of(&[findings, queued(2, "b", false)], false).unwrap();
+        let from: Vec<_> = list.entries.iter().map(|e| e.from.as_deref()).collect();
+        assert_eq!(from, [Some("Review: Add export"), None]);
     }
 }
