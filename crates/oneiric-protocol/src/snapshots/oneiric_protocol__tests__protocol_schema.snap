@@ -5707,7 +5707,7 @@ expression: json_schema()
         "type": "object"
       },
       "WireTask": {
-        "description": "A subagent or a background command a thread's turn started, as it\nstands.",
+        "description": "A subagent, a background command or a workflow a thread's turn\nstarted, as it stands.",
         "properties": {
           "activity": {
             "anyOf": [
@@ -5755,6 +5755,13 @@ expression: json_schema()
           },
           "kind": {
             "$ref": "#/$defs/WireTaskKind"
+          },
+          "model": {
+            "description": "The model its subagent runs, as the agent names it\n(`claude-haiku-5-5`), once known.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "started_at_ms": {
             "description": "When it started, if known.",
@@ -5807,6 +5814,13 @@ expression: json_schema()
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
+          },
+          "workflow_name": {
+            "description": "A workflow's name, if the agent said.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -5849,6 +5863,11 @@ expression: json_schema()
           {
             "const": "command",
             "description": "A command run in the background: only its status is shown.",
+            "type": "string"
+          },
+          {
+            "const": "workflow",
+            "description": "A script that starts agents of its own: only its name\n(`workflow_name`) and status are shown.",
             "type": "string"
           }
         ]
@@ -7426,7 +7445,7 @@ expression: json_schema()
         "type": "object"
       },
       {
-        "description": "The tasks of the thread a client follows (its subagents and\nbackground commands), in the order they started, as of the event\nat `seq`: they replace the ones the client knew.",
+        "description": "The tasks of the thread a client follows (its subagents,\nbackground commands and workflows), in the order they started, as of the event\nat `seq`: they replace the ones the client knew.",
         "properties": {
           "seq": {
             "format": "uint64",
@@ -7483,7 +7502,7 @@ expression: json_schema()
         "type": "object"
       },
       {
-        "description": "The subagent a client follows, as of the event at `seq`: what it\nwas asked (`prompt`, if known) and its conversation so far. A task\nthe thread does not have, or a command, has no entries.",
+        "description": "The subagent a client follows, as of the event at `seq`: what it\nwas asked (`prompt`, if known) and its conversation so far. A task\nthe thread does not have, a command or a workflow has no entries.",
         "properties": {
           "entries": {
             "items": {

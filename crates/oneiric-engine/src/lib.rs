@@ -107,6 +107,7 @@ impl EngineHandle {
 
     pub async fn execute(&self, command: Command) -> Result<Vec<CommittedEvent>, EngineError> {
         let (reply, rx) = oneshot::channel();
+        let command = Box::new(command);
         self.call(Request::Execute { command, reply }, rx).await?
     }
 
@@ -142,9 +143,9 @@ impl EngineHandle {
         self.transcripts.subscribe()
     }
 
-    /// `thread_id`'s tasks: the subagents and background commands its
-    /// turns started, each as it stands. A thread that does not exist has
-    /// none.
+    /// `thread_id`'s tasks: the subagents, background commands and
+    /// workflows its turns started, each as it stands. A thread that does
+    /// not exist has none.
     pub async fn tasks(&self, thread_id: ThreadId) -> Result<TaskList, EngineError> {
         let (reply, rx) = oneshot::channel();
         self.call(Request::Tasks { thread_id, reply }, rx).await?

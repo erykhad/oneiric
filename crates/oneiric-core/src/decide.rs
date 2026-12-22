@@ -3023,7 +3023,7 @@ mod tests {
             task_id: "k1".into(),
             tool_id: None,
             description: "Count".into(),
-            agent: true,
+            kind: crate::TaskKind::Subagent,
             background: false,
             agent_type: None,
             prompt: None,

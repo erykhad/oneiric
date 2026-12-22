@@ -1,5 +1,5 @@
 //! Threads' tasks, for a client's subagents pane (ADR 0011): each
-//! thread's subagents and background commands as they stand, and a
+//! thread's subagents, background commands and workflows as they stand, and a
 //! subagent's own conversation, with each change as its events are
 //! committed.
 //!
@@ -13,7 +13,8 @@
 use std::collections::HashMap;
 
 use oneiric_core::{
-    Changed, Entry, Event, ItemKind, SubagentTranscript, Task, TaskState, ThreadId, ThreadTasks,
+    Changed, Entry, Event, ItemKind, SubagentTranscript, Task, TaskKind, TaskState, ThreadId,
+    ThreadTasks,
 };
 use oneiric_store::{Store, StoreError};
 use tokio::sync::broadcast;
@@ -194,7 +195,7 @@ impl Tasks {
             (Some(parent), _) => (indexed.tasks.by_tool(parent)?, false),
             (None, ItemKind::TaskStarted(started)) => {
                 let task = indexed.tasks.get(&started.task_id)?;
-                if let (true, Some(tool_id)) = (task.agent, &task.tool_id) {
+                if let (TaskKind::Subagent, Some(tool_id)) = (&task.kind, &task.tool_id) {
                     self.live.insert(
                         (thread_id, task.task_id.clone()),
                         SubagentTranscript::new(task.task_id.clone(), tool_id.clone()),
@@ -205,7 +206,7 @@ impl Tasks {
             (None, ItemKind::TaskEnded(ended)) => (indexed.tasks.get(&ended.task_id)?, true),
             _ => return None,
         };
-        if !task.agent {
+        if task.kind != TaskKind::Subagent {
             return None;
         }
         // Only a running subagent is kept followed; an item that comes
@@ -256,8 +257,8 @@ impl Tasks {
     }
 
     /// Subagent `task_id` of `thread_id`'s conversation, read from the
-    /// store; `None` if the thread has no such task. A command has none:
-    /// its page has no entries.
+    /// store; `None` if the thread has no such task. A command
+    /// or a workflow has none: its page has no entries.
     pub(crate) fn subagent(
         &self,
         store: &Store,
@@ -271,10 +272,12 @@ impl Tasks {
         let Some(task) = indexed.tasks.get(task_id) else {
             return Ok(None);
         };
-        let entries = match (task.agent, indexed.starts.get(task_id)) {
-            (true, Some(start)) => read_subagent(store, thread_id, task, *start, None)?
-                .map(|subagent| subagent.entries)
-                .unwrap_or_default(),
+        let entries = match (&task.kind, indexed.starts.get(task_id)) {
+            (TaskKind::Subagent, Some(start)) => {
+                read_subagent(store, thread_id, task, *start, None)?
+                    .map(|subagent| subagent.entries)
+                    .unwrap_or_default()
+            }
             _ => Vec::new(),
         };
         Ok(Some(SubagentPage {
@@ -344,19 +347,20 @@ mod tests {
             turn: 1,
             item: TranscriptItem {
                 parent: parent.map(str::to_owned),
+                model: None,
                 kind,
             },
         }
     }
 
-    fn task_started(agent: bool) -> Event {
+    fn task_started(kind: TaskKind) -> Event {
         recorded(
             None,
             ItemKind::TaskStarted(TaskStarted {
                 task_id: "k1".into(),
                 tool_id: Some("t1".into()),
                 description: "Count project files".into(),
-                agent,
+                kind,
                 background: true,
                 agent_type: None,
                 prompt: Some("Count them".into()),
@@ -429,7 +433,7 @@ mod tests {
     fn a_subagents_conversation_is_read_from_where_it_started_to_its_end() {
         let store = store_with(&[
             inner_text("before it started"),
-            task_started(true),
+            task_started(TaskKind::Subagent),
             inner_call(),
             inner_text("2"),
             task_ended("2"),
@@ -445,8 +449,25 @@ mod tests {
     }
 
     #[test]
+    fn a_workflow_has_no_conversation() {
+        let mut store = store_with(&[]);
+        let mut tasks = Tasks::new(broadcast::channel(16).0);
+        let started = task_started(TaskKind::Workflow {
+            name: Some("red-blue".into()),
+        });
+        for event in [started, inner_text("red"), task_ended("done")] {
+            let seq = store.append(at(5), std::slice::from_ref(&event)).unwrap()[0];
+            tasks.committed(&store, seq, &event);
+        }
+        assert!(tasks.live.is_empty());
+        let page = tasks.subagent(&store, THREAD, "k1").unwrap().unwrap();
+        assert_eq!(page.task.state, TaskState::Ended(TaskStatus::Completed));
+        assert!(page.entries.is_empty());
+    }
+
+    #[test]
     fn a_task_running_when_the_log_was_read_is_lost() {
-        let store = store_with(&[task_started(false)]);
+        let store = store_with(&[task_started(TaskKind::Command)]);
         let mut tasks = learned(&store);
         assert_eq!(tasks.list(THREAD, 0).tasks[0].state, TaskState::Running);
         tasks.loaded();
@@ -462,7 +483,7 @@ mod tests {
             let seq = store.append(at(5), std::slice::from_ref(&event)).unwrap()[0];
             tasks.committed(store, seq, &event);
         };
-        commit(&mut store, task_started(true));
+        commit(&mut store, task_started(TaskKind::Subagent));
         commit(&mut store, inner_call());
         commit(&mut store, task_ended("2"));
         let received: Vec<_> = std::iter::from_fn(|| changes.try_recv().ok()).collect();
@@ -488,7 +509,7 @@ mod tests {
             let seq = store.append(at(5), std::slice::from_ref(&event)).unwrap()[0];
             tasks.committed(store, seq, &event);
         };
-        commit(&mut store, &mut tasks, task_started(true));
+        commit(&mut store, &mut tasks, task_started(TaskKind::Subagent));
         commit(&mut store, &mut tasks, inner_call());
         assert_eq!(tasks.live.len(), 1);
         commit(

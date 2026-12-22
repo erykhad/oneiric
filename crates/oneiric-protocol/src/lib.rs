@@ -66,7 +66,7 @@
 //! [`ClientMessage::ReadTranscript`]. A page holds whole turns, oldest
 //! first; a change no newer than the page (by `seq`) is already in it.
 //! After the page come the thread's tasks ([`ServerMessage::Tasks`]: its
-//! subagents and background commands), then each change to one
+//! subagents, background commands and workflows), then each change to one
 //! ([`ServerMessage::TaskChanged`]), and the git status of its working
 //! folder ([`ServerMessage::GitStatus`]), again after each turn ends, when
 //! its worktree becomes ready, when the client sends
@@ -470,8 +470,8 @@ pub enum ServerMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         streaming: Option<transcript::WireStreaming>,
     },
-    /// The tasks of the thread a client follows (its subagents and
-    /// background commands), in the order they started, as of the event
+    /// The tasks of the thread a client follows (its subagents,
+    /// background commands and workflows), in the order they started, as of the event
     /// at `seq`: they replace the ones the client knew.
     Tasks {
         thread_id: ThreadId,
@@ -484,11 +484,12 @@ pub enum ServerMessage {
     TaskChanged {
         thread_id: ThreadId,
         seq: u64,
-        task: transcript::WireTask,
+        // Boxed, as the entry above.
+        task: Box<transcript::WireTask>,
     },
     /// The subagent a client follows, as of the event at `seq`: what it
     /// was asked (`prompt`, if known) and its conversation so far. A task
-    /// the thread does not have, or a command, has no entries.
+    /// the thread does not have, a command or a workflow has no entries.
     SubagentTranscript {
         thread_id: ThreadId,
         task_id: String,
@@ -2060,6 +2061,8 @@ mod tests {
             r#"{"type":"watch_subagent","thread_id":4,"task_id":"k1"}"#
         );
         let running = WireTask {
+            model: None,
+            workflow_name: None,
             task_id: "k1".into(),
             kind: WireTaskKind::Subagent,
             tool_call: Some("toolu_1".into()),
@@ -2083,7 +2086,7 @@ mod tests {
             ServerMessage::Tasks {
                 thread_id: ThreadId::new(4),
                 seq: 30,
-                tasks: vec![running],
+                tasks: vec![running.clone()],
             },
             r#"{"type":"tasks","thread_id":4,"seq":30,"tasks":[{"task_id":"k1","kind":"subagent","tool_call":"toolu_1","description":"Audit routes/reports","agent_type":"general-purpose","turn":2,"started_at_ms":1000,"tool_uses":1,"activity":{"tool":"Read","tool_kind":"read","target":"src/routes/reports.ts"}}]}"#,
         );
@@ -2091,7 +2094,9 @@ mod tests {
             ServerMessage::TaskChanged {
                 thread_id: ThreadId::new(4),
                 seq: 31,
-                task: WireTask {
+                task: Box::new(WireTask {
+                    model: None,
+                    workflow_name: None,
                     task_id: "b1".into(),
                     kind: WireTaskKind::Command,
                     tool_call: None,
@@ -2106,9 +2111,44 @@ mod tests {
                     tool_uses: 0,
                     tokens: None,
                     activity: None,
-                },
+                }),
             },
             r#"{"type":"task_changed","thread_id":4,"seq":31,"task":{"task_id":"b1","kind":"command","description":"pnpm dev","background":true,"turn":2,"status":"failed","started_at_ms":1000,"ended_at_ms":3000,"duration_ms":2000}}"#,
+        );
+        round_trip(
+            ServerMessage::TaskChanged {
+                thread_id: ThreadId::new(4),
+                seq: 32,
+                task: Box::new(WireTask {
+                    model: Some("claude-haiku-5-5".into()),
+                    ..running
+                }),
+            },
+            r#"{"type":"task_changed","thread_id":4,"seq":32,"task":{"task_id":"k1","kind":"subagent","description":"Audit routes/reports","agent_type":"general-purpose","model":"claude-haiku-5-5","turn":2,"started_at_ms":1000,"tool_uses":1,"activity":{"tool":"Read","tool_kind":"read","target":"src/routes/reports.ts"}}}"#,
+        );
+        round_trip(
+            ServerMessage::TaskChanged {
+                thread_id: ThreadId::new(4),
+                seq: 32,
+                task: Box::new(WireTask {
+                    task_id: "w1".into(),
+                    kind: WireTaskKind::Workflow,
+                    description: "Run two agents".into(),
+                    agent_type: None,
+                    model: None,
+                    workflow_name: Some("red-blue".into()),
+                    background: true,
+                    turn: 2,
+                    status: None,
+                    started_at_ms: Some(1_000),
+                    ended_at_ms: None,
+                    duration_ms: None,
+                    tool_uses: 0,
+                    tokens: None,
+                    activity: None,
+                }),
+            },
+            r#"{"type":"task_changed","thread_id":4,"seq":32,"task":{"task_id":"w1","kind":"workflow","description":"Run two agents","workflow_name":"red-blue","background":true,"turn":2,"started_at_ms":1000}}"#,
         );
         round_trip(
             ServerMessage::SubagentTranscript {
