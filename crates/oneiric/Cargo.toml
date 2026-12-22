@@ -40,6 +40,7 @@ workspace = true
 futures-util.workspace = true
 gpui = { workspace = true, features = ["test-support"] }
 oneiric = { workspace = true, features = ["test-support"] }
+oneiric-process.workspace = true
 oneiric-server = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true
 tokio-tungstenite.workspace = true

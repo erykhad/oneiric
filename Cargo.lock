@@ -4505,6 +4505,7 @@ dependencies = [
  "oneiric",
  "oneiric-client",
  "oneiric-install",
+ "oneiric-process",
  "oneiric-protocol",
  "oneiric-server",
  "oneiric-ui",
