@@ -734,6 +734,39 @@ expression: json_schema()
           }
         ]
       },
+      "WireDetailField": {
+        "description": "A detail that is picked from a list.",
+        "oneOf": [
+          {
+            "enum": [
+              "reviewers",
+              "assignees",
+              "labels",
+              "milestone"
+            ],
+            "type": "string"
+          },
+          {
+            "const": "issues",
+            "description": "The issues it closes when it merges, by closing keywords in its\ndescription.",
+            "type": "string"
+          }
+        ]
+      },
+      "WireDiffSide": {
+        "oneOf": [
+          {
+            "const": "old",
+            "description": "Before the change: a deleted line.",
+            "type": "string"
+          },
+          {
+            "const": "new",
+            "description": "After it.",
+            "type": "string"
+          }
+        ]
+      },
       "WireGitAction": {
         "description": "What the git button runs in a thread's working folder (ADR 0017).",
         "oneOf": [
@@ -769,6 +802,22 @@ expression: json_schema()
           }
         ]
       },
+      "WireGithubRepository": {
+        "description": "A repository on GitHub.",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "owner": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "owner",
+          "name"
+        ],
+        "type": "object"
+      },
       "WireIssueRef": {
         "description": "An issue a thread in its project's own checkout starts from\n(`create_thread`'s `issue`), as a `find_start_points` listed it.",
         "properties": {
@@ -787,6 +836,60 @@ expression: json_schema()
         ],
         "type": "object"
       },
+      "WireLineRange": {
+        "description": "Lines of a pull request's diff.",
+        "properties": {
+          "end": {
+            "$ref": "#/$defs/WireLineSpot",
+            "description": "The last line."
+          },
+          "path": {
+            "type": "string"
+          },
+          "start": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WireLineSpot"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The first, when there are several."
+          }
+        },
+        "required": [
+          "path",
+          "end"
+        ],
+        "type": "object"
+      },
+      "WireLineSpot": {
+        "description": "A line by its number on one side of the diff.",
+        "properties": {
+          "line": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "side": {
+            "$ref": "#/$defs/WireDiffSide"
+          }
+        },
+        "required": [
+          "side",
+          "line"
+        ],
+        "type": "object"
+      },
+      "WireMergeMethod": {
+        "enum": [
+          "merge",
+          "squash",
+          "rebase"
+        ],
+        "type": "string"
+      },
       "WirePermissionMode": {
         "description": "A permission mode a thread is switched to from oneiric: the one an\naccepted plan leaves plan mode in, or accepting edits from \"always\nallow\".",
         "oneOf": [
@@ -801,6 +904,345 @@ expression: json_schema()
             "type": "string"
           }
         ]
+      },
+      "WirePullRequestAction": {
+        "description": "What a client does to a pull request, on the user's GitHub login.",
+        "oneOf": [
+          {
+            "description": "Comment `body`, in GitHub's Markdown, on its conversation. A blank\none is refused.",
+            "properties": {
+              "body": {
+                "type": "string"
+              },
+              "kind": {
+                "const": "comment",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "body"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Close it without merging, then comment `body` unless it is blank.",
+            "properties": {
+              "body": {
+                "type": "string"
+              },
+              "kind": {
+                "const": "close",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "body"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Merge it now; refused if `head_oid` (its `merging`'s) is no longer\nits newest commit.",
+            "properties": {
+              "head_oid": {
+                "type": "string"
+              },
+              "kind": {
+                "const": "merge",
+                "type": "string"
+              },
+              "method": {
+                "$ref": "#/$defs/WireMergeMethod"
+              }
+            },
+            "required": [
+              "kind",
+              "method",
+              "head_oid"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Have GitHub merge it by itself once it can.",
+            "properties": {
+              "head_oid": {
+                "type": "string"
+              },
+              "kind": {
+                "const": "merge_when_ready",
+                "type": "string"
+              },
+              "method": {
+                "$ref": "#/$defs/WireMergeMethod"
+              }
+            },
+            "required": [
+              "kind",
+              "method",
+              "head_oid"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Do not have GitHub merge it by itself after all.",
+            "properties": {
+              "kind": {
+                "const": "cancel_merge_when_ready",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Make `body` its description; refused if that is no longer `was`,\nthe one the client showed.",
+            "properties": {
+              "body": {
+                "type": "string"
+              },
+              "kind": {
+                "const": "describe",
+                "type": "string"
+              },
+              "was": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "body",
+              "was"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Add `add` to a detail and take `remove` out, each an option's `id`\n(`pull_request_options`). A milestone is one or none.",
+            "properties": {
+              "add": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "field": {
+                "$ref": "#/$defs/WireDetailField"
+              },
+              "kind": {
+                "const": "set_details",
+                "type": "string"
+              },
+              "remove": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "kind",
+              "field",
+              "add",
+              "remove"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Answer review thread `thread`. A blank one is refused.",
+            "properties": {
+              "body": {
+                "type": "string"
+              },
+              "kind": {
+                "const": "reply",
+                "type": "string"
+              },
+              "thread": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "thread",
+              "body"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Resolve review thread `thread`, or open it again.",
+            "properties": {
+              "kind": {
+                "const": "resolve",
+                "type": "string"
+              },
+              "resolved": {
+                "type": "boolean"
+              },
+              "thread": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "thread",
+              "resolved"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Comment on lines of its diff (`pull_request_changes`, as of\n`head_oid`): at once, or, with `in_review`, as part of the user's\nreview, started if there is none. At once is refused while one is.",
+            "properties": {
+              "body": {
+                "type": "string"
+              },
+              "head_oid": {
+                "type": "string"
+              },
+              "in_review": {
+                "type": "boolean"
+              },
+              "kind": {
+                "const": "comment_on_lines",
+                "type": "string"
+              },
+              "lines": {
+                "$ref": "#/$defs/WireLineRange"
+              }
+            },
+            "required": [
+              "kind",
+              "lines",
+              "body",
+              "head_oid",
+              "in_review"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Start a review with nothing in it yet.",
+            "properties": {
+              "head_oid": {
+                "type": "string"
+              },
+              "kind": {
+                "const": "start_review",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "head_oid"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Submit the user's review, or, with none started, one that says only\nthis.",
+            "properties": {
+              "body": {
+                "type": "string"
+              },
+              "event": {
+                "$ref": "#/$defs/WireReviewEvent"
+              },
+              "head_oid": {
+                "type": "string"
+              },
+              "kind": {
+                "const": "submit_review",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "event",
+              "body",
+              "head_oid"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Throw the user's unsubmitted review away, its comments too.",
+            "properties": {
+              "kind": {
+                "const": "discard_review",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Change a comment of the user's in a review thread.",
+            "properties": {
+              "body": {
+                "type": "string"
+              },
+              "comment": {
+                "type": "string"
+              },
+              "kind": {
+                "const": "edit_review_comment",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "comment",
+              "body"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "comment": {
+                "type": "string"
+              },
+              "kind": {
+                "const": "delete_review_comment",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "comment"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Mark a file it changes as viewed, or not.",
+            "properties": {
+              "kind": {
+                "const": "mark_viewed",
+                "type": "string"
+              },
+              "path": {
+                "type": "string"
+              },
+              "viewed": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "kind",
+              "path",
+              "viewed"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "WireReviewEvent": {
+        "description": "What a review says of the pull request.",
+        "enum": [
+          "approve",
+          "request_changes",
+          "comment"
+        ],
+        "type": "string"
       },
       "WireStartFrom": {
         "description": "What a thread's worktree starts from (`create_thread_in_worktree`'s\n`start`).",
@@ -1063,7 +1505,7 @@ expression: json_schema()
         "type": "object"
       },
       {
-        "description": "Check `gh` and `git` and read every thread's pull request again\nnow, for a client's refresh. Watching clients get the result as it\nchanges (first with `checking: true`). Nothing else replies.",
+        "description": "Check `gh` and `git` and read every thread's pull request again\nnow, for a client's refresh. Watching clients get the result as it\nchanges (first with `checking: true`). The pull requests this\nclient follows (`watch_pull_requests`) are read again too. Nothing\nelse replies.",
         "properties": {
           "type": {
             "const": "refresh_pull_requests",
@@ -1072,6 +1514,114 @@ expression: json_schema()
         },
         "required": [
           "type"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "Follow thread `thread_id`'s Pull requests panel: the pull requests\nopened from the branches it works on (`pull_requests`), and, with\n`number`, that pull request in full (`pull_request`). Read\nthrough the user's `gh` at once, then every minute while followed,\nand at once on `refresh_pull_requests`. One thread at a time:\nanother replaces it, and a new `number` (or none) with the same\nthread changes only the pull request followed; `null` stops. With\n`changes`, that pull request's diffs come too\n(`pull_request_changes`): at once, when its commits change, and on\n`refresh_pull_requests`.",
+        "properties": {
+          "changes": {
+            "type": "boolean"
+          },
+          "number": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "thread_id": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/ThreadId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "type": {
+            "const": "watch_pull_requests",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "Read what detail `field` of pull request `number` of `repository`,\nthread `thread_id`'s, can be set to. The reply is\n`pull_request_options`, or `rejected` or `failed` as\n`act_on_pull_request`'s.",
+        "properties": {
+          "field": {
+            "$ref": "#/$defs/WireDetailField"
+          },
+          "number": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "repository": {
+            "$ref": "#/$defs/WireGithubRepository"
+          },
+          "request_id": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "thread_id": {
+            "$ref": "#/$defs/ThreadId"
+          },
+          "type": {
+            "const": "read_pull_request_options",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "request_id",
+          "thread_id",
+          "repository",
+          "number",
+          "field"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "Do `action` to pull request `number` of `repository`, the one\nthread `thread_id`'s branches are pushed to, through the user's own\n`gh`.\nDone on GitHub at once and not logged (ADR 0023). The reply is\n`accepted` once GitHub has done it, `rejected` (a blank comment, a\nthread whose branches are not on GitHub, or by now go to another\nrepository) or `failed` (GitHub\nrefused, or `gh` could not ask it, in its own words); the pull\nrequests are read again either way. It goes on if the client goes\naway: one that lost its connection reads the pull request to see\nwhat became of it.",
+        "properties": {
+          "action": {
+            "$ref": "#/$defs/WirePullRequestAction"
+          },
+          "number": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "repository": {
+            "$ref": "#/$defs/WireGithubRepository"
+          },
+          "request_id": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "thread_id": {
+            "$ref": "#/$defs/ThreadId"
+          },
+          "type": {
+            "const": "act_on_pull_request",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "request_id",
+          "thread_id",
+          "repository",
+          "number",
+          "action"
         ],
         "type": "object"
       },
@@ -1593,6 +2143,254 @@ expression: json_schema()
         "minimum": 0,
         "type": "integer"
       },
+      "WireActivity": {
+        "description": "One item of a pull request's timeline. Each carries who and when, if\nGitHub says (`at_ms` in milliseconds since the Unix epoch).",
+        "oneOf": [
+          {
+            "properties": {
+              "at_ms": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "author": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "body": {
+                "description": "In GitHub's Markdown.",
+                "type": "string"
+              },
+              "kind": {
+                "const": "comment",
+                "type": "string"
+              },
+              "url": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "body",
+              "url"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "at_ms": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "author": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "body": {
+                "description": "In GitHub's Markdown; empty when it says nothing beyond its\nverdict.",
+                "type": "string"
+              },
+              "comments": {
+                "description": "How many inline comments it has.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "kind": {
+                "const": "review",
+                "type": "string"
+              },
+              "threads": {
+                "description": "The threads it started, by their ids.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "url": {
+                "type": "string"
+              },
+              "verdict": {
+                "$ref": "#/$defs/WireVerdict"
+              }
+            },
+            "required": [
+              "kind",
+              "verdict",
+              "body",
+              "comments",
+              "url"
+            ],
+            "type": "object"
+          },
+          {
+            "$ref": "#/$defs/WirePullRequestCommit",
+            "properties": {
+              "kind": {
+                "const": "commit",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "actor": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "at_ms": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "kind": {
+                "const": "review_requested",
+                "type": "string"
+              },
+              "reviewer": {
+                "description": "A login or a team's name.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "actor": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "at_ms": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "kind": {
+                "const": "ready_for_review",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "actor": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "at_ms": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "into": {
+                "description": "The branch it merged into.",
+                "type": "string"
+              },
+              "kind": {
+                "const": "merged",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "into"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "actor": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "at_ms": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "kind": {
+                "const": "closed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "actor": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "at_ms": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "kind": {
+                "const": "reopened",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "WireAlwaysAllow": {
         "description": "What \"always allow\" grants for a request, as the agent suggests it.",
         "oneOf": [
@@ -2002,6 +2800,55 @@ expression: json_schema()
           }
         ]
       },
+      "WireCheck": {
+        "description": "One check of the head commit: a check run or a commit status.",
+        "properties": {
+          "group": {
+            "description": "The workflow or app it belongs to, if known.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "state": {
+            "$ref": "#/$defs/WireCheckState"
+          },
+          "url": {
+            "description": "Where its details are.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "name",
+          "state"
+        ],
+        "type": "object"
+      },
+      "WireCheckState": {
+        "oneOf": [
+          {
+            "enum": [
+              "passed",
+              "failed",
+              "skipped",
+              "neutral",
+              "cancelled"
+            ],
+            "type": "string"
+          },
+          {
+            "const": "pending",
+            "description": "Queued, running or expected.",
+            "type": "string"
+          }
+        ]
+      },
       "WireChecks": {
         "description": "The head commit's checks and statuses, rolled up.",
         "enum": [
@@ -2078,6 +2925,130 @@ expression: json_schema()
               "name"
             ],
             "type": "object"
+          }
+        ]
+      },
+      "WireDetailOption": {
+        "properties": {
+          "chosen": {
+            "description": "It is set now.",
+            "type": "boolean"
+          },
+          "color": {
+            "description": "A label's colour: six hex digits, no `#`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "detail": {
+            "description": "A person's name, a label's description, an issue's number.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "description": "What `set_details` names.",
+            "type": "string"
+          },
+          "name": {
+            "description": "A login, a team's or label's name, a title.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "chosen"
+        ],
+        "type": "object"
+      },
+      "WireDetailOptions": {
+        "description": "What a detail of a pull request can be set to.",
+        "properties": {
+          "more": {
+            "description": "The repository has more than are listed.",
+            "type": "boolean"
+          },
+          "options": {
+            "description": "Those set now first.",
+            "items": {
+              "$ref": "#/$defs/WireDetailOption"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "options",
+          "more"
+        ],
+        "type": "object"
+      },
+      "WireDiffHunk": {
+        "description": "A run of changed lines and the lines around them.",
+        "properties": {
+          "context": {
+            "description": "What git says the lines are in (\"fn main() {\"); empty when it says\nnothing.",
+            "type": "string"
+          },
+          "lines": {
+            "items": {
+              "$ref": "#/$defs/WireDiffLine"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "context",
+          "lines"
+        ],
+        "type": "object"
+      },
+      "WireDiffLine": {
+        "properties": {
+          "kind": {
+            "$ref": "#/$defs/WireLineKind"
+          },
+          "new": {
+            "description": "Its number after the change; left out for one deleted.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "old": {
+            "description": "Its number before the change; left out for one added.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "text"
+        ],
+        "type": "object"
+      },
+      "WireDiffSide": {
+        "oneOf": [
+          {
+            "const": "old",
+            "description": "Before the change: a deleted line.",
+            "type": "string"
+          },
+          {
+            "const": "new",
+            "description": "After it.",
+            "type": "string"
           }
         ]
       },
@@ -2324,6 +3295,35 @@ expression: json_schema()
           "added",
           "lines_removed",
           "lines_added"
+        ],
+        "type": "object"
+      },
+      "WireFileDiff": {
+        "properties": {
+          "file": {
+            "$ref": "#/$defs/WireChangedFile"
+          },
+          "hunks": {
+            "items": {
+              "$ref": "#/$defs/WireDiffHunk"
+            },
+            "type": "array"
+          },
+          "missing": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WireNoDiff"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Why there are no hunks, when lines changed or may have."
+          }
+        },
+        "required": [
+          "file",
+          "hunks"
         ],
         "type": "object"
       },
@@ -2876,6 +3876,22 @@ expression: json_schema()
         ],
         "type": "object"
       },
+      "WireGithubRepository": {
+        "description": "A repository on GitHub.",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "owner": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "owner",
+          "name"
+        ],
+        "type": "object"
+      },
       "WireHistoryCommit": {
         "description": "One commit of the history.",
         "properties": {
@@ -2909,6 +3925,69 @@ expression: json_schema()
         ],
         "type": "object"
       },
+      "WireIssueRef": {
+        "properties": {
+          "number": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "title": {
+            "description": "Empty while GitHub has not linked it.",
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "number",
+          "title",
+          "url"
+        ],
+        "type": "object"
+      },
+      "WireLabel": {
+        "properties": {
+          "color": {
+            "description": "Its colour: six hex digits, no `#`.",
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "color"
+        ],
+        "type": "object"
+      },
+      "WireLineKind": {
+        "enum": [
+          "context",
+          "added",
+          "deleted"
+        ],
+        "type": "string"
+      },
+      "WireListedPullRequest": {
+        "description": "A pull request of the thread's.",
+        "properties": {
+          "checked_out": {
+            "description": "Its branch is the one checked out where the thread works.",
+            "type": "boolean"
+          },
+          "pull_request": {
+            "$ref": "#/$defs/WirePullRequestSummary"
+          }
+        },
+        "required": [
+          "checked_out",
+          "pull_request"
+        ],
+        "type": "object"
+      },
       "WireMachine": {
         "description": "The machine a daemon runs on and the user it runs as. Not an account:\nit names the daemon, for people.",
         "properties": {
@@ -2924,6 +4003,202 @@ expression: json_schema()
         "required": [
           "user",
           "host"
+        ],
+        "type": "object"
+      },
+      "WireMergeBlock": {
+        "description": "Why a pull request should not or cannot be merged now.",
+        "oneOf": [
+          {
+            "description": "The user may not write to its repository.",
+            "properties": {
+              "reason": {
+                "const": "not_permitted",
+                "type": "string"
+              }
+            },
+            "required": [
+              "reason"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "reason": {
+                "const": "draft",
+                "type": "string"
+              }
+            },
+            "required": [
+              "reason"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Pull request `number`, which it is based on, should merge first:\nmerged before it, this one goes into that one's branch. With\n`mergeable`, GitHub lets it all the same.",
+            "properties": {
+              "mergeable": {
+                "type": "boolean"
+              },
+              "number": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "reason": {
+                "const": "stacked_on",
+                "type": "string"
+              }
+            },
+            "required": [
+              "reason",
+              "number",
+              "mergeable"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "reason": {
+                "const": "conflicts",
+                "type": "string"
+              }
+            },
+            "required": [
+              "reason"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Its branch must be brought up to date with its base first.",
+            "properties": {
+              "reason": {
+                "const": "behind",
+                "type": "string"
+              }
+            },
+            "required": [
+              "reason"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Its repository's rules (reviews, checks) are not met.",
+            "properties": {
+              "reason": {
+                "const": "requirements",
+                "type": "string"
+              }
+            },
+            "required": [
+              "reason"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "GitHub has not worked it out yet; the daemon asks again soon.",
+            "properties": {
+              "reason": {
+                "const": "checking",
+                "type": "string"
+              }
+            },
+            "required": [
+              "reason"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "It is merged already.",
+            "properties": {
+              "reason": {
+                "const": "merged",
+                "type": "string"
+              }
+            },
+            "required": [
+              "reason"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "It is closed.",
+            "properties": {
+              "reason": {
+                "const": "closed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "reason"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "WireMergeMethod": {
+        "enum": [
+          "merge",
+          "squash",
+          "rebase"
+        ],
+        "type": "string"
+      },
+      "WireMergeWhenReady": {
+        "description": "Whether GitHub merges a pull request by itself once it can\n(auto-merge).",
+        "oneOf": [
+          {
+            "enum": [
+              "on",
+              "off"
+            ],
+            "type": "string"
+          },
+          {
+            "const": "not_allowed",
+            "description": "Its repository does not allow it.",
+            "type": "string"
+          },
+          {
+            "const": "unavailable",
+            "description": "There is nothing to wait for, or the user may not ask for it.",
+            "type": "string"
+          }
+        ]
+      },
+      "WireMerging": {
+        "description": "How a pull request may be merged.",
+        "properties": {
+          "blocked": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WireMergeBlock"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Why it cannot be merged now; left out when it can."
+          },
+          "head_oid": {
+            "description": "Its newest commit: what a merge names, so one pushed since the\nclient read it is not merged unseen.",
+            "type": "string"
+          },
+          "methods": {
+            "description": "The methods its repository allows, the user's own default first.",
+            "items": {
+              "$ref": "#/$defs/WireMergeMethod"
+            },
+            "type": "array"
+          },
+          "when_ready": {
+            "$ref": "#/$defs/WireMergeWhenReady"
+          }
+        },
+        "required": [
+          "head_oid",
+          "methods",
+          "when_ready"
         ],
         "type": "object"
       },
@@ -2981,6 +4256,21 @@ expression: json_schema()
           "label"
         ],
         "type": "object"
+      },
+      "WireNoDiff": {
+        "description": "Why a file's diff is not there.",
+        "oneOf": [
+          {
+            "const": "no_lines",
+            "description": "It is binary, or empty.",
+            "type": "string"
+          },
+          {
+            "const": "too_large",
+            "description": "It is too large; GitHub's page may show it.",
+            "type": "string"
+          }
+        ]
       },
       "WirePermissionMode": {
         "description": "A permission mode a thread is switched to from oneiric: the one an\naccepted plan leaves plan mode in, or accepting edits from \"always\nallow\".",
@@ -3215,6 +4505,411 @@ expression: json_schema()
         ],
         "type": "object"
       },
+      "WirePullRequestChanges": {
+        "description": "What a pull request changes, line by line, to a client that asks for it\n(`watch_pull_requests` with `changes`).",
+        "properties": {
+          "files": {
+            "description": "The first three hundred.",
+            "items": {
+              "$ref": "#/$defs/WireFileDiff"
+            },
+            "type": "array"
+          },
+          "head_oid": {
+            "description": "The commit it is as of, which a comment on its lines names.",
+            "type": "string"
+          },
+          "more": {
+            "description": "It may change more files than are listed.",
+            "type": "boolean"
+          },
+          "problem": {
+            "description": "The last read failed, and why, for people; the rest is as read\nbefore.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "viewed": {
+            "description": "Those of them the user has marked as viewed, by path, when there are\nmore than the pull request itself lists; for those it lists, its\nown `viewed` is newer.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "head_oid",
+          "files",
+          "more",
+          "viewed"
+        ],
+        "type": "object"
+      },
+      "WirePullRequestCommit": {
+        "description": "A commit of a pull request.",
+        "properties": {
+          "at_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "author": {
+            "description": "The author's login, else the name in the commit.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "headline": {
+            "type": "string"
+          },
+          "oid": {
+            "type": "string"
+          },
+          "short_oid": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "oid",
+          "short_oid",
+          "headline"
+        ],
+        "type": "object"
+      },
+      "WirePullRequestList": {
+        "description": "A thread's pull requests, as the panel lists them: those opened from\nthe branches it works on. For a thread with its own worktree these are\nall the branches checked out there so far; for one in its project's\nfolder, which other threads share, the branch checked out now.",
+        "properties": {
+          "problem": {
+            "description": "The last read failed, and why, for people; the list is as read at\n`read_at_ms`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "pull_requests": {
+            "description": "Newest first, open, merged and closed alike.",
+            "items": {
+              "$ref": "#/$defs/WireListedPullRequest"
+            },
+            "type": "array"
+          },
+          "read_at_ms": {
+            "description": "When they were last read, in milliseconds since the Unix epoch;\n`null` before they have been.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "repository": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WireGithubRepository"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The GitHub repository its branches are pushed to; left out when\nthey are not (no project, no git, no remote on github.com, a\ndetached head), and then the list is empty."
+          }
+        },
+        "required": [
+          "pull_requests"
+        ],
+        "type": "object"
+      },
+      "WirePullRequestOverview": {
+        "description": "A pull request in full.",
+        "properties": {
+          "activity": {
+            "description": "Its timeline, oldest first: the newest hundred items.",
+            "items": {
+              "$ref": "#/$defs/WireActivity"
+            },
+            "type": "array"
+          },
+          "additions": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "assignees": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "author": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "base_branch": {
+            "type": "string"
+          },
+          "body": {
+            "description": "Its description, in GitHub's Markdown.",
+            "type": "string"
+          },
+          "can_edit": {
+            "description": "The user may change its description and what it closes.",
+            "type": "boolean"
+          },
+          "can_triage": {
+            "description": "The user may change its people, labels and milestone.",
+            "type": "boolean"
+          },
+          "changed_files": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "check_runs": {
+            "items": {
+              "$ref": "#/$defs/WireCheck"
+            },
+            "type": "array"
+          },
+          "checks": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WireChecks"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Its head commit's checks, rolled up; left out with no checks."
+          },
+          "closing_issues": {
+            "description": "The issues it closes when it merges, those its description names\nbefore GitHub has linked them among them.",
+            "items": {
+              "$ref": "#/$defs/WireIssueRef"
+            },
+            "type": "array"
+          },
+          "closing_waits_for": {
+            "description": "The branch it must be based on before all of those are closed, when\nthat is not the one it is based on.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "comments": {
+            "description": "How many comments it has, its reviews' included, as GitHub counts\nthem.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "commit_log": {
+            "description": "Its commits, oldest first: the newest hundred.",
+            "items": {
+              "$ref": "#/$defs/WirePullRequestCommit"
+            },
+            "type": "array"
+          },
+          "commits": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "created_at_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "deletions": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "earlier_activity": {
+            "description": "Older timeline items were left out (GitHub's page shows them).",
+            "type": "boolean"
+          },
+          "files": {
+            "description": "The files it changes against its base: the first hundred.",
+            "items": {
+              "$ref": "#/$defs/WireChangedFile"
+            },
+            "type": "array"
+          },
+          "head_branch": {
+            "type": "string"
+          },
+          "labels": {
+            "items": {
+              "$ref": "#/$defs/WireLabel"
+            },
+            "type": "array"
+          },
+          "mergeable": {
+            "description": "Whether it merges into its base cleanly; left out while GitHub\nworks it out, and once it is merged or closed.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "merging": {
+            "$ref": "#/$defs/WireMerging"
+          },
+          "milestone": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "number": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "own": {
+            "description": "It is the user's own, which GitHub lets nobody approve themselves.",
+            "type": "boolean"
+          },
+          "pending_review": {
+            "description": "How many comments the user's review holds, while one is started and\nnot submitted; only they see it.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "repository": {
+            "$ref": "#/$defs/WireGithubRepository",
+            "description": "The repository it is in, which an action on it names."
+          },
+          "review": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WireReviewDecision"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "reviewers": {
+            "description": "Who reviewed it (each one's latest verdict), then who is asked to.",
+            "items": {
+              "$ref": "#/$defs/WireReviewer"
+            },
+            "type": "array"
+          },
+          "stack": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WirePullRequestStack"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The stack it sits in, while it is open and not alone."
+          },
+          "state": {
+            "$ref": "#/$defs/WirePullRequestState"
+          },
+          "threads": {
+            "description": "Its review threads: the first hundred, the user's own unsubmitted\nones too.",
+            "items": {
+              "$ref": "#/$defs/WireReviewThread"
+            },
+            "type": "array"
+          },
+          "title": {
+            "type": "string"
+          },
+          "unresolved_from": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "unresolved_threads": {
+            "description": "How many of those others see are not resolved, and the logins that\nstarted them, each once.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "url": {
+            "type": "string"
+          },
+          "viewed": {
+            "description": "Those of them the user has marked as viewed since they last\nchanged.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "repository",
+          "number",
+          "title",
+          "url",
+          "state",
+          "additions",
+          "deletions",
+          "changed_files",
+          "commits",
+          "comments",
+          "base_branch",
+          "head_branch",
+          "merging",
+          "can_edit",
+          "can_triage",
+          "own",
+          "threads",
+          "unresolved_threads",
+          "unresolved_from",
+          "reviewers",
+          "assignees",
+          "labels",
+          "closing_issues",
+          "body",
+          "check_runs",
+          "commit_log",
+          "files",
+          "viewed",
+          "activity",
+          "earlier_activity"
+        ],
+        "type": "object"
+      },
+      "WirePullRequestStack": {
+        "description": "Open pull requests, each merging into the branch of the one before.",
+        "properties": {
+          "base": {
+            "description": "The branch the lowest merges into.",
+            "type": "string"
+          },
+          "pull_requests": {
+            "description": "From the lowest up, the pull request the stack is for among them.",
+            "items": {
+              "$ref": "#/$defs/WireStackedPullRequest"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "base",
+          "pull_requests"
+        ],
+        "type": "object"
+      },
       "WirePullRequestState": {
         "oneOf": [
           {
@@ -3231,6 +4926,124 @@ expression: json_schema()
             "type": "string"
           }
         ]
+      },
+      "WirePullRequestSummary": {
+        "description": "A pull request as a list row shows it.",
+        "properties": {
+          "author": {
+            "description": "Its author's login; left out for a deleted account.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "base_branch": {
+            "type": "string"
+          },
+          "checks": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WireChecks"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "comments": {
+            "description": "How many comments its conversation has.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "created_at_ms": {
+            "description": "When it was opened, in milliseconds since the Unix epoch.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "failing_checks": {
+            "description": "How many of its head commit's checks failed.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "head_branch": {
+            "type": "string"
+          },
+          "number": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "review": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WireReviewDecision"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "state": {
+            "$ref": "#/$defs/WirePullRequestState"
+          },
+          "title": {
+            "type": "string"
+          },
+          "url": {
+            "description": "Its page on GitHub.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "number",
+          "title",
+          "url",
+          "state",
+          "failing_checks",
+          "comments",
+          "base_branch",
+          "head_branch"
+        ],
+        "type": "object"
+      },
+      "WirePullRequestView": {
+        "description": "One pull request as the panel shows it open.",
+        "properties": {
+          "problem": {
+            "description": "The last read failed (or found no such pull request), and why, for\npeople.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "pull_request": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WirePullRequestOverview"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "It, as last read; left out before it has been, or when GitHub has\nno pull request by that number."
+          },
+          "read_at_ms": {
+            "description": "When it was last read, in milliseconds since the Unix epoch;\n`null` before it has been.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
       },
       "WireQuestion": {
         "description": "A question the agent asks, with the options it offers; the user may\nalso answer in words of their own.",
@@ -3443,6 +5256,108 @@ expression: json_schema()
         ],
         "type": "string"
       },
+      "WireReviewThread": {
+        "description": "A thread a review started on lines of a file.",
+        "properties": {
+          "can_reply": {
+            "type": "boolean"
+          },
+          "can_resolve": {
+            "description": "The user may resolve it, or open it again.",
+            "type": "boolean"
+          },
+          "comments": {
+            "description": "Oldest first: the first thirty.",
+            "items": {
+              "$ref": "#/$defs/WireThreadComment"
+            },
+            "type": "array"
+          },
+          "excerpt": {
+            "description": "The lines it was started on, and some before them.",
+            "items": {
+              "$ref": "#/$defs/WireDiffLine"
+            },
+            "type": "array"
+          },
+          "id": {
+            "description": "What replying to it and resolving it name.",
+            "type": "string"
+          },
+          "line": {
+            "description": "The last line it is on, in the file now; left out once that line is\ngone.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "more_comments": {
+            "description": "How many comments were left out.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "on_file": {
+            "description": "It is about the whole file, so it has no line.",
+            "type": "boolean"
+          },
+          "path": {
+            "type": "string"
+          },
+          "resolved": {
+            "type": "boolean"
+          },
+          "resolved_by": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "side": {
+            "$ref": "#/$defs/WireDiffSide"
+          },
+          "start_line": {
+            "description": "The first, when it is on several.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "path",
+          "on_file",
+          "side",
+          "resolved",
+          "can_reply",
+          "can_resolve",
+          "excerpt",
+          "comments",
+          "more_comments"
+        ],
+        "type": "object"
+      },
+      "WireReviewer": {
+        "properties": {
+          "name": {
+            "description": "A login, or a team's name.",
+            "type": "string"
+          },
+          "verdict": {
+            "$ref": "#/$defs/WireVerdict"
+          }
+        },
+        "required": [
+          "name",
+          "verdict"
+        ],
+        "type": "object"
+      },
       "WireSetupFailure": {
         "description": "Why a worktree's setup script failed (the `git.setupScript` setting).",
         "properties": {
@@ -3651,6 +5566,23 @@ expression: json_schema()
             "type": "object"
           }
         ]
+      },
+      "WireStackedPullRequest": {
+        "properties": {
+          "number": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "number",
+          "title"
+        ],
+        "type": "object"
       },
       "WireStaging": {
         "description": "How much of a file's change is staged (in git's index), to be\ncommitted.",
@@ -4048,6 +5980,41 @@ expression: json_schema()
           "thread_id",
           "title",
           "created_at_ms"
+        ],
+        "type": "object"
+      },
+      "WireThreadComment": {
+        "description": "A comment in a review thread.",
+        "properties": {
+          "at_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "author": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "body": {
+            "description": "In GitHub's Markdown.",
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "pending": {
+            "description": "It is part of the user's review not yet submitted.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "body"
         ],
         "type": "object"
       },
@@ -4646,6 +6613,17 @@ expression: json_schema()
         ],
         "type": "object"
       },
+      "WireVerdict": {
+        "description": "A reviewer's latest verdict, or that one is asked for.",
+        "enum": [
+          "requested",
+          "approved",
+          "changes_requested",
+          "commented",
+          "dismissed"
+        ],
+        "type": "string"
+      },
       "WireVersion": {
         "description": "The program's version against the range the adapter was tested with.",
         "oneOf": [
@@ -4922,7 +6900,7 @@ expression: json_schema()
         "type": "object"
       },
       {
-        "description": "The command was committed (or the setting written). A\n`create_thread` names the thread it created, so the client that\nasked can open it.",
+        "description": "The command was committed (or the setting written, or the pull\nrequest acted on). A\n`create_thread` names the thread it created, so the client that\nasked can open it.",
         "properties": {
           "created_thread": {
             "anyOf": [
@@ -5223,6 +7201,104 @@ expression: json_schema()
         },
         "required": [
           "type"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "The pull requests of the thread a client follows with\n`watch_pull_requests`, as just read: they replace what it had.\nObserved, not logged, so it carries no `seq`.",
+        "properties": {
+          "list": {
+            "$ref": "#/$defs/WirePullRequestList"
+          },
+          "thread_id": {
+            "$ref": "#/$defs/ThreadId"
+          },
+          "type": {
+            "const": "pull_requests",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "thread_id",
+          "list"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "The pull request a client follows with `watch_pull_requests`, as\njust read: it replaces what it had.",
+        "properties": {
+          "number": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "thread_id": {
+            "$ref": "#/$defs/ThreadId"
+          },
+          "type": {
+            "const": "pull_request",
+            "type": "string"
+          },
+          "view": {
+            "$ref": "#/$defs/WirePullRequestView"
+          }
+        },
+        "required": [
+          "type",
+          "thread_id",
+          "number",
+          "view"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "What the pull request a client follows with `watch_pull_requests`\nand `changes` changes, as just read: it replaces what it had.",
+        "properties": {
+          "changes": {
+            "$ref": "#/$defs/WirePullRequestChanges"
+          },
+          "number": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "thread_id": {
+            "$ref": "#/$defs/ThreadId"
+          },
+          "type": {
+            "const": "pull_request_changes",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "thread_id",
+          "number",
+          "changes"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "The reply to `read_pull_request_options`.",
+        "properties": {
+          "options": {
+            "$ref": "#/$defs/WireDetailOptions"
+          },
+          "request_id": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": {
+            "const": "pull_request_options",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "request_id",
+          "options"
         ],
         "type": "object"
       },

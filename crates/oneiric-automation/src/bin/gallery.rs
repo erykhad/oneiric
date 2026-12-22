@@ -33,7 +33,12 @@
 //!             subagents-list, subagent-open, subagent-running, subagents-empty,
 //!             changes-list, changes-tree, changes-base, changes-clean, changes-not-a-repository, changes-many,
 //!             changes-git-running, changes-git-failed,
-//!             history-commits, history-empty, history-many
+//!             history-commits, history-empty, history-many,
+//!             pull-requests-list, pull-request-open, pull-request-ready,
+//!             pull-request-commits, pull-request-changes, pull-request-reviewing,
+//!             pull-request-editing, pull-request-replying, pull-request-merged,
+//!             pull-requests-not-on-github,
+//!             pull-requests-loading
 //! ```
 //!
 //! The `conversation-*` components are the selected thread's conversation
@@ -44,7 +49,9 @@
 //! draw it (`WorkspaceModel::fixture_subagents`); the `changes-*` ones its
 //! review pane's Changes tab over a git status
 //! (`WorkspaceModel::fixture_changes`); the `history-*` ones its History
-//! tab over the thread's commits (`WorkspaceModel::fixture_history`).
+//! tab over the thread's commits (`WorkspaceModel::fixture_history`); the
+//! `pull-request*` ones its Pull requests panel, as the Git & GitHub page's
+//! boards 5 and 6 draw it (`WorkspaceModel::fixture_pull_requests`).
 //!
 //! `tokens` is the theme's token sheet (`oneiric_ui::theme::preview`);
 //! `usage-meter` is the status bar's usage meter in every state, each
@@ -114,7 +121,11 @@ const COMPONENTS: &str = "workspace, workspace-empty, first-run, project-without
                           subagents-list, subagent-open, subagent-running, subagents-empty, \
                           changes-list, changes-tree, changes-base, changes-clean, changes-not-a-repository, changes-many, \
                           changes-git-running, changes-git-failed, \
-                          history-commits, history-empty, history-many";
+                          history-commits, history-empty, history-many, \
+                          pull-requests-list, pull-request-open, pull-request-ready, \
+                          pull-request-commits, pull-request-changes, pull-request-reviewing, \
+                          pull-request-editing, pull-request-replying, pull-request-merged, \
+                          pull-requests-not-on-github, pull-requests-loading";
 
 /// The Source Control section (its settings, git and GitHub as the daemon
 /// found them) in `component`'s state.
@@ -874,6 +885,7 @@ fn fixture(component: &str) -> Option<(WorkspaceModel, &'static str)> {
             .or_else(|| WorkspaceModel::fixture_changes(component))
             .or_else(|| WorkspaceModel::fixture_history(component))
             .or_else(|| WorkspaceModel::fixture_github(component))
+            .or_else(|| WorkspaceModel::fixture_pull_requests(component))
             .map(|model| (model, WorkspaceModel::fixture_typed(component))),
     }
 }
@@ -893,6 +905,8 @@ fn main() {
             "usage: gallery <component> [--out file.png]; components: {COMPONENTS}"
         ));
     };
+    let tall = name.starts_with("pull-request-");
+    let replying = name == "pull-request-replying";
     gpui_platform::application()
         .with_assets(oneiric_ui::assets::Assets)
         .run(move |cx: &mut App| {
@@ -902,6 +916,8 @@ fn main() {
             // As the app sets them, so the title bar shows its menus.
             cx.set_menus(oneiric_ui::views::app_menus());
             let window_size = match component {
+                // As tall as board 6, so all of a pull request shows.
+                Component::Workspace(..) if tall => size(px(1200.0), px(1326.0)),
                 Component::Workspace(..)
                 | Component::Renaming(..)
                 | Component::Deleting(..)
@@ -960,6 +976,11 @@ fn main() {
                                     view.set_message_text(composer_text, window, cx);
                                 } else {
                                     view.set_composer_text(composer_text, window, cx);
+                                }
+                                if replying {
+                                    // Its last block: where the answer is
+                                    // being written is below the fold.
+                                    view.scroll_pull_request_to(usize::MAX, cx);
                                 }
                                 view
                             });

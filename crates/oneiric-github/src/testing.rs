@@ -17,11 +17,12 @@ use crate::start::{IssueText, OpenPull};
 /// answers while the daemon runs, and counts the GraphQL queries it got.
 ///
 /// It answers `--version`, `auth status --json hosts` (signed in as its
-/// login, or with no account), `api graphql` (each branch's pull
-/// request from those it was given, in GitHub's own JSON, read from the
-/// query's variables as GitHub would), and `issue list`, `issue view` and
-/// `pr list` for the open issues and pull requests it was given (a
-/// search matches a title holding it, in any case).
+/// login, or with no account), `api graphql` (each branch's pull request
+/// from those it was given, in GitHub's own JSON, read from the query's
+/// variables as GitHub would), a pull request's files, and `issue list`,
+/// `issue view` and `pr list` for the open issues and pull requests it was
+/// given (a search matches a title holding it, in any case). Every other
+/// `pr` call, and every mutation, it keeps, doing nothing.
 #[derive(Debug, Clone)]
 pub struct FakeGh {
     state: Arc<Mutex<State>>,
@@ -34,12 +35,32 @@ struct State {
     /// By owner, name and branch.
     pulls: HashMap<(String, String, String), PullRequest>,
     queries: usize,
-    /// What a failing `api graphql` prints on stderr.
+    /// What a branch's panel query answers, by owner, name and branch.
+    branches: HashMap<(String, String, String), String>,
+    /// What a pull request's overview query answers, by owner, name and
+    /// number.
+    overviews: HashMap<(String, String, u64), String>,
+    /// The branches the last panel query asked about.
+    panel_branches: Vec<String>,
+    /// How many panel and overview queries it got, of `queries`.
+    panel_queries: usize,
+    overview_queries: usize,
+    /// What a pull request's options query answers, and the page of its
+    /// files.
+    options: Option<String>,
+    files: Option<String>,
+    /// How many times its files were read.
+    file_reads: usize,
+    /// Every other `pr` call and mutation, with what came on its standard
+    /// input.
+    actions: Vec<(Vec<String>, String)>,
+    /// What a failing `api graphql`, or `pr` but `pr list`, prints on
+    /// stderr.
     failing: Option<String>,
     /// Open issues and pull requests, by `owner/name`, newest first.
     issues: HashMap<String, Vec<IssueText>>,
     open_pulls: HashMap<String, Vec<OpenPull>>,
-    /// Every `issue` and `pr` call's arguments, in order.
+    /// Every `issue` and `pr list` call's arguments, in order.
     lists: Vec<Vec<String>>,
 }
 
@@ -58,6 +79,15 @@ impl FakeGh {
                 login: Some(login.to_owned()),
                 pulls: HashMap::new(),
                 queries: 0,
+                branches: HashMap::new(),
+                overviews: HashMap::new(),
+                panel_branches: Vec::new(),
+                panel_queries: 0,
+                overview_queries: 0,
+                options: None,
+                files: None,
+                file_reads: 0,
+                actions: Vec::new(),
                 failing: None,
                 issues: HashMap::new(),
                 open_pulls: HashMap::new(),
@@ -101,13 +131,64 @@ impl FakeGh {
         };
     }
 
+    /// From now on, the Pull requests panel's query for a thread whose
+    /// newest branch in `owner/name` is `branch` answers `json`, as GitHub's GraphQL API would (one of
+    /// [`recorded`]'s, say). A branch with no answer set gets one with no
+    /// pull requests.
+    pub fn set_branch_answer(&self, owner: &str, name: &str, branch: &str, json: &str) {
+        let key = (owner.to_owned(), name.to_owned(), branch.to_owned());
+        self.lock().branches.insert(key, json.to_owned());
+    }
+
+    /// From now on, the overview query for pull request `number` of
+    /// `owner/name` answers `json`. One with no answer set is not found.
+    pub fn set_overview_answer(&self, owner: &str, name: &str, number: u64, json: &str) {
+        let key = (owner.to_owned(), name.to_owned(), number);
+        self.lock().overviews.insert(key, json.to_owned());
+    }
+
+    /// How many of its queries were the Pull requests panel's (a branch's
+    /// pull requests) and how many a pull request's overview.
+    pub fn panel_queries(&self) -> (usize, usize) {
+        let state = self.lock();
+        (state.panel_queries, state.overview_queries)
+    }
+
+    /// The branches the Pull requests panel's last query asked about, in
+    /// order.
+    pub fn panel_branches(&self) -> Vec<String> {
+        self.lock().panel_branches.clone()
+    }
+
+    /// From now on, every pull request's options query answers `json`.
+    pub fn set_options_answer(&self, json: &str) {
+        self.lock().options = Some(json.to_owned());
+    }
+
+    /// From now on, every pull request's files are `json`, as the REST API
+    /// lists them; until then it has none.
+    pub fn set_files_answer(&self, json: &str) {
+        self.lock().files = Some(json.to_owned());
+    }
+
+    /// How many times a pull request's files were read.
+    pub fn file_reads(&self) -> usize {
+        self.lock().file_reads
+    }
+
+    /// Every `gh pr` call but `pr list`, and every mutation, it got, with
+    /// what came on its standard input.
+    pub fn actions(&self) -> Vec<(Vec<String>, String)> {
+        self.lock().actions.clone()
+    }
+
     /// From now on, sign in as `login`, or with no account.
     pub fn set_login(&self, login: Option<&str>) {
         self.lock().login = login.map(str::to_owned);
     }
 
-    /// From now on, every GraphQL query fails with `stderr`; `None` makes
-    /// them answer again.
+    /// From now on, every GraphQL query and `gh pr` call but `pr list`
+    /// fails with `stderr`; `None` makes them answer again.
     pub fn set_failing(&self, stderr: Option<&str>) {
         self.lock().failing = stderr.map(str::to_owned);
     }
@@ -132,7 +213,7 @@ impl FakeGh {
             .insert(0, pull);
     }
 
-    /// Every `issue` and `pr` call it got, its arguments in order.
+    /// Every `issue` and `pr list` call it got, its arguments in order.
     pub fn lists(&self) -> Vec<Vec<String>> {
         self.lock().lists.clone()
     }
@@ -142,7 +223,7 @@ impl FakeGh {
         self.lock().queries
     }
 
-    fn answer(&self, args: &[String]) -> Ran {
+    fn answer(&self, args: &[String], input: &str) -> Ran {
         let mut state = self.lock();
         match args.first().map(String::as_str) {
             Some("--version") => ran(
@@ -169,6 +250,25 @@ impl FakeGh {
                     state.login.is_some(),
                 )
             }
+            // A `gh pr` command that acts, or a mutation: its text is on the
+            // input.
+            _ if (args.first().is_some_and(|arg| arg == "pr")
+                && args.get(1).is_none_or(|arg| arg != "list"))
+                || args.iter().any(|arg| arg == "--input") =>
+            {
+                state.actions.push((args.to_vec(), input.to_owned()));
+                match &state.failing {
+                    Some(stderr) => ran("", stderr, false),
+                    None => ran("", "", true),
+                }
+            }
+            Some("api") if args.get(1).is_some_and(|arg| arg.starts_with("repos/")) => {
+                state.file_reads += 1;
+                match &state.failing {
+                    Some(stderr) => ran("", stderr, false),
+                    None => ran(state.files.as_deref().unwrap_or("[]"), "", true),
+                }
+            }
             Some("api") => {
                 state.queries += 1;
                 if let Some(stderr) = &state.failing {
@@ -180,6 +280,42 @@ impl FakeGh {
                         "To get started with GitHub CLI, please run:  gh auth login",
                         false,
                     );
+                }
+                let fields = fields(args);
+                if let (Some(owner), Some(name)) = (fields.get("o"), fields.get("n")) {
+                    let (owner, name) = ((*owner).to_owned(), (*name).to_owned());
+                    if let Some(branch) = fields.get("h0") {
+                        state.panel_queries += 1;
+                        state.panel_branches = (0..)
+                            .map_while(|i| fields.get(format!("h{i}").as_str()))
+                            .map(|branch| (*branch).to_owned())
+                            .collect();
+                        let key = (owner, name, (*branch).to_owned());
+                        let answer = state.branches.get(&key).cloned().unwrap_or_else(|| {
+                            r#"{"data":{"repository":{"defaultBranchRef":{"name":"main"},"h0":{"nodes":[]}}}}"#.to_owned()
+                        });
+                        return ran(&answer, "", true);
+                    }
+                    if fields.contains_key("pull") {
+                        let answer = state.options.as_deref().unwrap_or(NOTHING_OFFERED);
+                        return ran(answer, "", true);
+                    }
+                    if fields.contains_key("target") {
+                        return ran(NOTHING_OFFERED, "", true);
+                    }
+                    if let Some(number) = fields.get("number").and_then(|n| n.parse().ok()) {
+                        state.overview_queries += 1;
+                        return match state.overviews.get(&(owner, name, number)) {
+                            Some(answer) => ran(answer, "", true),
+                            None => ran(
+                                &format!(
+                                    r#"{{"data":{{"repository":{{"pullRequest":null}}}},"errors":[{{"type":"NOT_FOUND","message":"Could not resolve to a PullRequest with the number of {number}."}}]}}"#
+                                ),
+                                "gh: Could not resolve to a PullRequest",
+                                false,
+                            ),
+                        };
+                    }
                 }
                 ran(&graphql(&state.pulls, args).to_string(), "", true)
             }
@@ -198,6 +334,10 @@ impl FakeGh {
         }
     }
 }
+
+/// A pull request with nothing set, no review started and nothing offered.
+const NOTHING_OFFERED: &str =
+    r#"{"data":{"repository":{"pullRequest":{"id":"PR_1","body":"","pending":{"nodes":[]}}}}}"#;
 
 /// The value after `flag` in `args`.
 fn flag<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
@@ -292,11 +432,7 @@ fn graphql(
     pulls: &HashMap<(String, String, String), PullRequest>,
     args: &[String],
 ) -> serde_json::Value {
-    let fields: HashMap<&str, &str> = args
-        .windows(2)
-        .filter(|pair| pair[0] == "-f")
-        .filter_map(|pair| pair[1].split_once('='))
-        .collect();
+    let fields = fields(args);
     let mut data = BTreeMap::new();
     for r in 0.. {
         let (Some(owner), Some(name)) = (
@@ -321,6 +457,29 @@ fn graphql(
         data.insert(format!("r{r}"), serde_json::json!(repo));
     }
     serde_json::json!({ "data": data })
+}
+
+/// The query's variables, `-f` and `-F` alike, by name.
+fn fields(args: &[String]) -> HashMap<&str, &str> {
+    args.windows(2)
+        .filter(|pair| pair[0] == "-f" || pair[0] == "-F")
+        .filter_map(|pair| pair[1].split_once('='))
+        .filter(|(name, _)| *name != "query")
+        .collect()
+}
+
+/// Answers recorded from GitHub through gh 2.106.0 (2026-12-20), for
+/// [`FakeGh::set_branch_answer`] and [`FakeGh::set_overview_answer`].
+pub mod recorded {
+    /// The panel's query for branches `t3/pr-panel` and `t3/git-button` of
+    /// erykhad/oneiric: #75, open, and #68, merged.
+    pub const THREAD_PULL_REQUESTS: &str =
+        include_str!("../fixtures/graphql-thread-pull-requests.json");
+    /// The overview of erykhad/oneiric#75: open, passing checks, stacked
+    /// on #73.
+    pub const OVERVIEW_75: &str = include_str!("../fixtures/graphql-pull-request-stacked.json");
+    /// The overview of erykhad/oneiric#11: merged, reviewed.
+    pub const OVERVIEW_11: &str = include_str!("../fixtures/graphql-pull-request-reviewed.json");
 }
 
 /// `pull` as GitHub's GraphQL API sends it.
@@ -368,9 +527,9 @@ impl Gh for FakeGh {
         }
     }
 
-    fn run(&self, args: Vec<String>) -> Running {
+    fn run_with_input(&self, args: Vec<String>, input: String) -> Running {
         let answered = if self.lock().installed {
-            Ok(self.answer(&args))
+            Ok(self.answer(&args, &input))
         } else {
             Err(RunError::NotFound("gh was not found on PATH".into()))
         };
@@ -427,6 +586,32 @@ mod tests {
             check(&FakeGh::not_installed()).await,
             GhCheck::Missing { .. }
         ));
+    }
+
+    #[tokio::test]
+    async fn the_fake_answers_the_panels_queries_with_what_it_was_given() {
+        let gh = FakeGh::signed_in("erykhad");
+        let repo = Repo::new("erykhad", "oneiric");
+        gh.set_branch_answer(
+            "erykhad",
+            "oneiric",
+            "t3/pr-panel",
+            recorded::THREAD_PULL_REQUESTS,
+        );
+        gh.set_overview_answer("erykhad", "oneiric", 75, recorded::OVERVIEW_75);
+        for (branch, count) in [("t3/pr-panel", 2), ("other", 0)] {
+            let pulls = crate::thread_pull_requests(&gh, &repo, &[branch.into()], Some(branch))
+                .await
+                .unwrap();
+            assert_eq!(pulls.len(), count, "{branch}");
+        }
+        let overview = crate::pull_request_overview(&gh, &repo, 75).await.unwrap();
+        assert_eq!(overview.map(|pull| pull.number), Some(75));
+        assert_eq!(
+            crate::pull_request_overview(&gh, &repo, 9).await.unwrap(),
+            None
+        );
+        assert_eq!(gh.panel_queries(), (2, 2));
     }
 
     #[tokio::test]

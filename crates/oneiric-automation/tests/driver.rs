@@ -165,6 +165,7 @@ async fn a_fresh_frame_lists_what_was_painted(cx: &mut TestAppContext) {
             (selector::RIGHT_PANEL_FULL_SCREEN, Role::Button),
             (selector::RIGHT_PANEL_MORE, Role::Button),
             (selector::SUBAGENTS_TOGGLE, Role::Button),
+            (selector::PULL_REQUESTS_TOGGLE, Role::Button),
             (selector::RIGHT_PANEL_TOGGLE, Role::Button),
         ]
     );

@@ -27,7 +27,12 @@
 //! whether the user's `gh` is installed and signed in and every thread's
 //! pull request, at once and after every change ([`github`]: one query
 //! for every thread, every minute while anyone watches, and when a client
-//! asks; ADR 0020). The connection only translates frames; [`wire`] maps
+//! asks; ADR 0020). One that follows a thread's pull requests gets
+//! those of the branches it works on, and the one it opens in full, read
+//! for it alone ([`pull_requests`]: at once, every minute while it follows
+//! them, and when it refreshes), and can comment on one, merge it or close
+//! it (ADR 0023). The connection only translates
+//! frames; [`wire`] maps
 //! domain types to wire types.
 //!
 //! Effects run on [`DaemonExecutor`]: a thread's worktree through the
@@ -65,6 +70,7 @@ mod commit;
 mod git_actions;
 mod git_status;
 mod github;
+mod pull_requests;
 mod setup;
 mod start_from;
 #[cfg(feature = "test-support")]
@@ -303,6 +309,18 @@ struct Connection {
     github_feed: github::GithubFeed,
     /// GitHub as the daemon reads it, once the client asked for it.
     github: Option<watch::Receiver<github::GithubReport>>,
+    /// The pull requests the client follows (`watch_pull_requests`).
+    pull_requests: Option<pull_requests::Following>,
+    /// What the follower reads, to send on.
+    pull_requests_read: mpsc::UnboundedSender<pull_requests::Read>,
+    pull_requests_reads: mpsc::UnboundedReceiver<pull_requests::Read>,
+    /// Replies to what the client did to pull requests, each from a task
+    /// of its own that outlives the connection, and whether to read them
+    /// again for it.
+    pull_request_done: pull_requests::Done,
+    pull_request_dones: mpsc::UnboundedReceiver<(ServerMessage, bool)>,
+    /// Files being marked as viewed, or not, once any was: in order.
+    pull_request_marks: Option<mpsc::UnboundedSender<(u64, pull_requests::Act)>>,
     streaming_feed: StreamingFeed,
     /// The thread whose transcript the client follows, if any.
     transcript: Option<Following>,
@@ -377,6 +395,8 @@ struct FollowingSubagent {
 
 impl Connection {
     fn new(socket: WebSocket, shared: Shared) -> Self {
+        let (pull_requests_read, pull_requests_reads) = mpsc::unbounded_channel();
+        let (pull_request_done, pull_request_dones) = mpsc::unbounded_channel();
         Self {
             socket,
             engine: shared.engine,
@@ -390,6 +410,12 @@ impl Connection {
             providers: None,
             github_feed: shared.github,
             github: None,
+            pull_requests: None,
+            pull_requests_read,
+            pull_requests_reads,
+            pull_request_done,
+            pull_request_dones,
+            pull_request_marks: None,
             github_gh: shared.gh,
             streaming_feed: shared.streaming,
             transcript: None,
@@ -485,6 +511,25 @@ impl Connection {
                 }
                 Some(read) = self.git.finished.recv() => {
                     self.git_status_read(read).await?;
+                }
+                Some((reply, reread)) = self.pull_request_dones.recv() => {
+                    self.send(&reply).await?;
+                    // Done or refused, the client sees how it now stands.
+                    if reread {
+                        self.github_feed.refresh();
+                        if let Some(following) = &self.pull_requests {
+                            following.acted();
+                        }
+                    }
+                }
+                Some(read) = self.pull_requests_reads.recv() => {
+                    if self
+                        .pull_requests
+                        .as_ref()
+                        .is_some_and(|following| following.current(&read))
+                    {
+                        self.send(&read.message).await?;
+                    }
                 }
             }
         }
@@ -603,6 +648,80 @@ impl Connection {
             }
             Ok(ClientMessage::RefreshPullRequests) => {
                 self.github_feed.refresh();
+                if let Some(following) = &self.pull_requests {
+                    following.refresh();
+                }
+                Ok(())
+            }
+            Ok(ClientMessage::ActOnPullRequest {
+                request_id,
+                thread_id,
+                repository,
+                number,
+                action,
+            }) => {
+                let act = pull_requests::Act {
+                    thread_id: wire::thread_from_wire(thread_id),
+                    repository,
+                    number,
+                    action,
+                };
+                let (feed, engine) = (self.github_feed.clone(), self.engine.clone());
+                let done = self.pull_request_done.clone();
+                if act.is_mark() {
+                    let marks = self
+                        .pull_request_marks
+                        .get_or_insert_with(|| pull_requests::act_in_order(feed, engine, done));
+                    let _ = marks.send((request_id, act));
+                } else {
+                    pull_requests::act_apart(feed, engine, request_id, act, done);
+                }
+                Ok(())
+            }
+            Ok(ClientMessage::ReadPullRequestOptions {
+                request_id,
+                thread_id,
+                repository,
+                number,
+                field,
+            }) => {
+                let options = pull_requests::options(
+                    self.github_feed.clone(),
+                    self.engine.clone(),
+                    request_id,
+                    wire::thread_from_wire(thread_id),
+                    repository,
+                    number,
+                    field,
+                );
+                self.reads
+                    .spawn(pull_requests::always_replying(request_id, options));
+                Ok(())
+            }
+            Ok(ClientMessage::WatchPullRequests {
+                thread_id,
+                number,
+                changes,
+            }) => {
+                let open = pull_requests::Open::new(number, changes);
+                let thread_id = thread_id.map(wire::thread_from_wire);
+                match (&self.pull_requests, thread_id) {
+                    (_, None) => self.pull_requests = None,
+                    (Some(following), Some(thread_id)) if following.thread_id == thread_id => {
+                        following.open(open);
+                    }
+                    (_, Some(thread_id)) => {
+                        // The last follower stops before this one starts.
+                        self.pull_requests = None;
+                        self.pull_requests = Some(pull_requests::follow(
+                            self.github_feed.clone(),
+                            self.engine.clone(),
+                            thread_id,
+                            open,
+                            self.pull_requests_read.clone(),
+                        ));
+                    }
+                }
                 Ok(())
             }
             Ok(ClientMessage::WatchTranscript { thread_id }) => match thread_id {
