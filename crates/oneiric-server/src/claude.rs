@@ -270,6 +270,12 @@ impl Executor for ClaudeExecutor {
                 Box::pin(async { None })
             }
             Effect::StopTurn { thread_id, turn } => self.stop_turn(*thread_id, *turn),
+            // Nothing asks for it yet, and a process cannot be asked: the
+            // task runs on, and the turn is left alone.
+            Effect::StopTask { thread_id, task_id } => {
+                tracing::warn!(thread = %thread_id, %task_id, "stopping one task is not supported yet");
+                Box::pin(async { None })
+            }
             Effect::EndRun { thread_id } => self.end_run(*thread_id),
             // Not a turn: the daemon's executor runs it.
             Effect::CreateWorktree { .. }
