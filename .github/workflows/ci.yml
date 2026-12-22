@@ -27,11 +27,12 @@ jobs:
       - uses: EmbarkStudios/cargo-deny-action@v2
 
   shells:
-    # Terminals run each system's own shells; zsh and fish only here.
+    # Terminals run each system's own shells; zsh and fish only here. An
+    # Intel Mac: the processor makes no difference, and ARM ones run out.
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-26-intel]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
