@@ -366,8 +366,12 @@ anything until its plan is approved (see "Questions and plans" below):
 1. The adapter reports `RunEvent::ApprovalRequested` with what a person
    is shown: the tool (`display_name`), its subject (the input's
    `command`, `file_path`, `notebook_path`, `path`, `url`, `query` or
-   `pattern`, else the input as JSON) and Claude's `description`. The
-   `Run` keeps the request's input and does not answer.
+   `pattern`, else the input as JSON) and Claude's `description`, and,
+   when a subagent asks, which (`asked_by`: its type and task, or a
+   workflow's agent's label and the workflow's name; an id alone when
+   Claude has not said who that is). The `Run` keeps the request's input
+   and does not answer. A background subagent can ask after the turn's
+   first `result`; the turn still runs then, so nothing differs.
 2. The executor reports `RequestApproval`; `decide` commits
    `ApprovalRequested`, the request joins the turn's pending approvals,
    and the row says `status: needs_approval` and lists them in
@@ -534,12 +538,13 @@ conversation (`docs/adr/0011-transcripts.md`):
    `before`. `oneiric-server`'s `wire::transcript` is the one mapping:
    an interrupted turn says whether the user stopped it, and a failure's
    first line comes apart from the lines under it (`claude`'s stderr).
-6. A thread's tasks (its subagents and background commands) are folded
+6. A thread's tasks (its subagents, background commands and workflows) are folded
    per thread (`oneiric_core::ThreadTasks`): each with its state, worked
    out by the daemon (running; ended; or lost, shown as stopped, once its
    `claude` cannot be running: after a failed turn, one the daemon
    interrupted, or a restart), the tool call that started it, how many
-   tool calls its subagent made and its latest one. `decide` stamps a task's start and end with the time.
+   tool calls its subagent made and its latest one, and the model its
+   subagent's pieces name. `decide` stamps a task's start and end with the time.
    The engine indexes every thread's tasks with the projection, with the
    `seq` each started at (`EngineHandle::tasks`), and reads a subagent's
    conversation forwards from there (`EngineHandle::subagent`,

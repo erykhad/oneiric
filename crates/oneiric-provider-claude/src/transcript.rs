@@ -7,7 +7,7 @@
 //! Like the rest of the [`crate::run`] tracker it does no IO, so the
 //! recordings drive it line by line.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use serde_json::Value;
 
@@ -19,11 +19,17 @@ use crate::message::Message;
 /// between.
 pub const OUTPUT_LIMIT: usize = 16 * 1024;
 
+/// The model `claude` gives a message it wrote itself, not a model.
+const SYNTHETIC_MODEL: &str = "<synthetic>";
+
 /// A finished piece of a turn.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TranscriptPiece {
     /// The tool call (a subagent) it belongs to, if any.
     pub parent: Option<String>,
+    /// The model that wrote it, as `claude` names it, if it is a
+    /// subagent's own message (`task_started` does not say).
+    pub model: Option<String>,
     pub kind: PieceKind,
 }
 
@@ -47,7 +53,7 @@ pub enum PieceKind {
         task_id: String,
         tool_id: Option<String>,
         description: String,
-        agent: bool,
+        kind: TaskKind,
         background: bool,
         /// A subagent's type (`general-purpose`), if `claude` says.
         agent_type: Option<String>,
@@ -58,11 +64,24 @@ pub enum PieceKind {
         task_id: String,
         status: TaskOutcome,
         summary: Option<String>,
-        /// How many tokens a subagent used, if `claude` says.
+        /// How many tokens a subagent (or a workflow's agents) used, if
+        /// `claude` says; it does not for one that was stopped.
         tokens: Option<u64>,
         /// How long it ran, if `claude` says.
         duration_ms: Option<u64>,
     },
+}
+
+/// What a task is (`task_type`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TaskKind {
+    /// `local_agent`.
+    Subagent,
+    /// A command, or a kind of task `claude` has not shown yet.
+    Command,
+    /// `local_workflow`: a script that starts agents of its own, with its
+    /// `workflow_name`. Its agents have no task events or messages.
+    Workflow { name: Option<String> },
 }
 
 /// A tool call, in the words a person is shown.
@@ -143,8 +162,28 @@ pub(crate) struct Transcriber {
     cwd: Option<String>,
     /// The block streaming now, if any.
     streaming: Option<Streaming>,
-    /// The tasks whose start was reported, so only their ends are.
-    tasks: HashSet<String>,
+    /// The running tasks whose start was reported, by id, so only their
+    /// ends are.
+    tasks: HashMap<String, RunningTask>,
+    /// The tool calls subagents wait for, in order.
+    waiting: Vec<InnerCall>,
+    /// Calls reported stopped with their subagent: `claude` sends their
+    /// results after the task's end, which would be told twice.
+    stopped: HashSet<String>,
+}
+
+#[derive(Debug)]
+struct RunningTask {
+    /// The tool call that started it: its subagent's `parent`.
+    tool_id: Option<String>,
+    description: String,
+}
+
+/// A subagent's tool call.
+#[derive(Debug)]
+struct InnerCall {
+    id: String,
+    parent: String,
 }
 
 impl Transcriber {
@@ -159,7 +198,7 @@ impl Transcriber {
             }
             Message::Unknown(value) => match (value["type"].as_str(), value["subtype"].as_str()) {
                 (Some("stream_event"), _) => self.stream(value),
-                (Some("user"), _) => tool_results(value),
+                (Some("user"), _) => self.tool_results(value),
                 (Some("system"), Some("task_started")) => self.task_started(value),
                 (Some("system"), Some("task_notification")) => self.task_ended(value),
                 _ => Vec::new(),
@@ -230,6 +269,11 @@ impl Transcriber {
         if parent.is_none() {
             out.extend(self.stop_streaming());
         }
+        // What `claude` writes itself names no real model.
+        let model = parent
+            .as_ref()
+            .and_then(|_| text_of(&raw["message"]["model"]))
+            .filter(|model| model != SYNTHETIC_MODEL);
         let blocks = raw["message"]["content"].as_array().into_iter().flatten();
         for block in blocks {
             let kind = match block["type"].as_str() {
@@ -247,76 +291,152 @@ impl Transcriber {
                         .map(str::to_owned),
                 },
                 Some("tool_use") => match tool_use(block, self.cwd.as_deref()) {
-                    Some(call) => PieceKind::ToolCall(call),
+                    Some(call) => {
+                        if let Some(parent) = &parent {
+                            self.waiting.push(InnerCall {
+                                id: call.id.clone(),
+                                parent: parent.clone(),
+                            });
+                        }
+                        PieceKind::ToolCall(call)
+                    }
                     None => continue,
                 },
                 _ => continue,
             };
             out.push(Transcribed::Piece(TranscriptPiece {
                 parent: parent.clone(),
+                model: model.clone(),
                 kind,
             }));
         }
         out
     }
 
-    /// A subagent, or a command run in the background, started. A
-    /// command run in the foreground is a task too, but its tool call
-    /// already shows it.
+    /// A subagent, a workflow, or a command run in the background,
+    /// started. A command run in the foreground is a task too, but its
+    /// tool call already shows it. `claude` does not say whether a
+    /// workflow runs in the background; it does.
     fn task_started(&mut self, value: &Value) -> Vec<Transcribed> {
         let Some(task_id) = value["task_id"].as_str() else {
             return Vec::new();
         };
-        let agent = value["task_type"] == "local_agent";
-        let background = value["is_backgrounded"].as_bool().unwrap_or(false);
-        if !agent && !background {
+        let kind = match value["task_type"].as_str() {
+            Some("local_agent") => TaskKind::Subagent,
+            Some("local_workflow") => TaskKind::Workflow {
+                name: text_of(&value["workflow_name"]),
+            },
+            _ => TaskKind::Command,
+        };
+        let workflow = matches!(kind, TaskKind::Workflow { .. });
+        let background = value["is_backgrounded"].as_bool().unwrap_or(workflow);
+        if kind == TaskKind::Command && !background {
             return Vec::new();
         }
-        self.tasks.insert(task_id.to_owned());
+        // A workflow's is its script, which nobody was asked.
+        let prompt = text_of(&value["prompt"])
+            .filter(|_| !workflow)
+            .map(|prompt| shorten(&prompt));
+        let tool_id = value["tool_use_id"].as_str().map(str::to_owned);
+        let description = value["description"].as_str().unwrap_or_default().to_owned();
+        self.tasks.insert(
+            task_id.to_owned(),
+            RunningTask {
+                tool_id: tool_id.clone(),
+                description: description.clone(),
+            },
+        );
         vec![Transcribed::Piece(TranscriptPiece {
             parent: None,
+            model: None,
             kind: PieceKind::TaskStarted {
                 task_id: task_id.to_owned(),
-                tool_id: value["tool_use_id"].as_str().map(str::to_owned),
-                description: value["description"].as_str().unwrap_or_default().to_owned(),
-                agent,
+                tool_id,
+                description,
+                kind,
                 background,
                 agent_type: text_of(&value["subagent_type"]),
-                prompt: text_of(&value["prompt"]).map(|prompt| shorten(&prompt)),
+                prompt,
             },
         })]
     }
 
+    /// A task ended. One stopped takes the call its subagent was making
+    /// with it: that is reported first, so everything the subagent showed
+    /// comes before its end.
     fn task_ended(&mut self, value: &Value) -> Vec<Transcribed> {
         let Some(task_id) = value["task_id"].as_str() else {
             return Vec::new();
         };
-        if !self.tasks.remove(task_id) {
+        let Some(task) = self.tasks.remove(task_id) else {
             return Vec::new();
-        }
+        };
         let status = match value["status"].as_str() {
             Some("completed") => TaskOutcome::Completed,
             Some("stopped" | "killed") => TaskOutcome::Stopped,
             _ => TaskOutcome::Failed,
         };
-        vec![Transcribed::Piece(TranscriptPiece {
+        let (ended, waiting) = std::mem::take(&mut self.waiting)
+            .into_iter()
+            .partition::<Vec<_>, _>(|call| task.tool_id.as_ref() == Some(&call.parent));
+        self.waiting = waiting;
+        let mut out = Vec::new();
+        if status == TaskOutcome::Stopped {
+            for call in ended {
+                self.stopped.insert(call.id.clone());
+                out.push(Transcribed::Piece(TranscriptPiece {
+                    parent: Some(call.parent),
+                    model: None,
+                    kind: PieceKind::ToolResult {
+                        id: call.id,
+                        status: ToolOutcome::Stopped,
+                        output: None,
+                    },
+                }));
+            }
+        }
+        // A stopped task's only repeats what it was started to do: it
+        // reported nothing.
+        let summary = text_of(&value["summary"])
+            .filter(|summary| status != TaskOutcome::Stopped || summary != task.description.trim());
+        out.push(Transcribed::Piece(TranscriptPiece {
             parent: None,
+            model: None,
             kind: PieceKind::TaskEnded {
                 task_id: task_id.to_owned(),
                 status,
-                summary: text_of(&value["summary"]),
+                summary,
                 tokens: value["usage"]["total_tokens"].as_u64(),
                 // A subagent's is in its usage, a command's beside it.
                 duration_ms: value["usage"]["duration_ms"]
                     .as_u64()
                     .or_else(|| value["duration_ms"].as_u64()),
             },
-        })]
+        }));
+        out
+    }
+
+    /// The tool results in a `user` message, but for those already told
+    /// with their stopped subagent.
+    fn tool_results(&mut self, value: &Value) -> Vec<Transcribed> {
+        let mut results = tool_results(value);
+        results.retain(|result| {
+            let Transcribed::Piece(TranscriptPiece {
+                kind: PieceKind::ToolResult { id, .. },
+                ..
+            }) = result
+            else {
+                return true;
+            };
+            self.waiting.retain(|call| call.id != *id);
+            !self.stopped.remove(id)
+        });
+        results
     }
 }
 
 /// A string field's text, if it has any.
-fn text_of(value: &Value) -> Option<String> {
+pub(crate) fn text_of(value: &Value) -> Option<String> {
     value
         .as_str()
         .map(str::trim)
@@ -343,12 +463,13 @@ fn tool_results(value: &Value) -> Vec<Transcribed> {
                 Some(meta) if meta["permission_decision"]["decision"] == "reject" => {
                     ToolOutcome::Denied
                 }
-                Some(meta) if meta["non_execution_kind"] == "user-rejected" => ToolOutcome::Stopped,
+                Some(meta) if was_stopped(meta) => ToolOutcome::Stopped,
                 _ if block["is_error"].as_bool() == Some(true) => ToolOutcome::Failed,
                 _ => ToolOutcome::Succeeded,
             };
             Some(Transcribed::Piece(TranscriptPiece {
                 parent: parent.clone(),
+                model: None,
                 kind: PieceKind::ToolResult {
                     id: id.to_owned(),
                     status,
@@ -357,6 +478,18 @@ fn tool_results(value: &Value) -> Vec<Transcribed> {
             }))
         })
         .collect()
+}
+
+/// Whether a tool call's result says it was stopped: by an interrupt
+/// (`non_execution_kind` `user-rejected`), with the subagent that made it
+/// (`stop_kind`), or, for the Agent call the turn waited for, with its
+/// subagent (`interrupted`).
+fn was_stopped(meta: &Value) -> bool {
+    meta["stop_kind"] == "user-rejected"
+        || matches!(
+            meta["non_execution_kind"].as_str(),
+            Some("user-rejected" | "interrupted")
+        )
 }
 
 /// A tool result's text: a string, or its text blocks joined.
@@ -528,6 +661,7 @@ mod tests {
             pieces(&all),
             [&TranscriptPiece {
                 parent: None,
+                model: None,
                 kind: PieceKind::Text {
                     text: "hello".into()
                 }
@@ -603,7 +737,7 @@ mod tests {
             .find_map(|p| match &p.kind {
                 PieceKind::TaskStarted {
                     description,
-                    agent,
+                    kind,
                     background,
                     tool_id,
                     agent_type,
@@ -611,7 +745,7 @@ mod tests {
                     ..
                 } => Some((
                     description.clone(),
-                    *agent,
+                    kind.clone(),
                     *background,
                     tool_id.clone(),
                     agent_type.clone(),
@@ -626,7 +760,7 @@ mod tests {
             started,
             (
                 "Count project files".into(),
-                true,
+                TaskKind::Subagent,
                 true,
                 Some("toolu_000000000000000000000002".into()),
                 Some("general-purpose".into()),
@@ -666,7 +800,7 @@ mod tests {
                 task_id: "b4k2x9q7m".into(),
                 tool_id: Some("toolu_000000000000000000000002".into()),
                 description: "Sleep, then say done".into(),
-                agent: false,
+                kind: TaskKind::Command,
                 background: true,
                 agent_type: None,
                 prompt: None,
@@ -680,6 +814,130 @@ mod tests {
                 ..
             }
         )));
+    }
+
+    /// A workflow is a background task of its own kind, though `claude`
+    /// does not say it is in the background; nothing of its agents shows.
+    #[test]
+    fn a_workflow_starts_and_ends_with_its_name_and_how_long_it_ran() {
+        let all = transcribe("2.1.352", "workflow");
+        let tasks: Vec<_> = pieces(&all)
+            .into_iter()
+            .filter(|p| {
+                matches!(
+                    p.kind,
+                    PieceKind::TaskStarted { .. } | PieceKind::TaskEnded { .. }
+                )
+            })
+            .cloned()
+            .collect();
+        let task = |kind| TranscriptPiece {
+            parent: None,
+            model: None,
+            kind,
+        };
+        let what =
+            "Run two agents in parallel: one replies red, one writes hello.txt and replies blue";
+        assert_eq!(
+            tasks,
+            [
+                task(PieceKind::TaskStarted {
+                    task_id: "walqouuso".into(),
+                    tool_id: Some("toolu_000000000000000000000005".into()),
+                    description: what.into(),
+                    kind: TaskKind::Workflow {
+                        name: Some("red-blue".into())
+                    },
+                    background: true,
+                    agent_type: None,
+                    prompt: None,
+                }),
+                task(PieceKind::TaskEnded {
+                    task_id: "walqouuso".into(),
+                    status: TaskOutcome::Completed,
+                    summary: Some(format!("Dynamic workflow \"{what}\" completed")),
+                    tokens: Some(24_078),
+                    duration_ms: Some(3_074),
+                }),
+            ]
+        );
+        assert!(pieces(&all).iter().all(|p| p.parent.is_none()));
+    }
+
+    /// A subagent's own messages name its model; its tools' results and
+    /// the thread's own messages do not.
+    #[test]
+    fn a_subagents_pieces_name_its_model() {
+        let all = transcribe("2.1.352", "subagent-background");
+        for piece in pieces(&all) {
+            let written = !matches!(piece.kind, PieceKind::ToolResult { .. });
+            let model = (piece.parent.is_some() && written).then_some("claude-haiku-5-5");
+            assert_eq!(piece.model.as_deref(), model, "{piece:?}");
+        }
+        assert!(pieces(&all).iter().any(|p| p.model.is_some()));
+        // One `claude` wrote itself is no model's.
+        let line = r#"{"type":"assistant","parent_tool_use_id":"t1","message":{
+            "model":"<synthetic>","content":[{"type":"text","text":"No response"}]}}"#;
+        let said = Transcriber::default().observe(&message::decode(line));
+        assert_eq!(pieces(&said)[0].model, None);
+    }
+
+    /// Each kind of task that can be stopped alone ends stopped, once, and
+    /// so does the tool call it was in the middle of.
+    #[test]
+    fn a_task_stopped_alone_ends_stopped_with_the_call_it_was_making() {
+        for (name, task, duration_ms, stopped_calls) in [
+            ("stop-subagent", "00000000000000002", None, 1),
+            ("stop-subagent-idle", "00000000000000002", None, 1),
+            // Its own command, and the Agent call the turn waited for.
+            ("stop-subagent-foreground", "00000000000000002", None, 2),
+            ("stop-subagent-asking", "00000000000000002", None, 1),
+            ("stop-background-command", "by1css0cc", Some(641), 0),
+        ] {
+            let all = transcribe("2.1.352", name);
+            let pieces = pieces(&all);
+            let ends: Vec<_> = pieces
+                .iter()
+                .filter_map(|p| match &p.kind {
+                    PieceKind::TaskEnded {
+                        task_id,
+                        status,
+                        summary,
+                        tokens,
+                        duration_ms,
+                    } => Some((
+                        task_id.as_str(),
+                        *status,
+                        summary.as_deref(),
+                        *tokens,
+                        *duration_ms,
+                    )),
+                    _ => None,
+                })
+                .collect();
+            // `claude`'s summary of it is only its description.
+            assert_eq!(
+                ends,
+                [(task, TaskOutcome::Stopped, None, None, duration_ms)],
+                "{name}"
+            );
+            let calls: Vec<_> = pieces
+                .iter()
+                .filter_map(|p| match &p.kind {
+                    PieceKind::ToolResult { status, .. } => Some(*status),
+                    _ => None,
+                })
+                .collect();
+            let stopped = calls.iter().filter(|s| **s == ToolOutcome::Stopped).count();
+            assert_eq!(stopped, stopped_calls, "{name}: {calls:?}");
+            assert!(!calls.contains(&ToolOutcome::Failed), "{name}: {calls:?}");
+            // Nothing of its subagent comes after its end.
+            let end = pieces
+                .iter()
+                .position(|p| matches!(p.kind, PieceKind::TaskEnded { .. }));
+            let last = pieces.iter().rposition(|p| p.parent.is_some());
+            assert!(last < end, "{name}: {pieces:?}");
+        }
     }
 
     #[test]

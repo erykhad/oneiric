@@ -410,6 +410,7 @@ async fn a_subagent_is_listed_with_how_it_went_and_opens_to_its_own_conversation
     assert_eq!(task.kind, WireTaskKind::Subagent);
     assert_eq!(task.description, "Count project files");
     assert_eq!(task.agent_type.as_deref(), Some("general-purpose"));
+    assert_eq!(task.model.as_deref(), Some("claude-haiku-5-5"));
     assert_eq!(task.status, Some(WireTaskStatus::Completed));
     assert_eq!(
         (task.tool_uses, task.tokens, task.duration_ms),
@@ -469,6 +470,74 @@ async fn a_background_command_is_listed_with_its_status_only() {
         calls_of_kind(&turns[0], WireToolKind::Command),
         [task.tool_call.clone().unwrap()]
     );
+    let (_, entries) = watch_subagent(&mut client, id, &task.task_id).await;
+    assert!(entries.is_empty());
+}
+
+/// A workflow is a task of its own kind: its name, how it went and how
+/// long it ran. Its agents are no tasks, and it has no conversation.
+#[tokio::test]
+async fn a_workflow_is_listed_with_its_name_and_how_it_went() {
+    let claude = FakeClaude::playing([Recorded::new(VERSION, "workflow", 0)]);
+    let daemon = TestDaemon::start_on_disk_with_claude(claude).await;
+    let mut client = connect(&daemon).await;
+    let id = create_thread(&mut client).await;
+    let (_, tasks) = watch_tasks(&mut client, id).await;
+    assert!(tasks.is_empty());
+    let command = WireCommand::SendMessage {
+        thread_id: id,
+        text: "run a workflow of two agents".into(),
+    };
+    client.send_command(command, ()).await.unwrap();
+    // It asks to start, then one of its agents asks to write.
+    let mut changes = Vec::new();
+    let mut answered = Vec::new();
+    let wait = async {
+        loop {
+            match client.next_message().await.unwrap() {
+                Incoming::Message(ServerMessage::ThreadUpserted { thread, .. }) => {
+                    for approval in thread.approvals {
+                        if !answered.contains(&approval.request_id) {
+                            answered.push(approval.request_id.clone());
+                            let allow = WireCommand::ResolveApproval {
+                                thread_id: id,
+                                request_id: approval.request_id,
+                                decision: WireApprovalDecision::Allow,
+                            };
+                            client.send_command(allow, ()).await.unwrap();
+                        }
+                    }
+                    if answered.len() == 2 && thread.status == WireThreadStatus::Idle {
+                        return;
+                    }
+                }
+                Incoming::Message(ServerMessage::TaskChanged { task, .. }) => changes.push(task),
+                _ => {}
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), wait)
+        .await
+        .unwrap_or_else(|_| panic!("the workflow's turn never ended"));
+
+    let states: Vec<_> = changes.iter().map(|task| task.status).collect();
+    assert_eq!(states, [None, Some(WireTaskStatus::Completed)]);
+    let (_, tasks) = watch_tasks(&mut client, id).await;
+    let [task] = &tasks[..] else {
+        panic!("{tasks:?}")
+    };
+    assert_eq!(
+        (task.kind, task.workflow_name.as_deref(), task.background),
+        (WireTaskKind::Workflow, Some("red-blue"), true)
+    );
+    assert_eq!(task.duration_ms, Some(3_074));
+    assert_eq!((task.tool_uses, task.model.as_deref()), (0, None));
+    assert!(items(&daemon.events()).iter().any(|item| matches!(
+        &item.kind,
+        ItemKind::TaskEnded(ended) if ended.summary.as_deref().is_some_and(
+            |summary| summary.starts_with("Dynamic workflow") && summary.ends_with("completed")
+        )
+    )));
     let (_, entries) = watch_subagent(&mut client, id, &task.task_id).await;
     assert!(entries.is_empty());
 }

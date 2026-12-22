@@ -41,6 +41,7 @@ use std::pin::Pin;
 
 use serde_json::{Map, Value, json};
 
+use crate::asker::{Asker, Askers};
 use crate::binary::{Claude, FindError};
 use crate::config::{ConfigFeed, PermissionMode};
 use crate::message::{Message, SessionState};
@@ -227,6 +228,8 @@ pub struct ToolApproval {
     pub description: Option<String>,
     /// The tool call it asks about (`tool_use_id`), if `claude` says.
     pub tool_call: Option<String>,
+    /// The subagent that asks; `None` when the thread's own agent does.
+    pub asked_by: Option<Asker>,
     /// What kind of answer it wants.
     pub kind: AskKind,
     /// What [`ApprovalAnswer::AllowAlways`] grants, if Claude suggests a
@@ -374,6 +377,8 @@ pub(crate) struct Tracker {
     /// The requests waiting for an answer: each one's input, sent back
     /// when it is allowed, and whether it holds questions.
     pending: HashMap<String, Held>,
+    /// The subagents named so far, to say which one asks.
+    askers: Askers,
 }
 
 /// A request held until the user answers it.
@@ -412,6 +417,7 @@ impl Tracker {
     pub(crate) fn observe(&mut self, message: &Message) -> (Vec<RunEvent>, Vec<Reply>) {
         let mut events = Vec::new();
         let mut replies = Vec::new();
+        self.askers.observe(message);
         if let Some(session_id) = session_of(message)
             && self.session_id.as_deref() != Some(session_id)
         {
@@ -537,6 +543,7 @@ impl Tracker {
                                     .filter(|d| !d.is_empty())
                                     .map(str::to_owned),
                                 tool_call: asked["tool_use_id"].as_str().map(str::to_owned),
+                                asked_by: self.askers.asker(asked),
                                 kind,
                                 always,
                             }));
@@ -1361,6 +1368,7 @@ mod tests {
                 subject: "<project>\\hello.txt".into(),
                 description: Some("hello.txt".into()),
                 tool_call: Some("toolu_000000000000000000000002".into()),
+                asked_by: None,
                 kind: AskKind::Tool,
                 always: Some(AlwaysAllow::AcceptEdits),
             }))
@@ -1946,6 +1954,31 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    /// It asks with the turn's `result` in and no idle since: the turn
+    /// still runs, so the request is held for an answer.
+    #[test]
+    fn a_background_subagent_that_asks_after_the_result_asks_during_the_turn() {
+        let messages = outs(VERSION, "subagent-approval-background", 0);
+        let (asking, rest) = split_at_approval(&messages);
+        assert!(asking.iter().any(|m| matches!(m, Message::Result(_))));
+        let mut tracker = Tracker::default();
+        let (events, replies) = track(&mut tracker, asking);
+        assert_eq!(replies, []);
+        let Some(RunEvent::ApprovalRequested(approval)) = events.last() else {
+            panic!("no approval in {events:?}");
+        };
+        assert_eq!(
+            approval.asked_by.as_ref().map(|asker| &asker.agent_id[..]),
+            Some("00000000000000002")
+        );
+        assert!(tracker.in_turn());
+        assert!(ended(&events).is_empty());
+        let request_id = approval.request_id.clone();
+        assert!(tracker.answer(&request_id, ApprovalAnswer::Allow).is_some());
+        let (events, _) = track(&mut tracker, rest);
+        assert_eq!(ended(&events).len(), 1);
     }
 
     #[test]
