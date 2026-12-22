@@ -264,6 +264,17 @@ repeats it. After a restart a review that was cut off offers Retry, which
 reports; one that had reported is done, and its parent's turn, if no
 `claude` had it yet, offers Retry with the findings.
 
+In the desktop (`view_model::reviews`, `view_model::workspace`'s `reviews`,
+`views::reviews`) the Changes header's Review sends `start_review` with the
+source the header shows; its label is dimmed, and its tooltip says why, while
+the daemon would refuse it or has not replied yet. Once it has started, the
+subagents pane shows it. Reviews are not in the sidebar's list
+(`sidebar::listed`): their parent's row stands for them, and says "Review
+needs approval" or "Review needs answer" when one does. In a review's thread a
+chevron before the title leads back (`WorkspaceModel::back_to_parent`), the
+Changes tab stages nothing and has no git foot, and the brief is a folded
+line (`Row::Brief`). In the parent, findings are `Row::Findings`.
+
 ## Turns
 
 A thread runs turns on its provider, Claude, one at a time (ADR 0008):
@@ -661,7 +672,8 @@ Whatever selects a thread, `AppView` (observing the workspace) has the
 connection thread follow its transcript (`watch_transcript`, sent again
 after every reconnect); the pages and changes that come back go to
 `view_model::transcript::TranscriptModel`, which keeps them in order and
-lays them out as rows: the user's message, the agent's header (how long
+lays them out as rows: the user's message (or, by its `origin`, what a
+review was asked or what one found), the agent's header (how long
 the turn took, or "Working · 24s", "Needs approval", "Waiting for limit ·
 2h 14m" while it runs), its text (Markdown), thoughts ("Thought for 8s";
 one with text opens), tool rows (an icon for how the call went, a verb
@@ -699,7 +711,7 @@ while it is not archived, so they can be set before a limit hits.
 The right pane shows one panel at a time, as Zed's dock does
 (`RightPanel`): the changes (Changes and History) or the subagents, each
 with a button at the status bar's end that shows it, or hides the pane
-while it shows it; the subagents' says how many run. The Changes tab
+while it shows it; the subagents' says how many run, reviews too. The Changes tab
 (`view_model::changes::ChangesModel`, `views::changes`) shows the selected
 thread's `git_status` as Zed's git panel does: a header with Zed's mode
 menu ("Uncommitted", or a branch's, a commit's or a turn's changes read
@@ -715,11 +727,19 @@ clean, and a line saying why when there is no repository. The subagents pane
 (`view_model::subagents::SubagentsModel`, `views::subagents`) lists the
 selected thread's tasks as the daemon sends them with its transcript:
 running first, in the order they started (a subagent with its type, what
-it is doing and how long it has run; a background command with how long),
+it is doing and how long it has run; a background command with how long; a
+workflow with its name), then its running reviews (how each stands, what it
+reads),
 then the finished ones, the latest first (how each ended, its tool uses or
 "background", how long it took, or the day it ended if that is an earlier
-one: "Yesterday"). A subagent's row opens it: a back
-chevron and its title, a line saying how it went (status, type, time,
+one: "Yesterday"), its other reviews among them by when they started. A
+review's row opens its thread in the centre. A running task's row has a Stop
+button (`stop_task`), shown while the row is pointed at or the button has
+focus, which Tab gives it; so has an opened subagent's header. A task being
+stopped says "Stopping…" until it has ended, or for 10 s
+(`WorkspaceModel::submit_stop_task`, `stop_task_over`), as nothing says that
+Claude refused. A subagent's row opens it: a back
+chevron and its title, a line saying how it went (status, type, model, time,
 tool uses, tokens), then what Claude asked it and its conversation, laid
 out by the same rows as the thread's in a second `list`, ending
 "Reported to Claude · 14:22" once it completed. The conversation's row of
@@ -742,7 +762,8 @@ thread runs a turn the composer's placeholder says so ("Queue a message —
 it's sent when Claude finishes…"). The thread's queue (`QueueList`) is
 listed at the top of the composer's box: a title as Zed's ("2 Queued
 Messages", "· Paused" while it waits), Clear all, and per message Edit
-(as Zed's: it leaves the queue and its text goes into the composer), Send
+(as Zed's: it leaves the queue and its text goes into the composer; not on
+a review's findings, which lead with the review's name), Send
 now and Remove, or "Sending…" once it is on its way. Enter with nothing
 typed sends the queue's first now, as Zed's empty editor fast-tracks it. The draft's
 composer still creates threads (its text is a title). What a thread is
@@ -764,7 +785,10 @@ approval", then what the agent says it does, Deny, the button that allows
 it always when the agent offers that ("Always allow `pnpm add`", with
 Claude's rule in code type, or "Allow all edits"; its tooltip says what
 it does and where Claude keeps the rule), and Allow) sits over the
-composer;
+composer; one a subagent asks for starts with a line that says which
+(`view_model::asker`, `components::Asker`: "Explore subagent · Audit
+routes/reports", "blue · red-blue workflow", or "A subagent") and opens it
+in the subagents pane if it is one of the thread's tasks;
 `WorkspaceModel::approvals` words them from the row's `approvals` and
 `submit_approval` sends `resolve_approval`. A card's buttons wait while
 its answer is on its way, and the card goes when the row no longer lists

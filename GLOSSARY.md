@@ -12,7 +12,8 @@
 - **Review**: a child thread that reads what its parent changed (a change
   source) with a fresh context, in the parent's folder and permission mode,
   and reports once. Told not to edit, not kept from it. Running, reported,
-  failed, stopped or usage-limited.
+  failed, stopped or usage-limited. The desktop lists it in its parent's
+  subagents pane, not in the sidebar.
 - **Findings**: the reply of a review's first turn that completes with one,
   put on its parent by the commit that ends that turn: as its next turn, or
   in its queue.
@@ -56,7 +57,8 @@
   a workflow, or a command run in the background. A background task can end
   after its turn, and the provider may go on with what it found in a turn
   of its own. One can be stopped alone (`Effect::StopTask`): it ends once
-  the provider says so, and the turn goes on. The daemon works out how each stands: running, ended (completed,
+  the provider says so (until then the desktop says **stopping**), and the
+  turn goes on. The daemon works out how each stands: running, ended (completed,
   stopped, failed), or **lost** when its provider process cannot be
   running any more (shown as stopped).
 - **Subagent**: an agent the thread's agent starts to do part of a turn
@@ -71,8 +73,8 @@
   `run_in_background`), which shows only its status.
 - **Subagents pane**: the desktop's right pane while its status bar button
   shows it, or a subagent's row in the conversation opens it there: the
-  selected thread's tasks, running first, and a subagent opened to its
-  conversation.
+  selected thread's tasks and reviews, running first, and a subagent opened
+  to its conversation.
 - **Origin (message's)**: who a message is from: the user, the daemon (a
   brief) or a review (its findings).
 - **Turn outcome**: how a turn ended: completed, interrupted (the user

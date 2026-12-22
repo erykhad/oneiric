@@ -85,8 +85,8 @@ How others do it (researched with the user, 2026-12-21):
   right and in scope, and ask the user where the user decides. The
   transcript keeps the findings alone.
 - **A review's state is worked out from its own thread** (running, reported,
-  failed, stopped, usage-limited) and sent on its row. The parent's row says
-  nothing of its reviews: they are the rows that name it.
+  failed, stopped, usage-limited) and sent on its row. The parent's row on
+  the wire says nothing of its reviews: they are the rows that name it.
 - **No turn snapshots for a review.** The parent's edits meanwhile must not
   be counted as its own. What a reviewer edits all the same is in the
   parent's uncommitted changes. Git actions and staging are refused in it;
@@ -97,6 +97,31 @@ How others do it (researched with the user, 2026-12-21):
   others, as a project's is for its threads (ADR 0007); the reviews go
   first, so a reviewer is stopped before its folder is removed. Deleting a
   review leaves the findings where they are, under the title it had.
+
+## In the desktop (2026-12-22)
+
+- **Review is a button in the Changes header**, and reviews the source the
+  header shows, so there is nothing to fill in. It is dimmed, and says why,
+  while a turn or git runs, the worktree is not ready, nothing changed, or a
+  review is being started; the daemon's rule still decides, and its refusal
+  shows in the banner. It is not there without a project or a repository, or
+  in a review.
+- **A thread's reviews are rows of its subagents pane**, among its tasks, as
+  the user decided, and once one has started the right pane shows them. A row
+  opens the review's thread in the centre, as a review is a whole thread, not
+  a conversation to read beside another.
+- **A review has no row in the sidebar.** Its parent's is highlighted while
+  the review is shown, and says "Review needs approval" (or "needs answer")
+  when one waits for the user, over what the parent does but not over what
+  the parent itself needs. Search finds reviews. An archived review is out of
+  the pane and has a row in the archive, or nothing could bring it back.
+- **A review leads back to its parent** with a chevron before its title, as an
+  opened subagent's header has it. Its Changes tab lists the files, but
+  stages nothing and has no git foot. The brief is folded under "What oneiric
+  asked the reviewer".
+- **Findings are a bubble at the left** under "Findings from" and the review's
+  name, which opens it while it exists. In the queue they lead with that name
+  and have no Edit.
 
 ## Consequences
 
