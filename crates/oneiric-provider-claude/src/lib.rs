@@ -36,7 +36,7 @@
 //!   it.
 //!
 //! - [`CommandLister`] lists the commands and skills a folder's messages
-//!   can start with ([`SlashCommand`]; ADR 0023), as `initialize` offers
+//!   can start with ([`SlashCommand`]; ADR 0025), as `initialize` offers
 //!   them ([`UsersClaudeCommands`]).
 //!
 //! - [`CommitDrafter`] drafts a commit message for a working folder's

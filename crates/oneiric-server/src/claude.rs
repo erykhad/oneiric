@@ -32,7 +32,7 @@
 //! `claude` before a turn's message when they are not what it runs with,
 //! and a mode picked while it runs at once ([`Effect::ApplyPermissionMode`]).
 //! `claude` bypasses permissions only when it was started for it, so a turn
-//! in that mode restarts one that was not, in the same session (ADR 0023).
+//! in that mode restarts one that was not, in the same session (ADR 0025).
 //! What was attached to a message is read as it is sent ([`attachments`]).
 //!
 //! Auto-resume after a usage limit is Claude's own wait (ADR 0012): a

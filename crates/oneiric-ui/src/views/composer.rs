@@ -1,4 +1,4 @@
-//! The composers (board 7, ADR 0023): the draft's, whose text is a new
+//! The composers (board 7, ADR 0025): the draft's, whose text is a new
 //! thread's first message, and the selected thread's. A raised box with
 //! what is attached as chips over the field, and under it a toolbar: at its
 //! start what adds to the message (`+` files, `@` mentions, `/` commands),

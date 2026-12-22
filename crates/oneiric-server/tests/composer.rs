@@ -1,4 +1,4 @@
-//! What a composer sends and asks for, end to end (ADR 0023): a real
+//! What a composer sends and asks for, end to end (ADR 0025): a real
 //! daemon in-process, a client speaking the protocol, and a fake `claude`
 //! playing recordings, which keeps every line it is written.
 

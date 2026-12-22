@@ -22,22 +22,27 @@ use oneiric_protocol::start::WireStartKind;
 use oneiric_protocol::{ThreadId, WireCommand};
 
 use crate::elements::frame_root;
+use crate::view_model::pull_request_panel::PullRequestRequest;
+use crate::view_model::pull_request_panel::editing::OptionsRequest;
 use crate::view_model::{SubmissionId, WorkspaceModel};
 use crate::views::{WorkspaceEvent, WorkspaceView};
 
-/// The commands a workspace submitted, and the changes it asked the
-/// daemon to read, in order.
+/// The commands a workspace submitted, the changes it asked the daemon to
+/// read, and what it asked of pull requests, in order.
 #[derive(Clone, Default)]
 pub struct Recorder {
     sent: Rc<RefCell<Vec<(SubmissionId, WireCommand)>>>,
     reads: Rc<RefCell<Vec<(ThreadId, WireChangesSource)>>>,
+    acts: Rc<RefCell<Vec<PullRequestRequest>>>,
+    options: Rc<RefCell<Vec<OptionsRequest>>>,
     searches: Rc<RefCell<Vec<(u64, WireStartKind, String)>>>,
     events: Rc<RefCell<Vec<WorkspaceEvent>>>,
 }
 
 impl Recorder {
-    /// Record a submitted command or a read of a source's changes;
-    /// asking for an earlier page of the conversation sends none.
+    /// Record a submitted command, a read of a source's changes or an
+    /// action on a pull request; asking for an earlier page of the
+    /// conversation sends none.
     fn record(&self, event: &WorkspaceEvent) {
         self.events.borrow_mut().push(event.clone());
         match event {
@@ -47,6 +52,12 @@ impl Recorder {
             WorkspaceEvent::ReadChanges {
                 thread_id, source, ..
             } => self.reads.borrow_mut().push((*thread_id, source.clone())),
+            WorkspaceEvent::ActOnPullRequest(request) => {
+                self.acts.borrow_mut().push(request.clone());
+            }
+            WorkspaceEvent::ReadPullRequestOptions(request) => {
+                self.options.borrow_mut().push(request.clone());
+            }
             WorkspaceEvent::FindStartPoints {
                 search,
                 kind,
@@ -63,6 +74,16 @@ impl Recorder {
     /// Every event, in order.
     pub fn events(&self) -> Vec<WorkspaceEvent> {
         self.events.borrow().clone()
+    }
+
+    /// The details' lists asked for.
+    pub fn options(&self) -> Vec<OptionsRequest> {
+        self.options.borrow().clone()
+    }
+
+    /// What was asked of pull requests.
+    pub fn acts(&self) -> Vec<PullRequestRequest> {
+        self.acts.borrow().clone()
     }
 
     /// What a draft's pickers asked to find: each search's id, kind and

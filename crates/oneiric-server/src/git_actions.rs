@@ -4,7 +4,7 @@
 //! (every tracked change when nothing is) with the message given or one
 //! a small model drafts (ADR 0016),
 //! pushing, pulling, fetching, undoing the last commit, and putting back
-//! the files a turn changed (ADR 0023). Each step done is reported as it
+//! the files a turn changed (ADR 0025). Each step done is reported as it
 //! ends, and the action's end with why it stopped, if it did.
 
 use std::path::PathBuf;

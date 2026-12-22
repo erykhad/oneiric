@@ -1,4 +1,4 @@
-//! What a client's composer asks for (ADR 0023): the files of a thread's
+//! What a client's composer asks for (ADR 0025): the files of a thread's
 //! folder to mention or attach, the commands and skills its agent takes
 //! there, and keeping an image the user pasted.
 //!

@@ -34,7 +34,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use oneiric_core::{ThreadId, WorkingFolder};
 use oneiric_engine::{EngineError, EngineHandle};
-use oneiric_git::Git;
+use oneiric_git::{Git, GitError, WorktreeTargets};
 use oneiric_github::{Checks, GhCheck, Head, PrState, PullRequest, Repo, Review, SignIn};
 use oneiric_protocol::git::WireGitProgram;
 use oneiric_protocol::github::{
@@ -130,6 +130,7 @@ async fn check_git() -> GitProgram {
 #[derive(Clone)]
 pub(crate) struct GithubFeed {
     shared: Arc<Shared>,
+    services: GithubServices,
     _task: Arc<AbortOnDrop>,
 }
 
@@ -159,6 +160,12 @@ impl GithubFeed {
         receiver
     }
 
+    /// What the monitor runs, for the Pull requests panel's reads (ADR
+    /// 0023), which go through the same `gh` at the same cadence.
+    pub(crate) fn services(&self) -> &GithubServices {
+        &self.services
+    }
+
     /// Check `gh` and read the pull requests again now (once the round
     /// running, if any, ends), if anyone watches.
     pub(crate) fn refresh(&self) {
@@ -175,9 +182,10 @@ pub(crate) fn monitor(services: GithubServices, engine: EngineHandle) -> GithubF
         wake: Notify::new(),
         asked: AtomicBool::new(false),
     });
-    let task = tokio::spawn(run(services, engine, Arc::clone(&shared)));
+    let task = tokio::spawn(run(services.clone(), engine, Arc::clone(&shared)));
     GithubFeed {
         shared,
+        services,
         _task: Arc::new(AbortOnDrop(task)),
     }
 }
@@ -310,10 +318,8 @@ fn heads(folders: &[(ThreadId, WorkingFolder)]) -> BTreeMap<ThreadId, Head> {
     let mut by_folder: BTreeMap<PathBuf, Option<Head>> = BTreeMap::new();
     let mut heads = BTreeMap::new();
     for (thread_id, folder) in folders {
-        let dir = match folder {
-            WorkingFolder::Home => continue,
-            WorkingFolder::Project(root) => PathBuf::from(root.as_str()),
-            WorkingFolder::Worktree(path) => PathBuf::from(path),
+        let Some(dir) = folder_dir(folder) else {
+            continue;
         };
         let head = by_folder
             .entry(dir)
@@ -326,7 +332,79 @@ fn heads(folders: &[(ThreadId, WorkingFolder)]) -> BTreeMap<ThreadId, Head> {
     heads
 }
 
-fn head_of(git: &Git, dir: &std::path::Path) -> Option<Head> {
+/// Where a working folder is on disk; `None` for a thread in no project.
+pub(crate) fn folder_dir(folder: &WorkingFolder) -> Option<PathBuf> {
+    match folder {
+        WorkingFolder::Home => None,
+        WorkingFolder::Project(root) => Some(PathBuf::from(root.as_str())),
+        WorkingFolder::Worktree(path) => Some(PathBuf::from(path)),
+    }
+}
+
+/// The GitHub branches a thread works on, for its Pull requests panel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ThreadBranches {
+    pub(crate) repo: Repo,
+    /// The one checked out now, if it is pushed to `repo`.
+    pub(crate) current: Option<String>,
+    /// Newest first, the current one among them.
+    pub(crate) branches: Vec<String>,
+}
+
+/// The GitHub branches the thread in `folder` works on: in a worktree of
+/// its own, every branch it has had checked out there; in its project's
+/// folder, whose history every thread shares, the one checked out now.
+/// `Ok(None)` when none is on GitHub, or there is no repository; why, when
+/// git could not say.
+pub(crate) fn thread_branches(
+    git: &Git,
+    folder: &WorkingFolder,
+) -> Result<Option<ThreadBranches>, String> {
+    let Some(dir) = folder_dir(folder) else {
+        return Ok(None);
+    };
+    let worked = match folder {
+        WorkingFolder::Worktree(_) => git.worktree_push_targets(&dir),
+        _ => git.push_target(&dir).map(|target| WorktreeTargets {
+            current: target.is_some(),
+            targets: target.into_iter().collect(),
+        }),
+    };
+    match worked {
+        Ok(worked) => Ok(on_github(&worked)),
+        Err(GitError::Failed(message)) if message.contains("not a git repository") => Ok(None),
+        Err(err) => Err(err.to_string()),
+    }
+}
+
+/// The GitHub branches `worked` go to, in one repository.
+fn on_github(worked: &WorktreeTargets) -> Option<ThreadBranches> {
+    let mut heads = worked.targets.iter().map(|target| {
+        Repo::from_remote_url(&target.remote_url)
+            .map(|repo| Head::new(repo, target.remote_branch.clone()))
+    });
+    let first = heads.next()?;
+    let current = first.clone().filter(|_| worked.current);
+    let heads: Vec<Head> = std::iter::once(first).chain(heads).flatten().collect();
+    // One repository a thread: its newest branch's. A branch pushed
+    // elsewhere (a fork) is left out.
+    let repo = heads.first()?.repo.clone();
+    let mut branches: Vec<String> = Vec::new();
+    for head in heads {
+        if head.repo == repo && !branches.contains(&head.branch) {
+            branches.push(head.branch);
+        }
+    }
+    Some(ThreadBranches {
+        repo,
+        current: current.map(|head| head.branch),
+        branches,
+    })
+}
+
+/// The GitHub branch the branch checked out in `dir` is pushed to, if it
+/// is on GitHub.
+pub(crate) fn head_of(git: &Git, dir: &std::path::Path) -> Option<Head> {
     let target = match git.push_target(dir) {
         Ok(target) => target?,
         Err(err) => {
@@ -394,27 +472,39 @@ fn wire(report: &GithubReport) -> WireGithub {
     }
 }
 
+pub(crate) fn pr_state(state: PrState) -> WirePullRequestState {
+    match state {
+        PrState::Open => WirePullRequestState::Open,
+        PrState::Draft => WirePullRequestState::Draft,
+        PrState::Merged => WirePullRequestState::Merged,
+        PrState::Closed => WirePullRequestState::Closed,
+    }
+}
+
+pub(crate) fn review(review: Review) -> WireReviewDecision {
+    match review {
+        Review::Approved => WireReviewDecision::Approved,
+        Review::ChangesRequested => WireReviewDecision::ChangesRequested,
+        Review::ReviewRequired => WireReviewDecision::ReviewRequired,
+    }
+}
+
+pub(crate) fn checks(checks: Checks) -> WireChecks {
+    match checks {
+        Checks::Passing => WireChecks::Passing,
+        Checks::Failing => WireChecks::Failing,
+        Checks::Pending => WireChecks::Pending,
+    }
+}
+
 fn pull_request(head: &Head, pull: &PullRequest) -> WirePullRequest {
     WirePullRequest {
         number: pull.number,
         title: pull.title.clone(),
         url: pull.url.clone(),
-        state: match pull.state {
-            PrState::Open => WirePullRequestState::Open,
-            PrState::Draft => WirePullRequestState::Draft,
-            PrState::Merged => WirePullRequestState::Merged,
-            PrState::Closed => WirePullRequestState::Closed,
-        },
-        review: pull.review.map(|review| match review {
-            Review::Approved => WireReviewDecision::Approved,
-            Review::ChangesRequested => WireReviewDecision::ChangesRequested,
-            Review::ReviewRequired => WireReviewDecision::ReviewRequired,
-        }),
-        checks: pull.checks.map(|checks| match checks {
-            Checks::Passing => WireChecks::Passing,
-            Checks::Failing => WireChecks::Failing,
-            Checks::Pending => WireChecks::Pending,
-        }),
+        state: pr_state(pull.state),
+        review: pull.review.map(review),
+        checks: pull.checks.map(checks),
         base_branch: pull.base_branch.clone(),
         head_branch: head.branch.clone(),
     }

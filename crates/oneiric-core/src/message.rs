@@ -1,6 +1,6 @@
 //! What the user sends a thread's provider: words ([`UserMessage::text`])
 //! and what goes with them ([`Attachment`]): files, images, and issues and
-//! pull requests of the project's repository (ADR 0023). The core only
+//! pull requests of the project's repository (ADR 0025). The core only
 //! names them; the executor reads what they name when the turn runs.
 
 use crate::{IssueRef, PermissionMode};

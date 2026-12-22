@@ -1,4 +1,4 @@
-# 0023: A message carries attachments, and the composer starts, steers and undoes the work
+# 0025: A message carries attachments, and the composer starts, steers and undoes the work
 
 Status: accepted (2026-12-22)
 

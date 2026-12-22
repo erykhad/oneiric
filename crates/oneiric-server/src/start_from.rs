@@ -358,7 +358,7 @@ mod tests {
         fn locate(&self) -> Result<PathBuf, oneiric_process::ResolveError> {
             panic!("gh should not be looked for")
         }
-        fn run(&self, _: Vec<String>) -> oneiric_github::Running {
+        fn run_with_input(&self, _: Vec<String>, _: String) -> oneiric_github::Running {
             panic!("gh should not be run")
         }
     }

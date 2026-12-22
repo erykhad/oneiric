@@ -24,7 +24,7 @@ pub enum GitAction {
     /// reset HEAD^`, or `--soft` while there are unstaged changes).
     Uncommit,
     /// Put the files the thread's turn `turn` changed back as they were
-    /// when it began, from its snapshots (ADR 0018, ADR 0023). Refused
+    /// when it began, from its snapshots (ADR 0018, ADR 0025). Refused
     /// when one was changed again since.
     UndoTurn { turn: u64 },
 }

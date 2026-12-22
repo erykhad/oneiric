@@ -1,4 +1,4 @@
-//! What a turn's message becomes on its way to Claude (ADR 0023): the
+//! What a turn's message becomes on its way to Claude (ADR 0025): the
 //! words as typed, then what was attached, as `claude` takes each. A file
 //! or folder is mentioned (`@path`), which `claude` reads itself, as in
 //! its terminal; an image goes as an image; an issue or pull request is

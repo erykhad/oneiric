@@ -1,5 +1,5 @@
 //! What the composers hold besides their words, and what they offer
-//! (ADR 0023): each one's attachments, the files, issues and pull requests
+//! (ADR 0025): each one's attachments, the files, issues and pull requests
 //! found to mention, and the commands and skills a message can start with.
 //!
 //! A file mentioned in the words is part of them (`@src/limit.rs`, which

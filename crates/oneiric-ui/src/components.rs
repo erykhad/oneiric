@@ -1784,12 +1784,16 @@ pub struct Checkbox {
     tag: Tag,
     state: CheckState,
     disabled: bool,
+    filled: bool,
     on_click: Option<ClickHandler>,
 }
 
 /// The square a [`Checkbox`] takes, and its box.
 const CHECKBOX_AREA: Pixels = px(20.);
 const CHECKBOX_BOX: Pixels = px(16.);
+/// A filled one's box, and its corners and mark, as the canvas draws the
+/// mark of a viewed file.
+const CHECKBOX_FILLED: Pixels = px(14.);
 const CHECK_ICON: &str = "icons/check.svg";
 const DASH_ICON: &str = "icons/minus.svg";
 
@@ -1799,6 +1803,7 @@ impl Checkbox {
             tag,
             state,
             disabled: false,
+            filled: false,
             on_click: None,
         }
     }
@@ -1806,6 +1811,13 @@ impl Checkbox {
     /// Dimmed, taking no clicks.
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
+        self
+    }
+
+    /// Smaller, and filled in the accent while it is checked, for a mark
+    /// rather than a choice: a viewed file's.
+    pub fn filled(mut self) -> Self {
+        self.filled = true;
         self
     }
 
@@ -1828,6 +1840,8 @@ impl RenderOnce for Checkbox {
             CheckState::Unchecked => None,
         };
         let handler = self.on_click.filter(|_| !disabled);
+        let filled = self.filled;
+        let marked = filled && mark.is_some();
         div()
             .id(ElementId::Name(self.tag.selector.clone()))
             .flex_none()
@@ -1844,24 +1858,43 @@ impl RenderOnce for Checkbox {
             })
             .child(
                 div()
-                    .size(CHECKBOX_BOX)
+                    .size(if filled {
+                        CHECKBOX_FILLED
+                    } else {
+                        CHECKBOX_BOX
+                    })
                     .flex()
                     .items_center()
                     .justify_center()
-                    .rounded(px(2.))
+                    .rounded(px(if filled { 3. } else { 2. }))
                     .border_1()
-                    .border_color(if disabled {
+                    .border_color(if marked {
+                        colors.accent
+                    } else if disabled {
                         colors.border_variant
                     } else {
                         colors.border_strong
                     })
-                    .bg(colors.element_background)
-                    .text_color(if disabled {
+                    .bg(if marked {
+                        colors.accent
+                    } else {
+                        colors.element_background
+                    })
+                    .text_color(if marked {
+                        colors.window_background
+                    } else if disabled {
                         colors.color(Color::Disabled)
                     } else {
                         colors.text
                     })
-                    .children(mark.map(|path| Icon::empty().path(path).size(IconSize::Small.px()))),
+                    .children(mark.map(|path| {
+                        let size = if filled {
+                            IconSize::XSmall
+                        } else {
+                            IconSize::Small
+                        };
+                        Icon::empty().path(path).size(size.px())
+                    })),
             )
             .tagged(self.tag)
     }
@@ -1879,26 +1912,40 @@ pub struct SplitButton {
     counts: Vec<(Icon, SharedString)>,
     tooltip: Option<SharedString>,
     disabled: bool,
+    fill: Option<Tone>,
     on_click: Option<ClickHandler>,
-    menu: AnyElement,
+    menu: Option<AnyElement>,
 }
 
 /// A [`SplitButton`]'s height inside its outline, and its end's width:
 /// Zed's compact button and its chevron trigger.
 const SPLIT_HEIGHT: Pixels = px(18.);
 const SPLIT_END_WIDTH: Pixels = px(20.);
+/// A filled split button's end's width, and how it dims while disabled, as
+/// the canvas draws the merge button.
+const FILLED_END_WIDTH: Pixels = px(24.);
+const FILLED_DISABLED: f32 = 0.45;
 
 impl SplitButton {
     /// A button labelled with `tag`'s label, whose end is `menu`.
     pub fn new(tag: Tag, menu: impl IntoElement) -> Self {
+        Self {
+            menu: Some(menu.into_any_element()),
+            ..Self::alone(tag)
+        }
+    }
+
+    /// The same with no other steps, so no end.
+    pub fn alone(tag: Tag) -> Self {
         Self {
             tag,
             icon: None,
             counts: Vec::new(),
             tooltip: None,
             disabled: false,
+            fill: None,
             on_click: None,
-            menu: menu.into_any_element(),
+            menu: None,
         }
     }
 
@@ -1916,6 +1963,14 @@ impl SplitButton {
     /// remote button shows commits ahead and behind.
     pub fn counts(mut self, counts: Vec<(Icon, SharedString)>) -> Self {
         self.counts = counts;
+        self
+    }
+
+    /// Filled in `tone` and [`ControlSize::Control`] tall, as a panel's
+    /// one main step (the merge button) is; its menu's face is
+    /// [`TriggerFace::FilledEnd`].
+    pub fn fill(mut self, tone: Tone) -> Self {
+        self.fill = Some(tone);
         self
     }
 
@@ -1939,7 +1994,11 @@ impl RenderOnce for SplitButton {
         let colors = cx.colors();
         let disabled = self.disabled;
         let handler = self.on_click.filter(|_| !disabled);
-        let hover = colors.element_track;
+        let fill = self.fill.map(|tone| colors.tone(tone));
+        let hover = match fill {
+            Some(_) => colors.window_background.opacity(0.12),
+            None => colors.element_track,
+        };
         let counts = self.counts.into_iter().map(|(icon, count)| {
             div()
                 .flex()
@@ -1949,13 +2008,18 @@ impl RenderOnce for SplitButton {
         });
         let start = div()
             .id(ElementId::Name(self.tag.selector.clone()))
-            .h(SPLIT_HEIGHT)
-            .px_1()
+            .map(|start| match fill {
+                Some(_) => start.h(ControlSize::Control.height()).px_2p5(),
+                None => start.h(SPLIT_HEIGHT).px_1(),
+            })
             .flex()
             .items_center()
             .gap_1()
             .rounded_l(Radius::Control.px())
-            .when(disabled, |start| {
+            .when(self.menu.is_none(), |start| {
+                start.rounded_r(Radius::Control.px())
+            })
+            .when(disabled && fill.is_none(), |start| {
                 start.text_color(colors.color(Color::Disabled))
             })
             .when(!disabled, |start| {
@@ -1978,14 +2042,21 @@ impl RenderOnce for SplitButton {
             .flex()
             .items_center()
             .rounded(Radius::Control.px())
-            // Zed's filled split button: a raised fill in a 1px outline.
-            .border_1()
-            .border_color(colors.border)
-            .bg(colors.element_hover)
-            .text_color(colors.text)
+            .map(|button| match fill {
+                Some(fill) => button
+                    .bg(fill)
+                    .text_color(colors.window_background)
+                    .when(disabled, |button| button.opacity(FILLED_DISABLED)),
+                // Zed's filled split button: a raised fill in a 1px outline.
+                None => button
+                    .border_1()
+                    .border_color(colors.border)
+                    .bg(colors.element_hover)
+                    .text_color(colors.text),
+            })
             .typography(TextSize::Meta, cx)
             .child(start)
-            .child(self.menu)
+            .children(self.menu)
     }
 }
 
@@ -2195,6 +2266,9 @@ pub enum TriggerFace {
     /// the button, after a line in the border colour (Zed's chevron
     /// trigger and divider).
     SplitEnd,
+    /// The same on a filled split button ([`SplitButton::fill`]): 24px
+    /// wide, in the button's own dark text.
+    FilledEnd,
 }
 
 /// A button that opens a menu (gpui-component's [`DropdownMenu`], which
@@ -2300,9 +2374,20 @@ impl RenderOnce for MenuTrigger {
         // button's hover; every other face is a ghost.
         let hover = match self.face {
             TriggerFace::SplitEnd => colors.element_track,
+            TriggerFace::FilledEnd => colors.window_background.opacity(0.12),
             _ => colors.ghost_element_hover,
         };
-        let text = colors.text;
+        let filled = matches!(self.face, TriggerFace::FilledEnd);
+        let text = if filled {
+            colors.window_background
+        } else {
+            colors.text
+        };
+        let open = if filled {
+            hover
+        } else {
+            colors.element_selected
+        };
         let button = self
             .base
             .flex_none()
@@ -2311,9 +2396,7 @@ impl RenderOnce for MenuTrigger {
             .justify_center()
             .cursor_pointer()
             .hover(move |style| style.bg(hover).text_color(text))
-            .when(self.selected, |button| {
-                button.bg(colors.element_selected).text_color(text)
-            });
+            .when(self.selected, |button| button.bg(open).text_color(text));
         let button = match self.face {
             TriggerFace::Label => button
                 .h(ControlSize::Chip.height())
@@ -2357,6 +2440,17 @@ impl RenderOnce for MenuTrigger {
                 .border_color(colors.border)
                 .rounded_r(Radius::Control.px())
                 .text_color(colors.text)
+                .child(
+                    Icon::empty()
+                        .path(PICKER_CHEVRON_ICON)
+                        .size(IconSize::XSmall.px()),
+                ),
+            TriggerFace::FilledEnd => button
+                .w(FILLED_END_WIDTH)
+                .h(ControlSize::Control.height())
+                .border_l_1()
+                .border_color(text.opacity(0.33))
+                .rounded_r(Radius::Control.px())
                 .child(
                     Icon::empty()
                         .path(PICKER_CHEVRON_ICON)

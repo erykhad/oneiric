@@ -1,5 +1,5 @@
 //! What a client's composer sends besides words, and what it asks the
-//! daemon for to offer it (ADR 0023): attachments, a new thread's first
+//! daemon for to offer it (ADR 0025): attachments, a new thread's first
 //! message and choices, the files of a thread's folder, the commands and
 //! skills its agent takes, and pasted images.
 

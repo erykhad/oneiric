@@ -97,6 +97,17 @@
 //! sends [`ClientMessage::RefreshPullRequests`] or
 //! [`ClientMessage::CheckProviders`].
 //!
+//! A client that sends [`ClientMessage::WatchPullRequests`] for a thread
+//! gets that thread's pull requests, those opened from the branches it
+//! works on ([`ServerMessage::PullRequests`]), and, for the number it
+//! names, that pull request in full ([`ServerMessage::PullRequest`]):
+//! read for it alone through the user's `gh`, at once, every minute while
+//! it follows them, and at once on [`ClientMessage::RefreshPullRequests`]
+//! and after it comments on one, edits, reviews, merges or closes it
+//! ([`ClientMessage::ActOnPullRequest`]). Asked for that pull request's
+//! changes, it also gets its diffs
+//! ([`ServerMessage::PullRequestChanges`]).
+//!
 //! A client starting a thread in its own worktree can ask what it may
 //! start from with [`ClientMessage::FindStartPoints`]: the project's
 //! branches, or its open pull requests or issues on GitHub, searched as
@@ -114,6 +125,7 @@ pub mod composer;
 pub mod git;
 pub mod github;
 pub mod providers;
+pub mod pull_requests;
 pub mod settings;
 pub mod start;
 pub mod transcript;
@@ -165,8 +177,56 @@ pub enum ClientMessage {
     WatchGithub,
     /// Check `gh` and `git` and read every thread's pull request again
     /// now, for a client's refresh. Watching clients get the result as it
-    /// changes (first with `checking: true`). Nothing else replies.
+    /// changes (first with `checking: true`). The pull requests this
+    /// client follows (`watch_pull_requests`) are read again too. Nothing
+    /// else replies.
     RefreshPullRequests,
+    /// Follow thread `thread_id`'s Pull requests panel: the pull requests
+    /// opened from the branches it works on (`pull_requests`), and, with
+    /// `number`, that pull request in full (`pull_request`). Read
+    /// through the user's `gh` at once, then every minute while followed,
+    /// and at once on `refresh_pull_requests`. One thread at a time:
+    /// another replaces it, and a new `number` (or none) with the same
+    /// thread changes only the pull request followed; `null` stops. With
+    /// `changes`, that pull request's diffs come too
+    /// (`pull_request_changes`): at once, when its commits change, and on
+    /// `refresh_pull_requests`.
+    WatchPullRequests {
+        thread_id: Option<ThreadId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        number: Option<u64>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        changes: bool,
+    },
+    /// Read what detail `field` of pull request `number` of `repository`,
+    /// thread `thread_id`'s, can be set to. The reply is
+    /// `pull_request_options`, or `rejected` or `failed` as
+    /// `act_on_pull_request`'s.
+    ReadPullRequestOptions {
+        request_id: u64,
+        thread_id: ThreadId,
+        repository: pull_requests::WireGithubRepository,
+        number: u64,
+        field: pull_requests::WireDetailField,
+    },
+    /// Do `action` to pull request `number` of `repository`, the one
+    /// thread `thread_id`'s branches are pushed to, through the user's own
+    /// `gh`.
+    /// Done on GitHub at once and not logged (ADR 0023). The reply is
+    /// `accepted` once GitHub has done it, `rejected` (a blank comment, a
+    /// thread whose branches are not on GitHub, or by now go to another
+    /// repository) or `failed` (GitHub
+    /// refused, or `gh` could not ask it, in its own words); the pull
+    /// requests are read again either way. It goes on if the client goes
+    /// away: one that lost its connection reads the pull request to see
+    /// what became of it.
+    ActOnPullRequest {
+        request_id: u64,
+        thread_id: ThreadId,
+        repository: pull_requests::WireGithubRepository,
+        number: u64,
+        action: pull_requests::WirePullRequestAction,
+    },
     /// Follow thread `thread_id`'s transcript: its newest page now, then
     /// each change and what its agent is writing. One thread at a time:
     /// another stops the last; `null` stops following.
@@ -265,7 +325,7 @@ pub enum ClientMessage {
         query: String,
     },
     /// Find files and folders in `place`'s folder to attach or mention
-    /// (ADR 0023): those git keeps, or all but hidden ones where there is
+    /// (ADR 0025): those git keeps, or all but hidden ones where there is
     /// no repository, whose path matches `query` (each of its words, in
     /// any case), best first, at most 50. The reply is `files`, `rejected`
     /// (no such thread or project) or `failed`.
@@ -312,7 +372,8 @@ pub enum ServerMessage {
         /// connected to.
         machine: WireMachine,
     },
-    /// The command was committed (or the setting written). A
+    /// The command was committed (or the setting written, or the pull
+    /// request acted on). A
     /// `create_thread` names the thread it created, so the client that
     /// asked can open it.
     Accepted {
@@ -385,6 +446,33 @@ pub enum ServerMessage {
     /// client watching it: it replaces what the client knew. Observed, not
     /// logged, so it carries no `seq`.
     Github(github::WireGithub),
+    /// The pull requests of the thread a client follows with
+    /// `watch_pull_requests`, as just read: they replace what it had.
+    /// Observed, not logged, so it carries no `seq`.
+    PullRequests {
+        thread_id: ThreadId,
+        list: pull_requests::WirePullRequestList,
+    },
+    /// The pull request a client follows with `watch_pull_requests`, as
+    /// just read: it replaces what it had.
+    PullRequest {
+        thread_id: ThreadId,
+        number: u64,
+        // Boxed: far larger than most messages.
+        view: Box<pull_requests::WirePullRequestView>,
+    },
+    /// What the pull request a client follows with `watch_pull_requests`
+    /// and `changes` changes, as just read: it replaces what it had.
+    PullRequestChanges {
+        thread_id: ThreadId,
+        number: u64,
+        changes: Box<pull_requests::WirePullRequestChanges>,
+    },
+    /// The reply to `read_pull_request_options`.
+    PullRequestOptions {
+        request_id: u64,
+        options: pull_requests::WireDetailOptions,
+    },
     /// Some of a thread's turns, oldest first, as of the event at `seq`:
     /// the newest (`before` left out), or those before `before`. `earlier`
     /// is where the page before this one ends, left out when this one
@@ -1713,6 +1801,181 @@ mod tests {
             panic!("not github");
         };
         assert_eq!(github.git, git::WireGitProgram::Unchecked);
+    }
+
+    /// A thread's pull requests are followed with its id and the number
+    /// open, if any; they arrive under the thread, one pull request under
+    /// its number too.
+    #[test]
+    fn pull_requests_wire_format_is_stable() {
+        assert_eq!(
+            serde_json::to_string(&ClientMessage::WatchPullRequests {
+                thread_id: Some(ThreadId::new(7)),
+                number: Some(131),
+                changes: false,
+            })
+            .unwrap(),
+            r#"{"type":"watch_pull_requests","thread_id":7,"number":131}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<ClientMessage>(
+                r#"{"type":"watch_pull_requests","thread_id":null}"#
+            )
+            .unwrap(),
+            ClientMessage::WatchPullRequests {
+                thread_id: None,
+                number: None,
+                changes: false,
+            }
+        );
+        let summary = pull_requests::WirePullRequestSummary {
+            number: 131,
+            title: "Rate-limit /api/export".into(),
+            url: "https://github.com/o/n/pull/131".into(),
+            state: github::WirePullRequestState::Open,
+            author: Some("octocat".into()),
+            created_at_ms: Some(1_000),
+            review: Some(github::WireReviewDecision::Approved),
+            checks: Some(github::WireChecks::Failing),
+            failing_checks: 1,
+            comments: 2,
+            base_branch: "eng-410".into(),
+            head_branch: "eng-412".into(),
+        };
+        let message = ServerMessage::PullRequests {
+            thread_id: ThreadId::new(7),
+            list: pull_requests::WirePullRequestList {
+                repository: Some(pull_requests::WireGithubRepository {
+                    owner: "o".into(),
+                    name: "n".into(),
+                }),
+                pull_requests: vec![pull_requests::WireListedPullRequest {
+                    checked_out: true,
+                    pull_request: summary,
+                }],
+                read_at_ms: Some(2_000),
+                problem: None,
+            },
+        };
+        let json = r#"{"type":"pull_requests","thread_id":7,"list":{"repository":{"owner":"o","name":"n"},"pull_requests":[{"checked_out":true,"pull_request":{"number":131,"title":"Rate-limit /api/export","url":"https://github.com/o/n/pull/131","state":"open","author":"octocat","created_at_ms":1000,"review":"approved","checks":"failing","failing_checks":1,"comments":2,"base_branch":"eng-410","head_branch":"eng-412"}}],"read_at_ms":2000}}"#;
+        assert_eq!(serde_json::to_string(&message).unwrap(), json);
+        assert_eq!(
+            serde_json::from_str::<ServerMessage>(json).unwrap(),
+            message
+        );
+        let missing = ServerMessage::PullRequest {
+            thread_id: ThreadId::new(7),
+            number: 999,
+            view: Box::new(pull_requests::WirePullRequestView {
+                pull_request: None,
+                read_at_ms: Some(2_000),
+                problem: Some("No pull request #999".into()),
+            }),
+        };
+        let json = r#"{"type":"pull_request","thread_id":7,"number":999,"view":{"read_at_ms":2000,"problem":"No pull request #999"}}"#;
+        assert_eq!(serde_json::to_string(&missing).unwrap(), json);
+        let activity = pull_requests::WireActivity::Review {
+            author: Some("ana-r".into()),
+            at_ms: None,
+            verdict: pull_requests::WireVerdict::ChangesRequested,
+            body: String::new(),
+            comments: 2,
+            threads: Vec::new(),
+            url: "u".into(),
+        };
+        assert_eq!(
+            serde_json::to_string(&activity).unwrap(),
+            r#"{"kind":"review","author":"ana-r","verdict":"changes_requested","body":"","comments":2,"url":"u"}"#
+        );
+        let commit = pull_requests::WireActivity::Commit(pull_requests::WirePullRequestCommit {
+            author: None,
+            at_ms: Some(1),
+            oid: "c19e0a4f".into(),
+            short_oid: "c19e0a4".into(),
+            headline: "Add it".into(),
+        });
+        assert_eq!(
+            serde_json::to_string(&commit).unwrap(),
+            r#"{"kind":"commit","at_ms":1,"oid":"c19e0a4f","short_oid":"c19e0a4","headline":"Add it"}"#
+        );
+    }
+
+    /// An action names the thread, the pull request and what to do to it;
+    /// a merge, the commit the user saw.
+    #[test]
+    fn acting_on_a_pull_request_wire_format_is_stable() {
+        use pull_requests::{
+            WireDetailField, WireDiffSide, WireLineRange, WireLineSpot, WireMergeBlock,
+            WireMergeMethod, WirePullRequestAction,
+        };
+        let act = |action| ClientMessage::ActOnPullRequest {
+            request_id: 5,
+            thread_id: ThreadId::new(7),
+            repository: pull_requests::WireGithubRepository {
+                owner: "o".into(),
+                name: "n".into(),
+            },
+            number: 131,
+            action,
+        };
+        let head = r#"{"type":"act_on_pull_request","request_id":5,"thread_id":7,"repository":{"owner":"o","name":"n"},"number":131,"action":"#;
+        for (action, json) in [
+            (
+                WirePullRequestAction::Comment { body: "Hi".into() },
+                r#"{"kind":"comment","body":"Hi"}"#,
+            ),
+            (
+                WirePullRequestAction::Merge {
+                    method: WireMergeMethod::Squash,
+                    head_oid: "8d2b771e".into(),
+                },
+                r#"{"kind":"merge","method":"squash","head_oid":"8d2b771e"}"#,
+            ),
+            (
+                WirePullRequestAction::SetDetails {
+                    field: WireDetailField::Labels,
+                    add: vec!["L1".into()],
+                    remove: Vec::new(),
+                },
+                r#"{"kind":"set_details","field":"labels","add":["L1"],"remove":[]}"#,
+            ),
+            (
+                WirePullRequestAction::CommentOnLines {
+                    lines: WireLineRange {
+                        path: "a.rs".into(),
+                        end: WireLineSpot {
+                            side: WireDiffSide::New,
+                            line: 14,
+                        },
+                        start: None,
+                    },
+                    body: "Why?".into(),
+                    head_oid: "8d2b771e".into(),
+                    in_review: true,
+                },
+                r#"{"kind":"comment_on_lines","lines":{"path":"a.rs","end":{"side":"new","line":14}},"body":"Why?","head_oid":"8d2b771e","in_review":true}"#,
+            ),
+            (
+                WirePullRequestAction::CancelMergeWhenReady,
+                r#"{"kind":"cancel_merge_when_ready"}"#,
+            ),
+        ] {
+            let message = act(action);
+            let json = format!("{head}{json}}}");
+            assert_eq!(serde_json::to_string(&message).unwrap(), json);
+            assert_eq!(
+                serde_json::from_str::<ClientMessage>(&json).unwrap(),
+                message
+            );
+        }
+        assert_eq!(
+            serde_json::to_string(&WireMergeBlock::StackedOn {
+                number: 129,
+                mergeable: true
+            })
+            .unwrap(),
+            r#"{"reason":"stacked_on","number":129,"mergeable":true}"#
+        );
     }
 
     /// Usage is watched with a bare message, and arrives as the usage's

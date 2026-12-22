@@ -1,5 +1,5 @@
 //! What a composer sends and offers, between the wire's words and the
-//! domain's (ADR 0023).
+//! domain's (ADR 0025).
 
 use oneiric_core::{Attachment, IssueRef, ThreadSetup, UserMessage};
 use oneiric_protocol::composer::{

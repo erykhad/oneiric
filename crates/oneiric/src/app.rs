@@ -110,6 +110,12 @@ impl AppView {
                 if let Some(subagent) = workspace.update(cx, |view, _| view.follow_subagent()) {
                     this.commands.watch_subagent(subagent);
                 }
+                // And whatever showed the Pull requests panel, or opened
+                // one of them (or hid it, or went back).
+                if let Some(followed) = workspace.update(cx, |view, _| view.follow_pull_requests())
+                {
+                    this.commands.watch_pull_requests(followed);
+                }
             }),
             // Quitting waits for the last save (within GPUI's shutdown
             // timeout), so a theme chosen just before is kept.
@@ -417,6 +423,31 @@ impl AppView {
             } => self
                 .workspace
                 .update(cx, |view, cx| view.task_changed(thread_id, seq, task, cx)),
+            Update::PullRequests { thread_id, list } => self
+                .workspace
+                .update(cx, |view, cx| view.pull_requests(thread_id, list, cx)),
+            Update::PullRequestActed { key, id, outcome } => {
+                self.workspace.update(cx, |view, cx| {
+                    view.pull_request_acted(key, id, outcome, cx);
+                })
+            }
+            Update::PullRequestOptions { id, options } => self.workspace.update(cx, |view, cx| {
+                view.pull_request_options(id, options, window, cx);
+            }),
+            Update::PullRequestChanges {
+                thread_id,
+                number,
+                changes,
+            } => self.workspace.update(cx, |view, cx| {
+                view.pull_request_changes(thread_id, number, *changes, cx);
+            }),
+            Update::PullRequest {
+                thread_id,
+                number,
+                view,
+            } => self.workspace.update(cx, |workspace, cx| {
+                workspace.pull_request(thread_id, number, *view, cx);
+            }),
             Update::SubagentTranscript {
                 thread_id,
                 task_id,
@@ -467,6 +498,23 @@ impl AppView {
             }
             WorkspaceEvent::DraftCommitMessage { thread_id } => {
                 self.commands.draft_commit_message(*thread_id);
+            }
+            WorkspaceEvent::RefreshPullRequests => self.commands.refresh_pull_requests(),
+            WorkspaceEvent::ActOnPullRequest(request) => {
+                if let Err(reason) = self.commands.act_on_pull_request(request.clone()) {
+                    let (key, id) = ((request.thread_id, request.number), request.id);
+                    workspace.update(cx, |view, cx| {
+                        view.pull_request_acted(key, id, CommandOutcome::NotSent(reason), cx);
+                    });
+                }
+            }
+            WorkspaceEvent::ReadPullRequestOptions(request) => {
+                if let Err(reason) = self.commands.read_pull_request_options(request.clone()) {
+                    let options = Err(CommandOutcome::NotSent(reason));
+                    workspace.update(cx, |view, cx| {
+                        view.pull_request_options(request.id, options, window, cx);
+                    });
+                }
             }
             WorkspaceEvent::FindStartPoints {
                 search,

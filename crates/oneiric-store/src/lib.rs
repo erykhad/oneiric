@@ -76,7 +76,7 @@ pub use file::{footprint, remove, restore, snapshot};
 /// `model`; and an issue for a thread in its project's own checkout:
 /// `issue_requested` and the `read_issue` effect; which a build at 17 cannot read (or would misread, branching from the current
 /// commit); what was stored before reads as it did. 19 added what the
-/// composer sends (ADR 0023): `attachments` in `turn_started`,
+/// composer sends (ADR 0025): `attachments` in `turn_started`,
 /// `message_queued` and `run_turn`; how hard a thread's model thinks
 /// (`thread_effort_set`, and `effort` in the turn effects); every
 /// permission mode for a thread, and the `apply_permission_mode` effect;

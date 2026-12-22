@@ -114,7 +114,7 @@
   a thread: the issue it started from, read through `gh` (ADR 0022).
 - **Attachment**: what goes with a message besides its words: a file or
   folder, an image, or an issue or pull request of the project's repository
-  (ADR 0023). Recorded as the user sent it, and read when the message goes
+  (ADR 0025). Recorded as the user sent it, and read when the message goes
   to the provider.
 - **Mention**: a file named in a message's words (`@src/limit.rs`), which
   the agent reads itself.
@@ -179,6 +179,19 @@
   closed), review decision, checks rollup, base branch. Read for every
   shown thread in one batched query by one daemon-wide monitor while
   clients watch, never logged (ADR 0020).
+- **Stack**: pull requests based on one another, each merging into the
+  branch of the one under it, down to the repository's default branch.
+  The open pull request's header shows the one it sits in; the one under
+  it merges first (ADR 0023).
+- **Pull requests panel**: the right pane's panel listing the selected
+  thread's pull requests, those opened from the branches it works on
+  (every branch its own worktree has had checked out, else the branch
+  checked out in its project's folder), and opening one as GitHub's page
+  shows it, to comment on, edit, review, merge or close; read on demand for
+  the connection that shows it (ADR 0023).
+- **Review thread**: comments on lines of a pull request's diff, answered
+  and resolved as one. **Pending review**: the user's review not yet
+  submitted, its comments seen only by them; it lives on GitHub (ADR 0023).
 - **Pending request**: something a provider asked during a turn that waits
   for the user's answer: an approval, a question, or a plan to accept. It
   ends when answered, withdrawn by the provider, or when its turn ends

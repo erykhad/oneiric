@@ -35,6 +35,9 @@ use oneiric_protocol::git::{
     WireChangeSources, WireChangesSource, WireGitStatus, WireSourceChanges,
 };
 use oneiric_protocol::providers::WireProviderStatus;
+use oneiric_protocol::pull_requests::{
+    WireDetailOptions, WirePullRequestChanges, WirePullRequestList, WirePullRequestView,
+};
 use oneiric_protocol::settings::{SettingStatus, Settings};
 use oneiric_protocol::start::WireStartKind;
 use oneiric_protocol::transcript::{
@@ -44,6 +47,8 @@ use oneiric_protocol::usage::WireUsage;
 use oneiric_protocol::{
     ProjectId, ServerMessage, ThreadId, WireCommand, WireMachine, WireProject, WireThread,
 };
+use oneiric_ui::view_model::pull_request_panel::editing::OptionsRequest;
+use oneiric_ui::view_model::pull_request_panel::{Followed, PullRequestKey, PullRequestRequest};
 use oneiric_ui::view_model::settings::{SETTINGS_CHANGED, SettingWrite};
 use oneiric_ui::view_model::start_from::{NoStartPoints, StartPoints};
 use oneiric_ui::view_model::{CommandOutcome, NOT_CONNECTED, SubmissionId};
@@ -201,6 +206,38 @@ pub enum Update {
         seq: u64,
         entry: WireEntryAt,
     },
+    /// The pull requests of the thread the Pull requests panel follows
+    /// ([`CommandSender::watch_pull_requests`]), as just read.
+    PullRequests {
+        thread_id: ThreadId,
+        list: WirePullRequestList,
+    },
+    /// What became of request `id` on pull request `key`
+    /// ([`CommandSender::act_on_pull_request`]).
+    PullRequestActed {
+        key: PullRequestKey,
+        id: u64,
+        outcome: CommandOutcome,
+    },
+    /// What the detail asked about as `id` can be set to
+    /// ([`CommandSender::read_pull_request_options`]), or why that is not
+    /// known.
+    PullRequestOptions {
+        id: u64,
+        options: Result<WireDetailOptions, CommandOutcome>,
+    },
+    /// What the open pull request changes, as just read.
+    PullRequestChanges {
+        thread_id: ThreadId,
+        number: u64,
+        changes: Box<WirePullRequestChanges>,
+    },
+    /// The pull request the panel has open, as just read.
+    PullRequest {
+        thread_id: ThreadId,
+        number: u64,
+        view: Box<WirePullRequestView>,
+    },
 }
 
 /// What the UI hands to the connection thread.
@@ -210,6 +247,12 @@ enum Submission {
     Setting(SubmissionId, SettingWrite),
     /// Check the providers again; nothing replies but their statuses.
     CheckProviders,
+    /// Read the pull requests again; nothing replies but them.
+    RefreshPullRequests,
+    /// Do this to a pull request.
+    ActOnPullRequest(PullRequestRequest),
+    /// Read what a pull request's detail can be set to.
+    ReadPullRequestOptions(OptionsRequest),
     /// Stage or unstage these paths of this thread's folder; nothing
     /// replies but the status.
     StageFiles {
@@ -232,6 +275,9 @@ enum Submission {
     /// Follow this subagent (thread and task), or none; kept across
     /// reconnects.
     FollowSubagent(Option<(ThreadId, String)>),
+    /// Follow this thread's pull requests, this one of them (or none), and
+    /// its diffs or not; kept across reconnects.
+    FollowPullRequests(Followed),
     /// Read the page of a thread's turns before `before`.
     ReadTranscript {
         thread_id: ThreadId,
@@ -276,6 +322,10 @@ enum Origin {
     Setting(SubmissionId),
     /// A commit message drafted for this thread.
     Draft(ThreadId),
+    /// This request, on this pull request.
+    PullRequest(PullRequestKey, u64),
+    /// A pull request's detail's options, asked for as this.
+    Options(u64),
     /// The start picker's search with this id.
     Search(u64),
     /// The composer's search for files, question for commands and image,
@@ -292,17 +342,24 @@ impl Submission {
             Submission::Command(id, _) => Some(Origin::Command(*id)),
             Submission::Setting(id, _) => Some(Origin::Setting(*id)),
             Submission::DraftCommitMessage(thread_id) => Some(Origin::Draft(*thread_id)),
+            Submission::ActOnPullRequest(request) => Some(Origin::PullRequest(
+                (request.thread_id, request.number),
+                request.id,
+            )),
+            Submission::ReadPullRequestOptions(request) => Some(Origin::Options(request.id)),
             Submission::FindStartPoints { search, .. } => Some(Origin::Search(*search)),
             Submission::FindFiles { id, .. } => Some(Origin::Files(*id)),
             Submission::ListCommands { id, .. } => Some(Origin::Commands(*id)),
             Submission::SaveImage { id, .. } => Some(Origin::Image(*id)),
             Submission::CheckProviders
             | Submission::Reconnect
+            | Submission::RefreshPullRequests
             | Submission::StageFiles { .. }
             | Submission::ReadChanges { .. }
             | Submission::ReadChangeSources(_)
             | Submission::Follow(_)
             | Submission::FollowSubagent(_)
+            | Submission::FollowPullRequests(..)
             | Submission::ReadTranscript { .. } => None,
         }
     }
@@ -317,6 +374,11 @@ impl Origin {
             Origin::Draft(thread_id) => Update::CommitDraft {
                 thread_id,
                 draft: Err(problem(&outcome)),
+            },
+            Origin::PullRequest(key, id) => Update::PullRequestActed { key, id, outcome },
+            Origin::Options(id) => Update::PullRequestOptions {
+                id,
+                options: Err(outcome),
             },
             Origin::Search(search) => Update::StartPoints {
                 search,
@@ -349,6 +411,12 @@ impl Origin {
                 Update::CommitDraft {
                     thread_id,
                     draft: Ok((subject, body)),
+                }
+            }
+            (Origin::Options(id), Reply::PullRequestOptions(options)) => {
+                Update::PullRequestOptions {
+                    id,
+                    options: Ok(options),
                 }
             }
             (
@@ -406,6 +474,19 @@ impl CommandSender {
         self.submit(Submission::CheckProviders)
     }
 
+    /// Read every thread's pull request, and the followed panel's, again
+    /// now; they arrive as [`Update::Github`], [`Update::PullRequests`] and
+    /// [`Update::PullRequest`]. Dropped while not connected.
+    pub fn refresh_pull_requests(&self) {
+        let _ = self.submit(Submission::RefreshPullRequests);
+    }
+
+    /// Do what `request` says to a pull request; what became of it
+    /// arrives as [`Update::PullRequestActed`].
+    pub fn act_on_pull_request(&self, request: PullRequestRequest) -> Result<(), String> {
+        self.submit(Submission::ActOnPullRequest(request))
+    }
+
     /// Read `thread_id`'s changes from `source`; they arrive as
     /// [`Update::Changes`]. Dropped while not connected.
     pub fn read_changes(&self, request_id: u64, thread_id: ThreadId, source: WireChangesSource) {
@@ -444,6 +525,20 @@ impl CommandSender {
     /// and [`Update::SubagentChanged`], now and after every reconnect.
     pub fn watch_subagent(&self, subagent: Option<(ThreadId, String)>) {
         let _ = self.submit(Submission::FollowSubagent(subagent));
+    }
+
+    /// Read what `request` asks about; it arrives as
+    /// [`Update::PullRequestOptions`].
+    pub fn read_pull_request_options(&self, request: OptionsRequest) -> Result<(), String> {
+        self.submit(Submission::ReadPullRequestOptions(request))
+    }
+
+    /// Follow `followed`: a thread's pull requests (none: stop), one of
+    /// them and its diffs. They arrive as [`Update::PullRequests`],
+    /// [`Update::PullRequest`] and [`Update::PullRequestChanges`], now,
+    /// every minute and after every reconnect.
+    pub fn watch_pull_requests(&self, followed: Followed) {
+        let _ = self.submit(Submission::FollowPullRequests(followed));
     }
 
     /// Ask for the page of `thread_id`'s turns before `before`; it arrives
@@ -539,11 +634,13 @@ pub fn start(url: String) -> std::io::Result<Connection> {
 }
 
 /// What the UI follows, followed again on every connection: a thread's
-/// transcript (with its tasks), and a subagent.
+/// transcript (with its tasks), a subagent, and the Pull requests
+/// panel's thread and pull request.
 #[derive(Debug, Default)]
 struct Following {
     thread: Option<ThreadId>,
     subagent: Option<(ThreadId, String)>,
+    pull_requests: Followed,
 }
 
 /// Why the loop stopped serving a connection.
@@ -646,6 +743,11 @@ async fn serve(
     {
         return Stop::Lost(err.to_string());
     }
+    if following.pull_requests.thread_id.is_some()
+        && let Err(err) = watch(&mut client, following.pull_requests).await
+    {
+        return Stop::Lost(err.to_string());
+    }
     let stop = loop {
         // Both branches are cancel-safe: `next_message` loses nothing when
         // dropped before a frame arrives, and `recv` never loses a command.
@@ -734,6 +836,17 @@ async fn serve(
                         seq,
                         entry,
                     })) => Update::SubagentChanged { thread_id, task_id, seq, entry: *entry },
+                    Ok(Incoming::Message(ServerMessage::PullRequests { thread_id, list })) => {
+                        Update::PullRequests { thread_id, list }
+                    }
+                    Ok(Incoming::Message(ServerMessage::PullRequest { thread_id, number, view })) => {
+                        Update::PullRequest { thread_id, number, view }
+                    }
+                    Ok(Incoming::Message(ServerMessage::PullRequestChanges {
+                        thread_id,
+                        number,
+                        changes,
+                    })) => Update::PullRequestChanges { thread_id, number, changes },
                     // The daemon is about to close the connection.
                     Ok(Incoming::Message(ServerMessage::Error { message })) => break Stop::Lost(message),
                     // Nothing else is sent once connected.
@@ -770,6 +883,10 @@ async fn serve(
                                 None => Ok(()),
                             },
                         }
+                    }
+                    Submission::FollowPullRequests(followed) => {
+                        following.pull_requests = followed;
+                        watch(&mut client, followed).await
                     }
                     Submission::ReadTranscript { thread_id, before } => {
                         client.read_transcript(thread_id, before).await
@@ -825,6 +942,33 @@ async fn serve(
                         }
                     }
                     Submission::CheckProviders => client.check_providers().await,
+                    Submission::RefreshPullRequests => client.refresh_pull_requests().await,
+                    Submission::ActOnPullRequest(request) => {
+                        let PullRequestRequest {
+                            id,
+                            thread_id,
+                            repository,
+                            number,
+                            action,
+                        } = request;
+                        let origin = Origin::PullRequest((thread_id, number), id);
+                        client
+                            .act_on_pull_request(thread_id, repository, number, action, origin)
+                            .await
+                    }
+                    Submission::ReadPullRequestOptions(request) => {
+                        let (thread_id, number) = request.key;
+                        let origin = Origin::Options(request.id);
+                        client
+                            .read_pull_request_options(
+                                thread_id,
+                                request.repository,
+                                number,
+                                request.field,
+                                origin,
+                            )
+                            .await
+                    }
                     Submission::StageFiles {
                         thread_id,
                         paths,
@@ -866,6 +1010,15 @@ async fn serve(
     stop
 }
 
+async fn watch(
+    client: &mut Client<Origin>,
+    followed: Followed,
+) -> Result<(), oneiric_client::ClientError> {
+    client
+        .watch_pull_requests(followed.thread_id, followed.number, followed.changes)
+        .await
+}
+
 /// Why `outcome` brought no draft, in words for the user.
 fn problem(outcome: &CommandOutcome) -> String {
     match outcome {
@@ -889,6 +1042,8 @@ fn outcome(reply: Reply) -> CommandOutcome {
         // Only a draft request gets this, and it is read as a draft
         // ([`Origin::reply`]) before it gets here.
         Reply::CommitMessageDraft { .. } => CommandOutcome::Accepted,
+        // Only a request for a detail's options gets this, likewise.
+        Reply::PullRequestOptions(_) => CommandOutcome::Accepted,
         // Only a start picker's search gets this, read as such first.
         Reply::StartPoints { .. } => CommandOutcome::Accepted,
         // As do only the composer's questions these.
@@ -942,6 +1097,7 @@ async fn refusing<T>(
                     Submission::Reconnect if reconnects => return Refused::Reconnect,
                     Submission::Follow(thread_id) => following.thread = thread_id,
                     Submission::FollowSubagent(subagent) => following.subagent = subagent,
+                    Submission::FollowPullRequests(followed) => following.pull_requests = followed,
                     // An earlier page, a check of the providers and a git
                     // status refresh are dropped: the next connection sends
                     // the newest page and the git status as it follows the
