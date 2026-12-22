@@ -698,12 +698,6 @@ pub enum ServerMessage {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         bell: bool,
     },
-    /// How many terminals each thread has open, for the threads that have
-    /// any (a terminal thread's own is not counted): once connected, if
-    /// there are any, and whenever that changes. It replaces the last one.
-    TerminalCounts {
-        counts: Vec<terminal::WireTerminalCount>,
-    },
     /// The file a `locate_file` asked for; left out if there is none.
     FileLocated {
         request_id: u64,

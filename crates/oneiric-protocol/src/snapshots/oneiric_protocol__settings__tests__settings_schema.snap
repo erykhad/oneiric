@@ -174,22 +174,28 @@ expression: json_schema()
     "TerminalSettings": {
       "description": "How terminals run. How they look is each client's own.",
       "properties": {
-        "activateVenv": {
-          "default": true,
-          "description": "Looks for .venv, venv, .env and env in the start folder, and puts\nthe first that is a virtual environment on the PATH.",
-          "title": "Activate Python virtual environments",
-          "type": "boolean",
-          "x-oneiric-scope": "user"
-        },
         "arguments": {
           "default": [],
-          "description": "What the shell starts with, separated by spaces: --login for a login\nshell.",
+          "description": "What to start it with, separated by spaces: --login for a login\nshell.",
           "items": {
             "type": "string"
           },
           "title": "Arguments",
           "type": "array",
-          "x-oneiric-scope": "machine"
+          "x-oneiric-scope": "machine",
+          "x-oneiric-under": {
+            "setting": "terminal.shell",
+            "values": [
+              "withArguments"
+            ]
+          }
+        },
+        "detectVenv": {
+          "default": true,
+          "description": "Activates the Python virtual environment in the working directory,\nif there is one: .venv, venv, .env or env.",
+          "title": "Detect virtual environment",
+          "type": "boolean",
+          "x-oneiric-scope": "user"
         },
         "env": {
           "additionalProperties": {
@@ -197,7 +203,7 @@ expression: json_schema()
           },
           "default": {},
           "description": "Added to every terminal, run script and command Claude runs. Values\ncan use $ONEIRIC_WORKTREE, $ONEIRIC_ROOT and $ONEIRIC_PORT, which\noneiricd sets. Applies to what starts after it.",
-          "title": "Variables",
+          "title": "Environment variables",
           "type": "object",
           "x-oneiric-control": "variables",
           "x-oneiric-scope": "machine"
@@ -209,6 +215,35 @@ expression: json_schema()
           "type": "boolean",
           "x-oneiric-scope": "user"
         },
+        "maxScrollHistoryLines": {
+          "default": 10000,
+          "description": "Lines that scrolled away to keep in each terminal; 0 keeps none. New\nterminals follow it.",
+          "format": "uint32",
+          "maximum": 100000,
+          "minimum": 0,
+          "title": "Max scroll history lines",
+          "type": "integer",
+          "x-oneiric-scope": "user",
+          "x-oneiric-unit": "lines"
+        },
+        "program": {
+          "default": null,
+          "description": "The shell to run.",
+          "title": "Program",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-oneiric-control": "program",
+          "x-oneiric-scope": "machine",
+          "x-oneiric-under": {
+            "setting": "terminal.shell",
+            "values": [
+              "program",
+              "withArguments"
+            ]
+          }
+        },
         "restore": {
           "default": true,
           "description": "Reopens each thread's terminals with their scrollback. What was\nrunning does not start again, but for a terminal thread's own\ncommand.",
@@ -216,37 +251,47 @@ expression: json_schema()
           "type": "boolean",
           "x-oneiric-scope": "user"
         },
-        "scrollback": {
-          "default": 10000,
-          "description": "Lines kept per terminal; 0 turns it off. New terminals follow it.",
-          "format": "uint32",
-          "maximum": 100000,
-          "minimum": 0,
-          "title": "Scrollback",
-          "type": "integer",
-          "x-oneiric-scope": "user",
-          "x-oneiric-unit": "lines"
-        },
         "shell": {
-          "default": null,
-          "description": "The shell new terminals run. Unset, the one your system gives you:\nPowerShell on Windows, your login shell elsewhere.",
-          "title": "Program",
-          "type": [
-            "string",
-            "null"
-          ],
-          "x-oneiric-control": "program",
+          "$ref": "#/$defs/TerminalShell",
+          "default": "system",
+          "description": "The shell new terminals open with.",
+          "title": "Shell",
+          "x-oneiric-control": "menu",
           "x-oneiric-scope": "machine"
         },
-        "startIn": {
+        "workingDirectory": {
           "$ref": "#/$defs/TerminalFolder",
           "default": "worktree",
           "description": "Where new terminals open. In the thread's worktree, commands never\ntouch another thread's files.",
-          "title": "Start in",
+          "title": "Working directory",
+          "x-oneiric-control": "menu",
           "x-oneiric-scope": "user"
         }
       },
       "type": "object"
+    },
+    "TerminalShell": {
+      "description": "Which shell a terminal opens with.",
+      "oneOf": [
+        {
+          "const": "system",
+          "description": "The one your system gives you: PowerShell on Windows, your login\nshell elsewhere.",
+          "title": "System",
+          "type": "string"
+        },
+        {
+          "const": "program",
+          "description": "One you choose.",
+          "title": "Program",
+          "type": "string"
+        },
+        {
+          "const": "withArguments",
+          "description": "One you choose, started the way you say.",
+          "title": "With arguments",
+          "type": "string"
+        }
+      ]
     }
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -282,14 +327,15 @@ expression: json_schema()
     "terminal": {
       "$ref": "#/$defs/TerminalSettings",
       "default": {
-        "activateVenv": true,
         "arguments": [],
+        "detectVenv": true,
         "env": {},
         "loadDotEnv": true,
+        "maxScrollHistoryLines": 10000,
+        "program": null,
         "restore": true,
-        "scrollback": 10000,
-        "shell": null,
-        "startIn": "worktree"
+        "shell": "system",
+        "workingDirectory": "worktree"
       },
       "description": "The terminals oneiricd runs: a thread's own, and its scripts'."
     }

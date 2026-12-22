@@ -9,7 +9,7 @@
 //! window asks. What a click asks for comes from the model
 //! ([`SettingsChange`]); the view only passes it on.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use gpui::{
     AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, Hsla, IntoElement,
@@ -33,8 +33,9 @@ use crate::theme::{
 use crate::view_model::settings::card::{CardList, CardMark, StatusCard};
 use crate::view_model::settings::source_control::SourceControl;
 use crate::view_model::settings::{
-    ChoiceOption, ClientPreferences, OWN_VARIABLES, Page, PathValue, Row, RowControl, SECTIONS,
-    SectionId, SectionItem, SettingsChange, SettingsModel, ThemeOption,
+    ChoiceOption, ClientPreferences, GroupItem, OWN_VARIABLES, PROVIDERS_SETUP, Page, PathValue,
+    Row, RowControl, SECTIONS, SOURCE_CONTROL_PROVIDERS, SectionId, SectionItem, SettingsChange,
+    SettingsModel, ThemeOption, VERSION_CONTROL,
 };
 use crate::view_model::{AgentKind, CommandOutcome, SubmissionId};
 use oneiric_protocol::usage::WireProvider;
@@ -96,6 +97,10 @@ const NOT_SET: &str = "Not set";
 const CHANGE_LABEL: &str = "Change…";
 const CHOOSE_PROGRAM: &str = "Choose";
 const CHECK_ICON: &str = "icons/check.svg";
+const CHEVRON_RIGHT_ICON: &str = "icons/chevron-right.svg";
+const CHEVRON_DOWN_ICON: &str = "icons/chevron-down.svg";
+/// Where the sidebar has its chevrons, and the line under one.
+const CHEVRON_COLUMN: Pixels = px(22.);
 /// The theme cards' columns, and the height of the window each draws.
 const THEME_COLUMNS: u16 = 3;
 const THEME_PREVIEW_HEIGHT: Pixels = px(72.);
@@ -106,6 +111,11 @@ pub struct SettingsView {
     model: Entity<SettingsModel>,
     search: Entity<InputState>,
     section: SectionId,
+    /// The heading on its page the user went to, selected in the sidebar in
+    /// its place.
+    group: Option<&'static str>,
+    /// The sections whose headings the sidebar lists.
+    expanded: HashSet<SectionId>,
     focus: FocusHandle,
     /// The fields of the rows that take text, by what each is for
     /// ([`Self::sync_fields`]).
@@ -165,6 +175,8 @@ impl SettingsView {
             search,
             fields: HashMap::new(),
             section: SectionId::default(),
+            group: None,
+            expanded: HashSet::new(),
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
             headings: HashMap::new(),
@@ -197,7 +209,43 @@ impl SettingsView {
             self.scroll.set_offset(gpui::Point::default());
         }
         self.section = id;
+        self.group = None;
         self.set_query("", window, cx);
+    }
+
+    /// Show the page of section `id` from its heading `group` on.
+    pub fn open_group(
+        &mut self,
+        id: SectionId,
+        group: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let drawn = self.section == id && self.query(cx).trim().is_empty();
+        self.select(id, window, cx);
+        self.group = Some(group);
+        self.expanded.insert(id);
+        if drawn {
+            self.go_to(group, window, cx);
+        } else {
+            // Its headings have a place once they were drawn.
+            cx.on_next_frame(window, move |this, window, cx| {
+                this.go_to(group, window, cx)
+            });
+        }
+    }
+
+    /// List section `id`'s headings in the sidebar, or stop listing them.
+    pub fn toggle_section(&mut self, id: SectionId, cx: &mut Context<Self>) {
+        if self.expanded.remove(&id) {
+            // One that is not listed cannot be the one selected.
+            if self.section == id {
+                self.group = None;
+            }
+        } else {
+            self.expanded.insert(id);
+        }
+        cx.notify();
     }
 
     fn set_switch(&mut self, key: &str, on: bool, cx: &mut Context<Self>) {
@@ -378,8 +426,26 @@ impl SettingsView {
         }
     }
 
+    /// A group's heading within a section, as Zed's settings head theirs:
+    /// small, muted, above its rows, and where the sidebar goes to.
+    fn heading(&self, label: &'static str, colors: &OneiricColors, cx: &App) -> AnyElement {
+        div()
+            .id(label)
+            .anchor_scroll(self.headings.get(label).cloned())
+            .h(ControlSize::Field.height())
+            .mt_5()
+            .mb_1()
+            .flex()
+            .items_center()
+            .typography(TextSize::Meta, cx)
+            .font_weight(HEADING_WEIGHT)
+            .text_color(colors.text_muted)
+            .child(label)
+            .into_any_element()
+    }
+
     /// Scroll the page to the heading `group`.
-    pub fn go_to(&mut self, group: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+    fn go_to(&mut self, group: &'static str, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(heading) = self.headings.get(group) {
             heading.scroll_to(window, cx);
             cx.notify();
@@ -471,7 +537,7 @@ impl SettingsView {
 
     fn sidebar(&self, colors: &OneiricColors, query: &str, cx: &mut Context<Self>) -> AnyElement {
         let model = self.model.read(cx);
-        let sections = model.sections(self.section, query);
+        let sections = model.sections((self.section, self.group), &self.expanded, query);
         let (status, tone) = model.status();
         let search = div()
             .h(ControlSize::Field.height())
@@ -508,13 +574,13 @@ impl SettingsView {
         let items: Vec<AnyElement> = sections
             .into_iter()
             .flat_map(|item| {
-                let groups = item.groups.clone();
-                std::iter::once(self.section_item(item, colors, cx)).chain(
-                    groups
-                        .into_iter()
-                        .map(|group| self.group_item(group, colors, cx))
-                        .collect::<Vec<_>>(),
-                )
+                let (id, groups) = (item.id, item.groups.clone());
+                let section = self.section_item(item, colors, cx);
+                let groups = groups
+                    .into_iter()
+                    .map(|group| self.group_item(id, group, colors, cx))
+                    .collect::<Vec<_>>();
+                std::iter::once(section).chain(groups)
             })
             .collect();
         div()
@@ -522,7 +588,6 @@ impl SettingsView {
             .flex_none()
             .flex()
             .flex_col()
-            .gap(px(2.))
             .p_2()
             .border_r_1()
             .border_color(colors.border)
@@ -545,6 +610,9 @@ impl SettingsView {
             .into_any_element()
     }
 
+    /// A section, as Zed's settings list one: a chevron that lists its
+    /// headings, and its name, which opens its page (and
+    /// lists them too on a double click).
     fn section_item(
         &self,
         item: SectionItem,
@@ -553,55 +621,78 @@ impl SettingsView {
     ) -> AnyElement {
         let id = item.id;
         let selector = selector::settings_section(id.as_str());
-        div()
-            .id(SharedString::from(selector.clone()))
-            .h(RowHeight::Menu.height())
-            .flex()
-            .items_center()
-            .gap_2()
-            .px_2()
-            .rounded(Radius::Control.px())
-            .typography(TextSize::Ui, cx)
-            .map(|row| {
-                if item.selected {
-                    row.bg(colors.element_selected).text_color(colors.text)
-                } else {
-                    row.text_color(colors.text_secondary)
-                        .cursor_pointer()
-                        .hover(|style| style.bg(colors.ghost_element_hover))
-                }
-            })
-            .on_click(cx.listener(move |this, _, window, cx| this.select(id, window, cx)))
+        let chevron = {
+            let (label, icon) = if item.expanded {
+                (format!("Collapse {}", item.label), CHEVRON_DOWN_ICON)
+            } else {
+                (format!("Expand {}", item.label), CHEVRON_RIGHT_ICON)
+            };
+            IconButton::new(
+                Tag::new(
+                    selector::settings_section_toggle(id.as_str()),
+                    Role::DisclosureTriangle,
+                    label,
+                ),
+                Icon::empty().path(icon),
+            )
+            .control_size(ControlSize::Chip)
+            .icon_size(IconSize::Small)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                // Not a click on the section too.
+                cx.stop_propagation();
+                this.toggle_section(id, cx);
+            }))
+        };
+        sidebar_line(selector.clone(), item.selected, colors, cx)
+            .on_click(
+                cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
+                    if event.click_count() == 2 {
+                        this.toggle_section(id, cx);
+                    } else {
+                        this.select(id, window, cx);
+                    }
+                }),
+            )
+            .child(
+                div()
+                    .w(CHEVRON_COLUMN)
+                    .flex_none()
+                    .flex()
+                    .justify_center()
+                    .child(chevron),
+            )
             .child(div().flex_1().child(item.label))
             .when(item.has_problem, |row| row.child(dot(colors.error)))
             .tagged(Tag::new(selector, Role::Tab, item.label))
             .into_any_element()
     }
 
-    /// A heading of the open section's page, listed under it (board 5).
+    /// A heading of section `id`'s page, listed under it beside a line that
+    /// runs down from its chevron.
     fn group_item(
         &self,
-        group: &'static str,
+        id: SectionId,
+        item: GroupItem,
         colors: &OneiricColors,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let selector = selector::settings_group(group);
-        let text = colors.text;
-        div()
-            .id(SharedString::from(selector.clone()))
-            .h(ControlSize::Small.height())
-            .flex()
-            .items_center()
-            .pl_5()
-            .pr_2()
-            .rounded(Radius::Control.px())
-            .typography(TextSize::Meta, cx)
-            .text_color(colors.text_muted)
-            .cursor_pointer()
-            .hover(move |style| style.text_color(text))
-            .on_click(cx.listener(move |this, _, window, cx| this.go_to(group, window, cx)))
-            .child(group)
-            .tagged(Tag::new(selector, Role::Link, group))
+        let label = item.label;
+        let selector = selector::settings_group(label);
+        sidebar_line(selector.clone(), item.selected, colors, cx)
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.open_group(id, label, window, cx);
+            }))
+            .child(
+                div()
+                    .w(CHEVRON_COLUMN)
+                    .h_full()
+                    .flex_none()
+                    .flex()
+                    .justify_center()
+                    .child(div().w(px(1.)).h_full().bg(colors.border_variant)),
+            )
+            .child(label)
+            .tagged(Tag::new(selector, Role::Link, label))
             .into_any_element()
     }
 
@@ -638,13 +729,12 @@ impl SettingsView {
             .map(|row| self.row(row, colors, cx))
             .collect();
         let providers: Vec<AnyElement> = providers
-            .map(|list| self.cards(list, selector::SETTINGS_PROVIDERS, colors, cx))
+            .map(|list| {
+                let mut elements = vec![self.heading(PROVIDERS_SETUP, colors, cx)];
+                elements.extend(self.cards(list, selector::SETTINGS_PROVIDERS, colors, cx));
+                elements
+            })
             .unwrap_or_default();
-        // Source Control: its settings under "Repositories", then what
-        // the daemon found.
-        let repositories = source_control
-            .as_ref()
-            .map(|_| group_heading("Repositories", colors, cx).into_any_element());
         let found = source_control
             .map(|found| self.source_control(found, colors, cx))
             .unwrap_or_default();
@@ -677,7 +767,6 @@ impl SettingsView {
                         )
                     })
                     .children(providers)
-                    .children(repositories)
                     .children(rows)
                     .children(found),
             )
@@ -802,14 +891,14 @@ impl SettingsView {
         colors: &OneiricColors,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
-        let mut elements = vec![group_heading("Version control", colors, cx).into_any_element()];
+        let mut elements = vec![self.heading(VERSION_CONTROL, colors, cx)];
         elements.extend(self.cards(
             found.version_control,
             selector::SETTINGS_VERSION_CONTROL,
             colors,
             cx,
         ));
-        elements.push(group_heading("Source control providers", colors, cx).into_any_element());
+        elements.push(self.heading(SOURCE_CONTROL_PROVIDERS, colors, cx));
         elements.extend(self.cards(
             found.providers,
             selector::SETTINGS_SOURCE_CONTROL_PROVIDERS,
@@ -896,16 +985,7 @@ impl SettingsView {
                 controls.child(self.reset_button(&row.key, row.enabled, colors, cx))
             })
             .children(beside);
-        let heading = row.group.map(|group| {
-            div()
-                .id(group)
-                .anchor_scroll(self.headings.get(group).cloned())
-                .pt_4()
-                .pb_2()
-                .typography(TextSize::Ui, cx)
-                .font_weight(HEADING_WEIGHT)
-                .child(group)
-        });
+        let heading = row.group.map(|group| self.heading(group, colors, cx));
         let line = div()
             .flex()
             .flex_wrap()
@@ -914,7 +994,17 @@ impl SettingsView {
             .gap_y(px(10.))
             .py_3p5()
             .border_t_1()
-            .border_color(colors.border)
+            .map(|line| {
+                // As Zed draws what belongs to the choice over it.
+                if row.under {
+                    line.px_4()
+                        .border_dashed()
+                        .border_color(colors.border_variant)
+                        .bg(colors.element_background.opacity(0.4))
+                } else {
+                    line.border_color(colors.border)
+                }
+            })
             .child(about(&row, colors, cx))
             .child(controls)
             .when_some(below, |line, below| line.child(div().w_full().child(below)));
@@ -1603,19 +1693,34 @@ fn cards_placeholder(
         .into_any_element()
 }
 
-/// A group's heading within a section, as Zed's settings head theirs:
-/// small, muted, above its rows.
-fn group_heading(label: &'static str, colors: &OneiricColors, cx: &App) -> gpui::Div {
+/// A line of the sidebar, a section's or a heading's.
+fn sidebar_line(
+    selector: String,
+    selected: bool,
+    colors: &OneiricColors,
+    cx: &App,
+) -> gpui::Stateful<gpui::Div> {
+    let hover = colors.ghost_element_hover;
     div()
-        .h(ControlSize::Field.height())
-        .mt_5()
-        .mb_1()
+        .id(SharedString::from(selector))
+        .h(RowHeight::Menu.height())
+        .flex_none()
         .flex()
         .items_center()
-        .typography(TextSize::Meta, cx)
-        .font_weight(HEADING_WEIGHT)
-        .text_color(colors.text_muted)
-        .child(label)
+        .gap_1p5()
+        .pl_0p5()
+        .pr_2()
+        .rounded(Radius::Control.px())
+        .typography(TextSize::Ui, cx)
+        .cursor_pointer()
+        .map(|row| {
+            if selected {
+                row.bg(colors.element_selected).text_color(colors.text)
+            } else {
+                row.text_color(colors.text_secondary)
+                    .hover(move |style| style.bg(hover))
+            }
+        })
 }
 
 /// The widest a path well grows before it truncates.

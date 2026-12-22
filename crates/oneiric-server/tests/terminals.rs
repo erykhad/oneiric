@@ -15,7 +15,7 @@ use std::time::Duration;
 use oneiric_client::{Client, Incoming, Reply, Resume};
 use oneiric_protocol::terminal::{
     TerminalId, WireBlock, WireBlockState, WireOpenTerminal, WireScript, WireTerminal,
-    WireTerminalCount, WireTerminalKind, WireTerminalState,
+    WireTerminalKind, WireTerminalState,
 };
 use oneiric_protocol::{ProjectId, ServerMessage, ThreadId, WireCommand};
 use oneiric_server::test_support::TestDaemon;
@@ -33,7 +33,6 @@ struct Viewer {
     drawn: HashMap<TerminalId, String>,
     blocks: HashMap<TerminalId, Vec<WireBlock>>,
     scripts: Option<(Vec<WireScript>, Option<String>)>,
-    counts: Vec<WireTerminalCount>,
 }
 
 impl Viewer {
@@ -47,7 +46,6 @@ impl Viewer {
             drawn: HashMap::new(),
             blocks: HashMap::new(),
             scripts: None,
-            counts: Vec::new(),
         }
     }
 
@@ -83,7 +81,6 @@ impl Viewer {
             Incoming::Message(ServerMessage::Scripts {
                 scripts, problem, ..
             }) => self.scripts = Some((scripts, problem)),
-            Incoming::Message(ServerMessage::TerminalCounts { counts }) => self.counts = counts,
             Incoming::Message(_) => {}
         }
         None
@@ -261,7 +258,8 @@ async fn daemon() -> TestDaemon {
     settings(
         &daemon,
         serde_json::json!({
-            "shell": shell,
+            "shell": "withArguments",
+            "program": shell,
             "arguments": arguments,
             "env": { "GREETING": "port $ONEIRIC_PORT" },
         }),
@@ -299,8 +297,8 @@ async fn settings(daemon: &TestDaemon, terminal: serde_json::Value) {
                 viewer.client.next_message().await.unwrap()
                 && serde_json::to_value(&settings.terminal)
                     .unwrap()
-                    .get("shell")
-                    == terminal.get("shell")
+                    .get("program")
+                    == terminal.get("program")
             {
                 return;
             }
@@ -625,14 +623,6 @@ async fn a_cleared_terminal_shows_nothing_of_before() {
     tokio::time::sleep(Duration::from_secs(2)).await;
     viewer.run(id, "echo new").await;
     let mut late = Viewer::connect(&daemon).await;
-    late.until("the count", |late| {
-        late.counts
-            == [WireTerminalCount {
-                thread_id: thread,
-                count: 1,
-            }]
-    })
-    .await;
     late.watch(thread).await;
     late.until("the screen", |late| late.drawn.contains_key(&id))
         .await;
@@ -660,7 +650,8 @@ async fn a_cleared_terminal_shows_nothing_of_before() {
     assert_eq!(viewer.reply().await, Reply::FileLocated(None));
 
     viewer.close(id, false).await;
-    late.until("no count", |late| late.counts.is_empty()).await;
+    late.until("the close", |late| late.terminals.is_empty())
+        .await;
 }
 
 /// A shell that cannot start after a restart takes nothing with it: what
@@ -689,7 +680,7 @@ async fn a_terminal_outlives_a_shell_that_does_not_start() {
     viewer.until("the agent's command", went_well).await;
     settings(
         &daemon,
-        serde_json::json!({ "shell": "oneiric-no-such-shell" }),
+        serde_json::json!({ "shell": "program", "program": "oneiric-no-such-shell" }),
     )
     .await;
     daemon.restart().await;
@@ -719,7 +710,7 @@ async fn a_terminal_outlives_a_shell_that_does_not_start() {
     let (program, arguments) = self::shell();
     settings(
         &daemon,
-        serde_json::json!({ "shell": program, "arguments": arguments }),
+        serde_json::json!({ "shell": "withArguments", "program": program, "arguments": arguments }),
     )
     .await;
     viewer.client.restart_terminal(shell).await.unwrap();
@@ -743,7 +734,7 @@ async fn a_shell_that_marks_nothing_still_shows_that_it_runs_something() {
     let daemon = TestDaemon::start().await;
     settings(
         &daemon,
-        serde_json::json!({ "shell": shell, "arguments": ["-i"] }),
+        serde_json::json!({ "shell": "withArguments", "program": shell, "arguments": ["-i"] }),
     )
     .await;
     let root = tempfile::tempdir().unwrap();
@@ -828,7 +819,8 @@ async fn a_shell_kept_from_marking_is_typed_into_all_the_same() {
     settings(
         &daemon,
         serde_json::json!({
-            "shell": shell,
+            "shell": "withArguments",
+            "program": shell,
             "arguments": ["-i"],
             "env": { "HOME": home.path().to_str().unwrap() },
         }),
@@ -858,7 +850,7 @@ async fn a_shell_that_is_not_there_says_so() {
     let daemon = TestDaemon::start().await;
     settings(
         &daemon,
-        serde_json::json!({ "shell": "oneiric-no-such-shell" }),
+        serde_json::json!({ "shell": "program", "program": "oneiric-no-such-shell" }),
     )
     .await;
     let root = tempfile::tempdir().unwrap();

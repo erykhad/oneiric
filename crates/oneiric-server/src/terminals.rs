@@ -18,7 +18,7 @@
 //! a thread's in [`Inner::opening`], [`Inner::saving`],
 //! [`Inner::threads`], a terminal's [`Live`], [`Inner::channels`].
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -27,7 +27,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use oneiric_core::{DecideError, TerminalPlace, ThreadId, WorkingFolder};
 use oneiric_engine::EngineHandle;
-use oneiric_protocol::settings::{TerminalFolder, TerminalSettings};
+use oneiric_protocol::settings::{TerminalFolder, TerminalSettings, TerminalShell};
 use oneiric_protocol::terminal::{
     WireBlock, WireBlockState, WireOpenTerminal, WireScript, WireTerminal, WireTerminalKind,
     WireTerminalState,
@@ -103,16 +103,11 @@ struct Inner {
     /// Where what happens to the terminals of a thread someone follows is
     /// told.
     channels: Mutex<HashMap<ThreadId, broadcast::Sender<What>>>,
-    /// How many terminals are open in each thread that has any.
-    counts: watch::Sender<Counts>,
     /// Something happened in a shell that does not mark its commands
     /// ([`Terminals::look`]).
     stirred: Notify,
     next: AtomicU64,
 }
-
-/// How many terminals each thread has open, its agent's own left out.
-pub(crate) type Counts = BTreeMap<ThreadId, u32>;
 
 /// What happened to a thread's terminals.
 #[derive(Debug, Clone)]
@@ -254,7 +249,6 @@ impl Terminals {
                 threads: Mutex::default(),
                 ports: Mutex::default(),
                 channels: Mutex::default(),
-                counts: watch::channel(Counts::new()).0,
                 stirred: Notify::new(),
                 next: AtomicU64::new(u64::try_from(now).unwrap_or(1)),
             }),
@@ -414,31 +408,9 @@ impl Terminals {
         }
     }
 
-    /// How many terminals each thread has open, now and as that changes.
-    pub(crate) fn counts(&self) -> watch::Receiver<Counts> {
-        self.inner.counts.subscribe()
-    }
-
     /// `thread_id` has more or fewer terminals: tell of it.
     fn listed(&self, thread_id: ThreadId) {
         self.tell(thread_id, What::List);
-        // Held, so counts are told in the order they came to be.
-        let threads = lock(&self.inner.threads);
-        let count = threads.get(&thread_id).map_or(0, |terminals| {
-            let counted = |terminal: &&Terminal| {
-                terminal.left.is_none()
-                    && !matches!(terminal.about.kind, WireTerminalKind::Agent { .. })
-            };
-            u32::try_from(terminals.iter().filter(counted).count()).unwrap_or(u32::MAX)
-        });
-        self.inner.counts.send_if_modified(|counts| {
-            let before = if count == 0 {
-                counts.remove(&thread_id)
-            } else {
-                counts.insert(thread_id, count)
-            };
-            before.unwrap_or(0) != count
-        });
     }
 
     fn settings(&self) -> TerminalSettings {
@@ -530,7 +502,7 @@ impl Terminals {
             Ok(start) => start,
             Err(why) => {
                 tracing::warn!(%thread_id, ?why, "a terminal's shell cannot start");
-                let program = PathBuf::from(self.settings().shell.unwrap_or_default());
+                let program = PathBuf::from(self.settings().program.unwrap_or_default());
                 let terminal = Terminal::ended(names, purpose, program, screen);
                 lock(&terminal.about.live).say(why.why());
                 return terminal;
@@ -981,7 +953,13 @@ impl Terminals {
             )));
         }
         let settings = self.settings();
-        let program = match purpose.agents_shell.then(agents_shell).flatten() {
+        let agents = purpose.agents_shell.then(agents_shell).flatten();
+        // The arguments are for the user's own.
+        let arguments = match settings.shell {
+            TerminalShell::WithArguments if agents.is_none() => settings.arguments.clone(),
+            _ => Vec::new(),
+        };
+        let program = match agents {
             Some(program) => program,
             None => users_shell(&settings)?,
         };
@@ -1000,9 +978,9 @@ impl Terminals {
                 if let Err(err) = shell::write_scripts(&self.inner.shell_scripts) {
                     tracing::warn!(%err, "shells will not mark their commands");
                 }
-                let args = match settings.arguments.is_empty() {
+                let args = match arguments.is_empty() {
                     true => shell::default_args(kind),
-                    false => settings.arguments,
+                    false => arguments,
                 };
                 kind.interactive(&args, &self.inner.shell_scripts)
             }
@@ -1016,7 +994,7 @@ impl Terminals {
                 .filter(|_| settings.load_dot_env)
                 .map(|root| Path::new(root.as_str()).join(".env")),
             venv: settings
-                .activate_venv
+                .detect_venv
                 .then(|| find_venv(&purpose.folder))
                 .flatten()
                 .filter(|venv| !came_with_the_repository(&purpose.folder, venv)),
@@ -1180,12 +1158,12 @@ impl Terminals {
     }
 
     fn scrollback(&self) -> usize {
-        usize::try_from(self.settings().scrollback).unwrap_or(usize::MAX)
+        usize::try_from(self.settings().max_scroll_history_lines).unwrap_or(usize::MAX)
     }
 
     /// Where the settings have a shell in `place` start.
     fn start_folder(&self, place: &TerminalPlace) -> PathBuf {
-        match (self.settings().start_in, &place.project) {
+        match (self.settings().working_directory, &place.project) {
             (TerminalFolder::Project, Some(root)) => PathBuf::from(root.as_str()),
             (TerminalFolder::Home, _) => home(),
             _ => folder_of(&place.folder),
@@ -1496,9 +1474,9 @@ fn came_with_the_repository(folder: &Path, venv: &Path) -> bool {
 /// The shell the settings name, or the system's.
 fn users_shell(settings: &TerminalSettings) -> Result<PathBuf, Refusal> {
     let find = |name: &str| oneiric_process::resolve_program(name).ok();
-    let Some(program) = settings
-        .shell
-        .as_deref()
+    let chosen = settings.program.as_deref();
+    let Some(program) = chosen
+        .filter(|_| settings.shell != TerminalShell::System)
         .map(str::trim)
         .filter(|program| !program.is_empty())
     else {

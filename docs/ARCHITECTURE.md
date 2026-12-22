@@ -267,15 +267,14 @@ folder, a command starting or ending, a port). One that falls behind gets
 the screens again. Watching opens what was kept from before a restart, and
 a terminal thread's own terminal. `open_terminal`, `terminal_input`,
 `resize_terminal`, `clear_terminal`, `restart_terminal` and
-`close_terminal` act on them, `locate_file` finds a file their text names,
-and `read_scripts` and `edit_scripts` are for the project's scripts. How
-many terminals each thread has open goes to every client
-(`terminal_counts`). A command that
+`close_terminals` act on them, `locate_file` finds a file their text names,
+and `read_scripts` and `edit_scripts` are for the project's scripts. A
+command that
 ends in the followed thread's terminal, or a bell, reads its git status
 again. `Terminals::follow` closes a deleted or archived thread's.
 
 The desktop's panel (`views::terminals`, over `view_model::terminals`) is
-under the conversation, or beside it (`terminal.dock`), toggled with
+under the conversation, toggled with
 Ctrl+` or the status bar's button, open or not for each thread. It is
 followed only while it can be seen. Its tabs are the terminals (those with
 the same `tab` side by side) and, last, the commands the agent ran, drawn

@@ -25,16 +25,18 @@
 //! or changes them, so each lives in one place. Each one's row, choices and
 //! reset are its [`ClientPreference`] variant's.
 
+use std::collections::HashSet;
+
 use oneiric_protocol::github::WireGithub;
 use oneiric_protocol::providers::WireProviderStatus;
 use oneiric_protocol::settings::{
     ClaudeSettings, GitSettings, LogLevel, SettingControl, SettingDefinition, SettingOverride,
-    SettingStatus, Settings, definitions,
+    SettingStatus, Settings, TerminalSettings, definitions,
 };
 use oneiric_protocol::usage::WireProvider;
 
 use super::terminal_preferences::{
-    PREFERENCES, PreferenceControl, PreferenceRow, TerminalPreferences,
+    CUSTOM_LINE_HEIGHT, PREFERENCES, PreferenceControl, PreferenceRow, TerminalPreferences,
 };
 use super::{CommandOutcome, ConnectionStatus, NOT_CONNECTED, SubmissionId, ThemeId, Tone};
 
@@ -86,7 +88,7 @@ pub struct SettingWrite {
 }
 
 /// A page of the window, listed in its sidebar.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum SectionId {
     /// The window opens on it.
     #[default]
@@ -119,10 +121,17 @@ pub struct SectionDef {
     /// Its rows' keys (settings' dotted keys, client preferences' keys), in
     /// the order it lists them.
     pub keys: &'static [&'static str],
-    /// The headings over its rows, each with the key of its first; none
-    /// for a section short enough without.
-    pub groups: &'static [(&'static str, &'static str)],
+    /// The headings on its page, listed under it in the sidebar, each with
+    /// the key of the first row under it, or none where the page has it over
+    /// something else.
+    pub groups: &'static [(&'static str, Option<&'static str>)],
 }
+
+/// The headings over what the daemon found, not over a setting: the
+/// providers', and Source Control's two.
+pub const PROVIDERS_SETUP: &str = "Setup";
+pub const VERSION_CONTROL: &str = "Version control";
+pub const SOURCE_CONTROL_PROVIDERS: &str = "Source control providers";
 
 /// Every section, in sidebar order: the daemon's settings, then this app's
 /// client preferences (as the design canvas orders them). Every setting and
@@ -139,14 +148,22 @@ pub const SECTIONS: &[SectionDef] = &[
             "providers.claude.permissionMode",
             "providers.claude.autoResume",
         ],
-        groups: &[],
+        groups: &[
+            (PROVIDERS_SETUP, None),
+            ("Defaults", Some("providers.claude.model")),
+            ("Usage limits", Some("providers.claude.autoResume")),
+        ],
     },
     SectionDef {
         id: SectionId::SourceControl,
         label: "Source Control",
         intro: "How threads use git, and where pull requests come from.",
         keys: &["git.setupScript", "git.confirmDefaultBranchCommit"],
-        groups: &[],
+        groups: &[
+            ("Repositories", Some("git.setupScript")),
+            (VERSION_CONTROL, None),
+            (SOURCE_CONTROL_PROVIDERS, None),
+        ],
     },
     SectionDef {
         id: SectionId::Terminal,
@@ -155,44 +172,35 @@ pub const SECTIONS: &[SectionDef] = &[
                 oneiricd’s; how they look is this app’s, on this device.",
         keys: &[
             "terminal.shell",
+            "terminal.program",
             "terminal.arguments",
-            "terminal.startIn",
-            "terminal.activateVenv",
+            "terminal.workingDirectory",
             "terminal.env",
             "terminal.loadDotEnv",
-            "terminal.fontFamily",
+            "terminal.detectVenv",
             "terminal.fontSize",
-            "terminal.fontWeight",
-            "terminal.lineHeight",
-            "terminal.customLineHeight",
-            "terminal.ligatures",
+            "terminal.fontFamily",
             "terminal.fontFallbacks",
-            "terminal.cursorShape",
-            "terminal.cursorBlinking",
-            "terminal.dock",
-            "terminal.defaultHeight",
-            "terminal.defaultWidth",
-            "terminal.scrollbar",
-            "terminal.titleInTab",
-            "terminal.minimumContrast",
-            "terminal.countBadge",
+            "terminal.fontWeight",
+            "terminal.ligatures",
+            "terminal.lineHeight",
+            CUSTOM_LINE_HEIGHT,
+            "terminal.alternateScroll",
+            "terminal.optionAsMeta",
             "terminal.copyOnSelect",
             "terminal.keepSelectionOnCopy",
-            "terminal.optionAsMeta",
-            "terminal.alternateScroll",
             "terminal.links",
             "terminal.bell",
-            "terminal.scrollback",
-            "terminal.restore",
             "terminal.askBeforeClosing",
             "terminal.agentCommands",
+            "terminal.maxScrollHistoryLines",
+            "terminal.restore",
         ],
         groups: &[
-            ("Shell", "terminal.shell"),
-            ("Environment variables", "terminal.env"),
-            ("Font", "terminal.fontFamily"),
-            ("Display", "terminal.cursorShape"),
-            ("Behavior", "terminal.copyOnSelect"),
+            ("Environment", Some("terminal.shell")),
+            ("Font", Some("terminal.fontSize")),
+            ("Behavior settings", Some("terminal.alternateScroll")),
+            ("Advanced settings", Some("terminal.maxScrollHistoryLines")),
         ],
     },
     SectionDef {
@@ -200,14 +208,14 @@ pub const SECTIONS: &[SectionDef] = &[
         label: "Logging",
         intro: "How much oneiricd records about what it does.",
         keys: &["log.level"],
-        groups: &[],
+        groups: &[("Daemon log", Some("log.level"))],
     },
     SectionDef {
         id: SectionId::Appearance,
         label: "Appearance",
         intro: "How this app looks on this device. Kept with this app, not in oneiricd’s settings.json.",
         keys: &[THEME_KEY],
-        groups: &[],
+        groups: &[("Colors", Some(THEME_KEY))],
     },
 ];
 
@@ -283,6 +291,7 @@ impl ClientPreference {
             scope: RowScope::ClientPreference,
             section,
             group: None,
+            under: self.key() == CUSTOM_LINE_HEIGHT,
             modified,
             overridden: None,
             control,
@@ -415,9 +424,21 @@ pub struct SectionItem {
     pub selected: bool,
     /// The daemon could not use a setting of this section.
     pub has_problem: bool,
-    /// The headings on its page, listed under it while it is open.
-    pub groups: Vec<&'static str>,
+    /// The headings on its page, listed under it while it is expanded.
+    pub groups: Vec<GroupItem>,
+    /// Whether it lists them.
+    pub expanded: bool,
 }
+
+/// A heading of a section's page, in the sidebar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupItem {
+    pub label: &'static str,
+    pub selected: bool,
+}
+
+/// What the sidebar has selected: a section, or a heading on its page.
+pub type Place = (SectionId, Option<&'static str>);
 
 /// A row on the page: one setting or one client preference.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -431,6 +452,8 @@ pub struct Row {
     pub section: Option<&'static str>,
     /// The heading over it, if it is the first under one.
     pub group: Option<&'static str>,
+    /// It says more of the row before it, which it is drawn under.
+    pub under: bool,
     /// It is not at its default: the settings file sets it, or a client
     /// preference has another value (it can be reset).
     pub modified: bool,
@@ -747,24 +770,39 @@ impl SettingsModel {
         }
     }
 
-    /// The sidebar's sections, `selected` one marked unless a search is on.
-    pub fn sections(&self, selected: SectionId, query: &str) -> Vec<SectionItem> {
+    /// The sidebar's sections, what is `selected` marked unless a search is
+    /// on, and those `expanded` with the headings on their pages. A search
+    /// expands every one, as Zed's does.
+    pub fn sections(
+        &self,
+        selected: Place,
+        expanded: &HashSet<SectionId>,
+        query: &str,
+    ) -> Vec<SectionItem> {
         let searching = !query.trim().is_empty();
+        let is = |place: Place| !searching && place == selected;
         SECTIONS
             .iter()
-            .map(|section| SectionItem {
-                id: section.id,
-                label: section.label,
-                selected: !searching && section.id == selected,
-                has_problem: section.keys.iter().any(|key| {
-                    self.status_of(key)
-                        .is_some_and(|status| !status.problems.is_empty())
-                }),
-                groups: if !searching && section.id == selected {
-                    section.groups.iter().map(|(group, _)| *group).collect()
-                } else {
-                    Vec::new()
-                },
+            .map(|section| {
+                let id = section.id;
+                let opens = searching || expanded.contains(&id);
+                let groups = section.groups.iter().filter(|_| opens);
+                SectionItem {
+                    id,
+                    label: section.label,
+                    selected: is((id, None)),
+                    has_problem: section.keys.iter().any(|key| {
+                        self.status_of(key)
+                            .is_some_and(|status| !status.problems.is_empty())
+                    }),
+                    groups: groups
+                        .map(|(label, _)| GroupItem {
+                            label,
+                            selected: is((id, Some(label))),
+                        })
+                        .collect(),
+                    expanded: opens,
+                }
             })
             .collect()
     }
@@ -783,7 +821,10 @@ impl SettingsModel {
                 .keys
                 .iter()
                 .filter_map(|key| {
-                    let group = section.groups.iter().find(|(_, first)| first == key);
+                    let group = section
+                        .groups
+                        .iter()
+                        .find(|(_, first)| *first == Some(*key));
                     let mut row = self.row(key, None, &current)?;
                     row.group = group.map(|(group, _)| *group);
                     Some(row)
@@ -880,6 +921,13 @@ impl SettingsModel {
             return Some(preference.row(section, current));
         }
         let def = self.definition(key).cloned()?;
+        // One that means nothing now is not there.
+        if let Some(under) = &def.under {
+            let other = self.value_of(&under.setting)?.as_str()?;
+            if !under.values.iter().any(|value| value == other) {
+                return None;
+            }
+        }
         let value = self.value_of(key).and_then(|value| value.as_str());
         let mut note = None;
         let control = match def.control {
@@ -918,7 +966,7 @@ impl SettingsModel {
                 code: true,
             }),
             SettingControl::Variables => RowControl::Variables(self.variables(key)),
-            SettingControl::Plain => {
+            SettingControl::Plain | SettingControl::Menu => {
                 note = def
                     .choices
                     .iter()
@@ -929,16 +977,19 @@ impl SettingsModel {
                             danger: choice.danger,
                         })
                     });
-                RowControl::Choice(
-                    def.choices
-                        .iter()
-                        .map(|choice| ChoiceOption {
-                            value: choice.value.clone(),
-                            label: choice.title.clone().unwrap_or_else(|| label(&choice.value)),
-                            selected: value == Some(choice.value.as_str()),
-                        })
-                        .collect(),
-                )
+                let options = def
+                    .choices
+                    .iter()
+                    .map(|choice| ChoiceOption {
+                        value: choice.value.clone(),
+                        label: choice.title.clone().unwrap_or_else(|| label(&choice.value)),
+                        selected: value == Some(choice.value.as_str()),
+                    })
+                    .collect();
+                match def.control {
+                    SettingControl::Menu => RowControl::Menu(options),
+                    _ => RowControl::Choice(options),
+                }
             }
         };
         let status = self.status_of(key);
@@ -949,6 +1000,7 @@ impl SettingsModel {
             scope: def.scope.into(),
             section,
             group: None,
+            under: def.under.is_some(),
             modified: status.is_some_and(|status| status.set_in_file),
             overridden: status
                 .and_then(|status| status.overridden_by.as_ref())
@@ -1247,6 +1299,19 @@ impl SettingsModel {
         model
     }
 
+    /// [`Self::fixture`] at the default level, with `terminal` as the
+    /// settings about terminals; for the gallery and tests.
+    pub fn fixture_with_terminal(terminal: TerminalSettings) -> Self {
+        let mut model = Self::default();
+        model.set_status(ConnectionStatus::Connected);
+        let settings = Settings {
+            terminal,
+            ..Settings::default()
+        };
+        model.show(settings, "v1".into(), Vec::new(), Vec::new());
+        model
+    }
+
     /// [`Self::fixture`] at the default level, with Claude's path set to
     /// `path` (in the file, when given) and its setup as `status` has it;
     /// for the gallery and tests.
@@ -1328,6 +1393,8 @@ fn overridden(by: &SettingOverride) -> String {
 
 #[cfg(test)]
 mod tests {
+    use oneiric_protocol::settings::TerminalShell;
+
     use super::*;
 
     fn options(row: &Row) -> Vec<ChoiceOption> {
@@ -1352,7 +1419,7 @@ mod tests {
     /// in the search box.
     fn logging(model: &SettingsModel, query: &str) -> SectionItem {
         model
-            .sections(SectionId::Logging, query)
+            .sections((SectionId::Logging, None), &HashSet::new(), query)
             .into_iter()
             .find(|section| section.id == SectionId::Logging)
             .unwrap()
@@ -2259,35 +2326,25 @@ mod tests {
         );
     }
 
-    /// A connected model whose `terminal` settings are `terminal`.
-    fn with_terminal(terminal: oneiric_protocol::settings::TerminalSettings) -> SettingsModel {
-        let mut model = SettingsModel::default();
-        model.set_status(ConnectionStatus::Connected);
-        let settings = Settings {
-            terminal,
-            ..Settings::default()
-        };
-        model.show(settings, "v1".into(), Vec::new(), Vec::new());
-        model
-    }
-
     #[test]
     fn terminal_rows_are_the_daemons_settings_and_this_apps_preferences() {
-        let model = with_terminal(oneiric_protocol::settings::TerminalSettings {
+        let model = SettingsModel::fixture_with_terminal(TerminalSettings {
+            shell: TerminalShell::WithArguments,
             arguments: vec!["--login".into(), "-i".into()],
             ..Default::default()
         });
         let page = page(&model, SectionId::Terminal, "");
         let row = |key: &str| page.rows.iter().find(|row| row.key == key).unwrap();
         assert_eq!(
-            row("terminal.shell").control,
+            row("terminal.program").control,
             RowControl::Path(PathValue::Unset)
         );
+        assert!(row("terminal.program").under && !row("terminal.shell").under);
         assert!(matches!(
             &row("terminal.arguments").control,
             RowControl::Text(field) if field.value.as_deref() == Some("--login -i")
         ));
-        let RowControl::Number(scrollback) = &row("terminal.scrollback").control else {
+        let RowControl::Number(scrollback) = &row("terminal.maxScrollHistoryLines").control else {
             panic!("the scrollback is a number");
         };
         assert_eq!(
@@ -2297,17 +2354,16 @@ mod tests {
         assert_eq!(scrollback.read("20,000"), Some(20_000));
         assert_eq!(scrollback.read("999999999"), Some(100_000));
         assert_eq!(scrollback.read("many"), None);
-        assert_eq!(row("terminal.scrollback").scope, RowScope::User);
+        assert_eq!(row("terminal.maxScrollHistoryLines").scope, RowScope::User);
         assert_eq!(row("terminal.fontSize").scope, RowScope::ClientPreference);
         let headings: Vec<&str> = page.rows.iter().filter_map(|row| row.group).collect();
         assert_eq!(
             headings,
             [
-                "Shell",
-                "Environment variables",
+                "Environment",
                 "Font",
-                "Display",
-                "Behavior"
+                "Behavior settings",
+                "Advanced settings"
             ]
         );
         // A row that says nothing now is not there.
@@ -2317,20 +2373,83 @@ mod tests {
                 .iter()
                 .any(|row| row.key == "terminal.customLineHeight")
         );
-        let open = model.sections(SectionId::Terminal, "");
-        let open = open.iter().find(|item| item.id == SectionId::Terminal);
-        assert_eq!(open.unwrap().groups.len(), 5);
+    }
+
+    /// As Zed's: the program shows once one is to be chosen, its arguments
+    /// once they are to be given.
+    #[test]
+    fn a_shells_own_rows_show_under_it_as_it_is_chosen() {
+        let under = |shell| {
+            let model = SettingsModel::fixture_with_terminal(TerminalSettings {
+                shell,
+                ..Default::default()
+            });
+            let page = page(&model, SectionId::Terminal, "");
+            let under = page.rows.iter().filter(|row| row.under);
+            under.map(|row| row.title.clone()).collect::<Vec<_>>()
+        };
+        assert!(under(TerminalShell::System).is_empty());
+        assert_eq!(under(TerminalShell::Program), ["Program"]);
+        assert_eq!(
+            under(TerminalShell::WithArguments),
+            ["Program", "Arguments"]
+        );
+        let model = SettingsModel::fixture_with_terminal(Default::default());
+        let page = page(&model, SectionId::Terminal, "");
+        let RowControl::Menu(options) = &page.rows[0].control else {
+            panic!("the shell is chosen in a menu");
+        };
+        let labels: Vec<&str> = options.iter().map(|option| &*option.label).collect();
+        assert_eq!(labels, ["System", "Program", "With arguments"]);
+        assert!(options[0].selected);
+    }
+
+    #[test]
+    fn a_section_lists_its_headings_while_it_is_expanded() {
+        let model = SettingsModel::fixture_with_terminal(Default::default());
+        let font = (SectionId::Terminal, Some("Font"));
+        let listed = |expanded: &[SectionId], query| {
+            let expanded = expanded.iter().copied().collect();
+            let sections = model.sections(font, &expanded, query);
+            sections
+                .into_iter()
+                .find(|item| item.id == SectionId::Terminal)
+                .unwrap()
+        };
+        let closed = listed(&[], "");
+        assert_eq!((closed.expanded, closed.groups.len()), (false, 0));
+        let open = listed(&[SectionId::Terminal], "");
+        assert!(open.expanded && !open.selected);
+        let selected = open.groups.iter().filter(|group| group.selected);
+        assert_eq!(
+            selected.map(|group| group.label).collect::<Vec<_>>(),
+            ["Font"]
+        );
+        let searched = listed(&[], "size");
+        assert_eq!((searched.expanded, searched.groups.len()), (true, 4));
+        // Every section has some, each over a setting of its own if any.
+        for section in SECTIONS {
+            assert!(!section.groups.is_empty(), "{}", section.label);
+            let mut over = section.groups.iter().filter_map(|(_, key)| *key);
+            assert!(over.all(|key| section.keys.contains(&key)));
+        }
     }
 
     #[test]
     fn what_is_typed_becomes_the_settings_own_kind_of_value() {
         let current = ClientPreferences::default();
-        let mut model = with_terminal(Default::default());
+        let mut model = SettingsModel::fixture_with_terminal(TerminalSettings {
+            shell: TerminalShell::WithArguments,
+            ..Default::default()
+        });
         assert_eq!(
-            model.type_value("terminal.scrollback", "10000", &current),
+            model.type_value("terminal.maxScrollHistoryLines", "10000", &current),
             None
         );
-        assert_eq!(model.type_value("terminal.scrollback", "x", &current), None);
+        assert_eq!(
+            model.type_value("terminal.maxScrollHistoryLines", "x", &current),
+            None
+        );
         let (_, write) = write_of(
             model
                 .type_value("terminal.arguments", " -l  -i ", &current)
@@ -2344,19 +2463,20 @@ mod tests {
         assert_eq!(changed.font_size, 72);
         let changed = model.set_switch("terminal.ligatures", true, &current);
         assert!(matches!(changed, Some(SettingsChange::Terminal(t)) if t.ligatures));
-        let changed = model.choose("terminal.dock", "left", current);
+        let changed = model.choose("terminal.bell", "system", current);
         assert!(matches!(changed, Some(SettingsChange::Terminal(_))));
     }
 
     #[test]
     fn a_variable_is_set_and_taken_out_with_the_rest_kept() {
-        let settings = || oneiric_protocol::settings::TerminalSettings {
+        let settings = || TerminalSettings {
             env: [("A".to_owned(), "1".to_owned())].into(),
             ..Default::default()
         };
         let key = "terminal.env";
         let written = |name: &str, value: Option<&str>| {
-            let change = with_terminal(settings()).set_variable(key, name, value)?;
+            let change =
+                SettingsModel::fixture_with_terminal(settings()).set_variable(key, name, value)?;
             write_of(change).1.value
         };
         assert_eq!(

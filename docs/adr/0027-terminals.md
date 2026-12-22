@@ -139,10 +139,13 @@ draws anything.
   does, so the shell is there when it ends, and is typed again when the
   terminal is restored.
 - **How terminals run is the daemon's settings, how they look the
-  client's preferences** (ADR 0006): the shell, its arguments and folder,
-  variables, `.env`, the scrollback and restoring are in `settings.json`
-  (`terminal.*`); fonts, the cursor, the dock, contrast, copying and links
-  are in `desktop.json`.
+  client's preferences** (ADR 0006): the shell, the working directory,
+  variables, `.env`, the scroll history and restoring are in `settings.json`
+  (`terminal.*`); fonts, copying, links and the bell are in `desktop.json`.
+  They are grouped and named as Zed's are, where Zed has them. The shell is
+  the system's, a program, or a program with arguments; the settings that
+  mean something only for some of these say so in the schema
+  (`x-oneiric-under`), and show under it then.
 
 ## Where this differs from the canvas
 
@@ -156,6 +159,11 @@ draws anything.
   differ for each thread.
 - The composer's draft has a picker (Claude or Terminal) that starts a
   terminal thread, which the canvas does not draw.
+- Board 6's Display settings are not offered. The panel is at the bottom and
+  320 px tall until it is dragged; the cursor is a block, or what the program
+  makes it; the scrollbar shows while scrolling; a tab has its program's
+  title; faint text is brought up to Zed's contrast; and the button has no
+  count.
 
 ## Alternatives rejected
 
@@ -180,8 +188,5 @@ draws anything.
   it goes with a first message.
 - A client that falls behind gets the screens again rather than what it
   missed.
-- Every client is told how many terminals each thread has open
-  (`terminal_counts`), whether or not it follows one, for the count on the
-  button.
 - A terminal has one size, the last client's to say.
 - Next: searching a terminal, and notifications when one rings the bell.

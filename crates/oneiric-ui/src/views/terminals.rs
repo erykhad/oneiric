@@ -24,7 +24,6 @@ use gpui_component::{Sizable as _, WindowExt as _};
 use oneiric_protocol::ThreadId;
 use oneiric_protocol::terminal::{
     TerminalId, WireBlock, WireLocatedFile, WireOpenTerminal, WireScript, WireTerminal,
-    WireTerminalCount,
 };
 
 use super::{WorkspaceEvent, WorkspaceView};
@@ -37,7 +36,7 @@ use crate::theme::{
     ActiveColors as _, BarHeight, Color, ControlSize, HEADING_WEIGHT, IconSize, Radius,
     StyledTypography as _, TextSize,
 };
-use crate::view_model::terminal_preferences::{Bell, Dock};
+use crate::view_model::terminal_preferences::Bell;
 use crate::view_model::terminals::{
     ClosePrompt, PaneHeader, Tab, TabId, TabMark, TerminalReply, TerminalRequest,
 };
@@ -81,6 +80,8 @@ const SPLIT_ICON: &str = "icons/columns-2.svg";
 
 /// The line over a terminal in a split, and over the agent's commands.
 const HEADER_HEIGHT: Pixels = px(28.);
+/// How tall the panel is until the user drags it.
+const PANEL_HEIGHT: Pixels = px(320.);
 const LEAST: Pixels = px(120.);
 const MOST: Pixels = px(3000.);
 const DIALOG_WIDTH: Pixels = px(400.);
@@ -209,12 +210,6 @@ impl WorkspaceView {
             self.focus_panel(window, cx);
         }
         self.request_terminal(first, cx);
-        cx.notify();
-    }
-
-    /// Threads have these many terminals.
-    pub fn terminal_counts(&mut self, counts: Vec<WireTerminalCount>, cx: &mut Context<Self>) {
-        self.model.terminals_mut().count(counts);
         cx.notify();
     }
 
@@ -682,7 +677,6 @@ impl WorkspaceView {
                 Tag::new(selector::TERMINAL_TOGGLE, Role::Button, TOGGLE_LABEL),
                 Icon::empty().path(super::TERMINAL_ICON),
             )
-            .badge(terminals.badge(thread_id, &terminal::preferences(cx)))
             .tooltip_with_action(TOGGLE_LABEL, &ToggleTerminal, super::KEY_CONTEXT)
             .toggle_state(terminals.is_open(thread_id))
             .on_click(cx.listener(|this, _, window, cx| {
@@ -691,9 +685,8 @@ impl WorkspaceView {
         )
     }
 
-    /// `centre` with the selected thread's terminal panel at the side the
-    /// user docks it, if it is open; the panel alone while it is full
-    /// screen.
+    /// `centre` with the selected thread's terminal panel under it, if it is
+    /// open; the panel alone while it is full screen.
     pub(super) fn with_terminals(
         &mut self,
         centre: AnyElement,
@@ -711,29 +704,16 @@ impl WorkspaceView {
         if self.model.terminals().expanded() {
             return panel;
         }
-        let preferences = terminal::preferences(cx);
-        let sized = |size: u16| {
-            resizable_panel()
-                .size(px(f32::from(size)))
-                .size_range(LEAST..MOST)
-                .fixed()
-        };
-        let centre = resizable_panel().child(centre);
-        // Named by the side, so each keeps a size of its own.
-        match preferences.dock {
-            Dock::Bottom => v_resizable("terminal-bottom")
-                .child(centre)
-                .child(sized(preferences.default_height).child(panel))
-                .into_any_element(),
-            Dock::Left => h_resizable("terminal-left")
-                .child(sized(preferences.default_width).child(panel))
-                .child(centre)
-                .into_any_element(),
-            Dock::Right => h_resizable("terminal-right")
-                .child(centre)
-                .child(sized(preferences.default_width).child(panel))
-                .into_any_element(),
-        }
+        v_resizable("terminal-bottom")
+            .child(resizable_panel().child(centre))
+            .child(
+                resizable_panel()
+                    .size(PANEL_HEIGHT)
+                    .size_range(LEAST..MOST)
+                    .fixed()
+                    .child(panel),
+            )
+            .into_any_element()
     }
 
     fn render_terminal_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -765,11 +745,7 @@ impl WorkspaceView {
             .flex()
             .flex_col()
             .bg(colors.background)
-            .map(|panel| match preferences.dock {
-                Dock::Bottom => panel.border_t_1(),
-                Dock::Left => panel.border_r_1(),
-                Dock::Right => panel.border_l_1(),
-            })
+            .border_t_1()
             .border_color(colors.border)
             .key_context(PANEL_CONTEXT)
             .on_action(cx.listener(Self::split_terminal))

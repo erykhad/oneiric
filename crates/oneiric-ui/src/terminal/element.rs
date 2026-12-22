@@ -2,7 +2,7 @@
 //! marks of its commands, and the cursor.
 
 use alacritty_terminal::term::cell::Flags;
-use alacritty_terminal::vte::ansi::{Color, CursorShape as ProgramCursor, NamedColor};
+use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor};
 use gpui::{
     App, Bounds, Element, ElementId, ElementInputHandler, Entity, Font, FontFallbacks,
     FontFeatures, FontStyle, FontWeight, GlobalElementId, Hsla, InspectorElementId, LayoutId,
@@ -16,7 +16,7 @@ use super::emulator::{GridSize, Look, Row, Run};
 use super::view::TerminalView;
 use crate::theme::terminal::{self as colors, Palette};
 use crate::theme::{ActiveColors as _, OneiricColors};
-use crate::view_model::terminal_preferences::{CursorShape, TerminalPreferences};
+use crate::view_model::terminal_preferences::TerminalPreferences;
 
 /// Left of the grid, where commands are marked.
 const GUTTER: Pixels = px(14.);
@@ -30,6 +30,9 @@ const MARK: Pixels = px(6.);
 const SELECTED_BAR: Pixels = px(2.);
 /// A bar or underline cursor, and the edge of a hollow one.
 const THIN: Pixels = px(2.);
+/// The least APCA contrast between text and what is behind it (0 to 106), as
+/// Zed has it: fainter text is brought up to it.
+const LEAST_CONTRAST: f32 = 45.;
 const LINE: Pixels = px(1.);
 /// How much of the accent is behind selected text, and behind the
 /// selected command.
@@ -149,7 +152,6 @@ impl Element for TerminalElement {
         let view = self.view.read(cx);
         Painter {
             view,
-            preferences: &preferences,
             type_: &type_,
             colors: &colors,
             palette: Palette::of(&colors),
@@ -271,7 +273,6 @@ impl Type {
 /// Works out one frame.
 struct Painter<'a> {
     view: &'a TerminalView,
-    preferences: &'a TerminalPreferences,
     type_: &'a Type,
     colors: &'a OneiricColors,
     palette: Palette,
@@ -403,8 +404,7 @@ impl Painter<'_> {
             foreground = behind;
         }
         let behind = background.unwrap_or(self.palette.background);
-        let least = f32::from(self.preferences.minimum_contrast);
-        let mut foreground = colors::legible(foreground, behind, least);
+        let mut foreground = colors::legible(foreground, behind, LEAST_CONTRAST);
         if look.flags.contains(Flags::DIM) {
             foreground = colors::dim(foreground);
         }
@@ -460,15 +460,11 @@ impl Painter<'_> {
         }
         let emulator = self.view.emulator();
         let (row, column, under) = emulator.cursor()?;
-        // The program's choice, or the user's where it made none.
-        let shape = match emulator.cursor_shape() {
-            None => self.preferences.cursor_shape,
-            Some(ProgramCursor::Block) => CursorShape::Block,
-            Some(ProgramCursor::Underline) => CursorShape::Underline,
-            Some(ProgramCursor::Beam) => CursorShape::Bar,
-            Some(ProgramCursor::HollowBlock) => CursorShape::Hollow,
-            Some(ProgramCursor::Hidden) => return None,
-        };
+        // The program's choice, or a block where it made none.
+        let shape = emulator.cursor_shape().unwrap_or(CursorShape::Block);
+        if shape == CursorShape::Hidden {
+            return None;
+        }
         if self.focused && !self.view.cursor_shown() {
             return None;
         }
@@ -476,15 +472,15 @@ impl Painter<'_> {
         let color = self
             .palette
             .numbered(NamedColor::Cursor as usize, |index| emulator.color(index));
-        let hollow = !self.focused || shape == CursorShape::Hollow;
+        let hollow = !self.focused || shape == CursorShape::HollowBlock;
         let bounds = match shape {
             _ if hollow => cell,
-            CursorShape::Bar => Bounds::new(cell.origin, size(THIN, cell.size.height)),
+            CursorShape::Beam => Bounds::new(cell.origin, size(THIN, cell.size.height)),
             CursorShape::Underline => Bounds::new(
                 point(cell.left(), cell.bottom() - THIN),
                 size(cell.size.width, THIN),
             ),
-            CursorShape::Block | CursorShape::Hollow => cell,
+            _ => cell,
         };
         let filled = !hollow && shape == CursorShape::Block;
         Some(Cursor {

@@ -12,7 +12,8 @@
 //! dangerous: `x-oneiric-danger`), and what control it takes
 //! (`x-oneiric-control`: `program` for a program to pick, `model` for one
 //! of the models its provider reports, `command` for a command line to
-//! type, `variables` for names with values; a boolean is a switch, a list
+//! type, `variables` for names with values, `menu` for a menu of its
+//! choices; a boolean is a switch, a list
 //! of words a line of them, and a number has its unit in `x-oneiric-unit`)
 //! ([`definitions`]), so no client writes them out again.
 
@@ -39,33 +40,51 @@ pub struct Settings {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, rename_all = "camelCase")]
 pub struct TerminalSettings {
-    /// The shell new terminals run. Unset, the one your system gives you:
-    /// PowerShell on Windows, your login shell elsewhere.
+    /// The shell new terminals open with.
+    #[schemars(
+        title = "Shell",
+        extend("x-oneiric-scope" = "machine", "x-oneiric-control" = "menu")
+    )]
+    pub shell: TerminalShell,
+    /// The shell to run.
     #[schemars(
         title = "Program",
-        extend("x-oneiric-scope" = "machine", "x-oneiric-control" = "program")
+        extend(
+            "x-oneiric-scope" = "machine",
+            "x-oneiric-control" = "program",
+            "x-oneiric-under" = { "setting": "terminal.shell", "values": ["program", "withArguments"] }
+        )
     )]
-    pub shell: Option<String>,
-    /// What the shell starts with, separated by spaces: --login for a login
+    pub program: Option<String>,
+    /// What to start it with, separated by spaces: --login for a login
     /// shell.
-    #[schemars(title = "Arguments", extend("x-oneiric-scope" = "machine"))]
+    #[schemars(
+        title = "Arguments",
+        extend(
+            "x-oneiric-scope" = "machine",
+            "x-oneiric-under" = { "setting": "terminal.shell", "values": ["withArguments"] }
+        )
+    )]
     pub arguments: Vec<String>,
     /// Where new terminals open. In the thread's worktree, commands never
     /// touch another thread's files.
-    #[schemars(title = "Start in", extend("x-oneiric-scope" = "user"))]
-    pub start_in: TerminalFolder,
-    /// Looks for .venv, venv, .env and env in the start folder, and puts
-    /// the first that is a virtual environment on the PATH.
     #[schemars(
-        title = "Activate Python virtual environments",
+        title = "Working directory",
+        extend("x-oneiric-scope" = "user", "x-oneiric-control" = "menu")
+    )]
+    pub working_directory: TerminalFolder,
+    /// Activates the Python virtual environment in the working directory,
+    /// if there is one: .venv, venv, .env or env.
+    #[schemars(
+        title = "Detect virtual environment",
         extend("x-oneiric-scope" = "user")
     )]
-    pub activate_venv: bool,
+    pub detect_venv: bool,
     /// Added to every terminal, run script and command Claude runs. Values
     /// can use $ONEIRIC_WORKTREE, $ONEIRIC_ROOT and $ONEIRIC_PORT, which
     /// oneiricd sets. Applies to what starts after it.
     #[schemars(
-        title = "Variables",
+        title = "Environment variables",
         extend("x-oneiric-scope" = "machine", "x-oneiric-control" = "variables")
     )]
     pub env: BTreeMap<String, String>,
@@ -77,13 +96,14 @@ pub struct TerminalSettings {
         extend("x-oneiric-scope" = "user")
     )]
     pub load_dot_env: bool,
-    /// Lines kept per terminal; 0 turns it off. New terminals follow it.
+    /// Lines that scrolled away to keep in each terminal; 0 keeps none. New
+    /// terminals follow it.
     #[schemars(
-        title = "Scrollback",
+        title = "Max scroll history lines",
         range(max = 100_000),
         extend("x-oneiric-scope" = "user", "x-oneiric-unit" = "lines")
     )]
-    pub scrollback: u32,
+    pub max_scroll_history_lines: u32,
     /// Reopens each thread's terminals with their scrollback. What was
     /// running does not start again, but for a terminal thread's own
     /// command.
@@ -97,16 +117,34 @@ pub struct TerminalSettings {
 impl Default for TerminalSettings {
     fn default() -> Self {
         Self {
-            shell: None,
+            shell: TerminalShell::default(),
+            program: None,
             arguments: Vec::new(),
-            start_in: TerminalFolder::default(),
-            activate_venv: true,
+            working_directory: TerminalFolder::default(),
+            detect_venv: true,
             env: BTreeMap::new(),
             load_dot_env: true,
-            scrollback: 10_000,
+            max_scroll_history_lines: 10_000,
             restore: true,
         }
     }
+}
+
+/// Which shell a terminal opens with.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum TerminalShell {
+    /// The one your system gives you: PowerShell on Windows, your login
+    /// shell elsewhere.
+    #[default]
+    #[schemars(title = "System")]
+    System,
+    /// One you choose.
+    #[schemars(title = "Program")]
+    Program,
+    /// One you choose, started the way you say.
+    #[schemars(title = "With arguments")]
+    WithArguments,
 }
 
 /// Where a terminal opens.
@@ -326,6 +364,16 @@ pub struct SettingDefinition {
     pub choices: Vec<SettingChoice>,
     /// The control it takes (`x-oneiric-control`).
     pub control: SettingControl,
+    /// It means something only while another setting is so
+    /// (`x-oneiric-under`), so clients show it then, under that one.
+    pub under: Option<Under>,
+}
+
+/// Another setting, and the values of it that give a setting a meaning.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Under {
+    pub setting: String,
+    pub values: Vec<String>,
 }
 
 /// One value a setting can take, as the schema describes it.
@@ -365,6 +413,8 @@ pub enum SettingControl {
     /// One of the models its provider (`providers.<id>.*`) reports
     /// (`x-oneiric-control: model`).
     Model,
+    /// One of its choices, in a menu (`x-oneiric-control: menu`).
+    Menu,
     /// On or off: a setting whose value is a boolean.
     Switch,
     /// A whole number, no more than `max`, of `unit` (`x-oneiric-unit`).
@@ -426,10 +476,12 @@ fn walk(root: &serde_json::Value, node: &serde_json::Value, prefix: &str, found:
                 description: text(property, target, "description").unwrap_or_default(),
                 scope,
                 choices: choices(target),
+                under: property.get("x-oneiric-under").and_then(under),
                 control: match property.get("x-oneiric-control").and_then(|v| v.as_str()) {
                     Some("program") => SettingControl::Program,
                     Some("model") => SettingControl::Model,
                     Some("command") => SettingControl::Command,
+                    Some("menu") => SettingControl::Menu,
                     Some("variables") => SettingControl::Variables,
                     _ => match target.get("type").and_then(|v| v.as_str()) {
                         Some("boolean") => SettingControl::Switch,
@@ -450,6 +502,18 @@ fn walk(root: &serde_json::Value, node: &serde_json::Value, prefix: &str, found:
             None => found.unscoped.push(key),
         }
     }
+}
+
+/// The setting `value` names and the values of it that matter.
+fn under(value: &serde_json::Value) -> Option<Under> {
+    let values = value.get("values")?.as_array()?.iter();
+    Some(Under {
+        setting: value.get("setting")?.as_str()?.to_owned(),
+        values: values
+            .filter_map(|v| v.as_str())
+            .map(str::to_owned)
+            .collect(),
+    })
 }
 
 /// The values `target` can take: its `enum`, or the `const` of each of its
@@ -519,14 +583,15 @@ mod tests {
                 "providers.claude.model",
                 "providers.claude.path",
                 "providers.claude.permissionMode",
-                "terminal.activateVenv",
                 "terminal.arguments",
+                "terminal.detectVenv",
                 "terminal.env",
                 "terminal.loadDotEnv",
+                "terminal.maxScrollHistoryLines",
+                "terminal.program",
                 "terminal.restore",
-                "terminal.scrollback",
                 "terminal.shell",
-                "terminal.startIn",
+                "terminal.workingDirectory",
             ]
         );
         let control = |key: &str| {
@@ -536,7 +601,7 @@ mod tests {
         assert_eq!(control("terminal.arguments"), SettingControl::Words);
         assert_eq!(control("terminal.env"), SettingControl::Variables);
         assert_eq!(
-            control("terminal.scrollback"),
+            control("terminal.maxScrollHistoryLines"),
             SettingControl::Number {
                 max: Some(100_000),
                 unit: Some("lines".into()),
@@ -555,6 +620,7 @@ mod tests {
                     .map(SettingChoice::plain)
                     .into(),
                 control: SettingControl::Plain,
+                under: None,
             }
         );
         let auto_resume = &definitions[3];

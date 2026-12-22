@@ -121,13 +121,6 @@ pub enum WireBlockState {
     },
 }
 
-/// How many terminals a thread has open.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct WireTerminalCount {
-    pub thread_id: crate::ThreadId,
-    pub count: u32,
-}
-
 /// A file or folder a terminal's text names, found on the daemon's
 /// machine.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

@@ -605,6 +605,11 @@ pub mod selector {
         format!("settings-section-{id}")
     }
 
+    /// The chevron that lists a section's headings under it.
+    pub fn settings_section_toggle(id: &str) -> String {
+        format!("settings-section-toggle-{id}")
+    }
+
     /// The note that something outranks the setting at dotted `key`.
     pub fn settings_overridden(key: &str) -> String {
         format!("settings-overridden-{key}")

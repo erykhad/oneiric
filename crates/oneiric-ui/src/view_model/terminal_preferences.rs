@@ -2,8 +2,7 @@
 //! 0006, ADR 0027). How they run (the shell, its variables, the
 //! scrollback) are the daemon's settings.
 //!
-//! The defaults are Zed's, but for the terminal's title in its tab, which
-//! Zed shows elsewhere. The settings window shows, changes and resets each
+//! The defaults are Zed's. The settings window shows, changes and resets each
 //! by its key ([`PREFERENCES`]), so adding one is a field here and its row
 //! there.
 
@@ -27,19 +26,6 @@ pub struct TerminalPreferences {
     /// Fonts to look in for characters the main one lacks, separated by
     /// commas.
     pub font_fallbacks: String,
-    pub cursor_shape: CursorShape,
-    pub cursor_blinking: CursorBlinking,
-    pub dock: Dock,
-    /// In pixels, when docked at the bottom.
-    pub default_height: u16,
-    /// In pixels, when docked at a side.
-    pub default_width: u16,
-    pub scrollbar: ScrollbarShow,
-    pub title_in_tab: bool,
-    /// The least APCA contrast between text and what is behind it, 0 to
-    /// 106; 0 leaves colours as they are.
-    pub minimum_contrast: u16,
-    pub count_badge: bool,
     pub copy_on_select: bool,
     pub keep_selection_on_copy: bool,
     pub option_as_meta: bool,
@@ -61,15 +47,6 @@ impl Default for TerminalPreferences {
             custom_line_height: 130,
             ligatures: false,
             font_fallbacks: String::new(),
-            cursor_shape: CursorShape::Block,
-            cursor_blinking: CursorBlinking::TerminalControlled,
-            dock: Dock::Bottom,
-            default_height: 320,
-            default_width: 640,
-            scrollbar: ScrollbarShow::Scrolling,
-            title_in_tab: true,
-            minimum_contrast: 45,
-            count_badge: false,
             copy_on_select: false,
             keep_selection_on_copy: true,
             option_as_meta: false,
@@ -93,13 +70,6 @@ macro_rules! choices {
 
 choices! { FontWeight { Light, Regular, Medium, Bold } }
 choices! { LineHeight { Standard, Comfortable, Custom } }
-choices! { CursorShape { Block, Bar, Underline, Hollow } }
-choices! { CursorBlinking { Off, TerminalControlled, On } }
-choices! {
-    /// Where the terminal panel is, around the conversation.
-    Dock { Bottom, Left, Right }
-}
-choices! { ScrollbarShow { Scrolling, Always, Never } }
 choices! { Bell { Off, System } }
 
 impl TerminalPreferences {
@@ -177,12 +147,10 @@ impl TerminalPreferences {
     }
 
     /// Whether the row at `key` says anything as things are: a custom line
-    /// height only while it is used, a size only for where the panel is.
+    /// height only while it is used.
     pub fn applies(&self, key: &str) -> bool {
         match key {
-            "terminal.customLineHeight" => self.line_height == LineHeight::Custom,
-            "terminal.defaultHeight" => self.dock == Dock::Bottom,
-            "terminal.defaultWidth" => self.dock != Dock::Bottom,
+            CUSTOM_LINE_HEIGHT => self.line_height == LineHeight::Custom,
             "terminal.optionAsMeta" => cfg!(target_os = "macos"),
             _ => true,
         }
@@ -199,6 +167,9 @@ impl TerminalPreferences {
 fn name_of(key: &str) -> Option<&str> {
     key.strip_prefix(PREFIX)
 }
+
+/// The line height's own number: a row under it, while it is custom.
+pub const CUSTOM_LINE_HEIGHT: &str = "terminal.customLineHeight";
 
 /// What the keys start with; a daemon's setting's key may too, but for no
 /// name that is here.
@@ -249,21 +220,29 @@ const fn number(min: u64, max: u64, unit: &'static str) -> PreferenceControl {
     PreferenceControl::Number { min, max, unit }
 }
 
-/// Every preference about terminals, in the design's order (boards 5 and
-/// 6).
+/// Every preference about terminals, in the order and by the names Zed's
+/// settings have them, where it has them.
 pub const PREFERENCES: &[PreferenceRow] = &[
+    row("terminal.fontSize", "Font size", "", number(6, 72, "px")),
     row(
         "terminal.fontFamily",
-        "Family",
+        "Font family",
         "Leave it empty for the font code is in, Lilex.",
         PreferenceControl::Text {
             placeholder: "Lilex",
         },
     ),
-    row("terminal.fontSize", "Size", "", number(6, 72, "px")),
+    row(
+        "terminal.fontFallbacks",
+        "Font fallbacks",
+        "For symbols the main font doesn’t have, separated by commas. The fonts must be installed.",
+        PreferenceControl::Text {
+            placeholder: "Symbols Nerd Font",
+        },
+    ),
     row(
         "terminal.fontWeight",
-        "Weight",
+        "Font weight",
         "The nearest the font has.",
         PreferenceControl::Menu(&[
             ("light", "Light · 300"),
@@ -273,100 +252,37 @@ pub const PREFERENCES: &[PreferenceRow] = &[
         ]),
     ),
     row(
+        "terminal.ligatures",
+        "Font ligatures",
+        "",
+        PreferenceControl::Switch,
+    ),
+    row(
         "terminal.lineHeight",
         "Line height",
         "",
-        PreferenceControl::Choice(&[
+        PreferenceControl::Menu(&[
             ("standard", "Standard"),
             ("comfortable", "Comfortable"),
             ("custom", "Custom"),
         ]),
     ),
     row(
-        "terminal.customLineHeight",
+        CUSTOM_LINE_HEIGHT,
         "Custom line height",
         "Of the font’s size.",
         number(100, 300, "%"),
     ),
     row(
-        "terminal.ligatures",
-        "Ligatures",
-        "",
+        "terminal.alternateScroll",
+        "Alternate scroll",
+        "The mouse wheel sends arrow keys to full-screen programs, like vim, less and htop.",
         PreferenceControl::Switch,
     ),
     row(
-        "terminal.fontFallbacks",
-        "Fallback fonts",
-        "For symbols the main font doesn’t have, separated by commas. The fonts must be installed.",
-        PreferenceControl::Text {
-            placeholder: "Symbols Nerd Font",
-        },
-    ),
-    row(
-        "terminal.cursorShape",
-        "Cursor",
-        "",
-        PreferenceControl::Choice(&[
-            ("block", "Block"),
-            ("bar", "Bar"),
-            ("underline", "Underline"),
-            ("hollow", "Hollow"),
-        ]),
-    ),
-    row(
-        "terminal.cursorBlinking",
-        "Cursor blinking",
-        "",
-        PreferenceControl::Menu(&[
-            ("off", "Off"),
-            ("terminalControlled", "Let the program decide"),
-            ("on", "On"),
-        ]),
-    ),
-    row(
-        "terminal.dock",
-        "Panel position",
-        "",
-        PreferenceControl::Choice(&[("bottom", "Bottom"), ("left", "Left"), ("right", "Right")]),
-    ),
-    row(
-        "terminal.defaultHeight",
-        "Default height",
-        "At the bottom.",
-        number(100, 2000, "px"),
-    ),
-    row(
-        "terminal.defaultWidth",
-        "Default width",
-        "At a side.",
-        number(200, 3000, "px"),
-    ),
-    row(
-        "terminal.scrollbar",
-        "Scrollbar",
-        "",
-        PreferenceControl::Menu(&[
-            ("scrolling", "Show while scrolling"),
-            ("always", "Always"),
-            ("never", "Never"),
-        ]),
-    ),
-    row(
-        "terminal.titleInTab",
-        "Terminal title in the tab bar",
-        "Programs can set it; falls back to the shell.",
-        PreferenceControl::Switch,
-    ),
-    row(
-        "terminal.minimumContrast",
-        "Minimum contrast",
-        "Raises the contrast of text that is hard to read on what is behind it. 0 turns it off.",
-        number(0, 106, ""),
-    ),
-    row(
-        "terminal.countBadge",
-        "Count on the terminal button",
-        "",
+        "terminal.optionAsMeta",
+        "Option as meta",
+        "On macOS, for Emacs and other programs that expect Alt. Elsewhere Alt always is.",
         PreferenceControl::Switch,
     ),
     row(
@@ -377,20 +293,8 @@ pub const PREFERENCES: &[PreferenceRow] = &[
     ),
     row(
         "terminal.keepSelectionOnCopy",
-        "Keep the selection after copying",
+        "Keep selection on copy",
         "",
-        PreferenceControl::Switch,
-    ),
-    row(
-        "terminal.optionAsMeta",
-        "Use Option as Meta",
-        "On macOS, for Emacs and other programs that expect Alt. Elsewhere Alt always is.",
-        PreferenceControl::Switch,
-    ),
-    row(
-        "terminal.alternateScroll",
-        "Scroll sends arrow keys in full-screen programs",
-        "Like vim, less and htop.",
         PreferenceControl::Switch,
     ),
     row(
@@ -407,8 +311,8 @@ pub const PREFERENCES: &[PreferenceRow] = &[
     ),
     row(
         "terminal.bell",
-        "Bell",
-        "",
+        "Audible bell",
+        "Whether a program that rings the bell is heard.",
         PreferenceControl::Menu(&[("off", "Off"), ("system", "System sound")]),
     ),
     row(
@@ -462,35 +366,35 @@ mod tests {
         let fields = serde_json::to_value(&defaults).unwrap();
         assert_eq!(fields.as_object().unwrap().len(), PREFERENCES.len());
         assert_eq!(defaults.with("terminal.none", 1.into()), None);
-        assert_eq!(defaults.with("terminal.dock", "top".into()), None);
+        assert_eq!(defaults.with("terminal.bell", "gong".into()), None);
     }
 
     #[test]
     fn a_file_keeps_only_what_was_changed() {
         let changed = TerminalPreferences {
             font_size: 15,
-            dock: Dock::Left,
+            bell: Bell::System,
             ..TerminalPreferences::default()
         };
         let mut kept = changed.changed();
         assert_eq!(
             Value::Object(kept.clone()),
-            serde_json::json!({ "fontSize": 15, "dock": "left" })
+            serde_json::json!({ "fontSize": 15, "bell": "system" })
         );
-        kept.insert("bell".into(), 3.into());
+        kept.insert("fontWeight".into(), 3.into());
         kept.insert("colour".into(), "red".into());
         kept.insert("ligatures".into(), false.into());
         let (read, unusable) = TerminalPreferences::from_changed(&kept);
         assert_eq!(read, changed);
-        assert_eq!(unusable, ["bell", "colour"]);
-        assert!(!read.applies("terminal.defaultHeight") && read.applies("terminal.defaultWidth"));
+        assert_eq!(unusable, ["fontWeight", "colour"]);
+        assert!(!read.applies(CUSTOM_LINE_HEIGHT) && read.applies("terminal.bell"));
     }
 
     #[test]
     fn what_a_file_leaves_out_has_its_default() {
         let read: TerminalPreferences = serde_json::from_str(r#"{"fontSize":15}"#).unwrap();
         assert_eq!(read.font_size, 15);
-        assert_eq!(read.default_height, 320);
+        assert_eq!(read.custom_line_height, 130);
         let custom = TerminalPreferences {
             line_height: LineHeight::Custom,
             custom_line_height: 200,

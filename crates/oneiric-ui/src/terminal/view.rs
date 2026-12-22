@@ -35,7 +35,6 @@ use crate::theme::terminal as colors;
 use crate::theme::{
     ActiveColors as _, ControlSize, Elevation, IconSize, Radius, StyledTypography as _, TextSize,
 };
-use crate::view_model::terminal_preferences::{CursorBlinking, ScrollbarShow};
 use crate::view_model::terminals::Excerpt;
 
 /// How long a blinking cursor is shown, and hidden.
@@ -164,7 +163,7 @@ impl TerminalView {
                 loop {
                     cx.background_executor().timer(BLINK).await;
                     let blinked = this.update_in(cx, |this, window, cx| {
-                        if this.blinks(window, cx) {
+                        if this.blinks(window) {
                             this.blink = !this.blink;
                             cx.notify();
                         } else {
@@ -336,13 +335,8 @@ impl TerminalView {
         self.scroll.laid_out(&self.emulator, layout);
     }
 
-    fn blinks(&self, window: &Window, cx: &App) -> bool {
-        self.is_focused(window)
-            && match preferences(cx).cursor_blinking {
-                CursorBlinking::Off => false,
-                CursorBlinking::On => true,
-                CursorBlinking::TerminalControlled => self.emulator.cursor_blinks(),
-            }
+    fn blinks(&self, window: &Window) -> bool {
+        self.is_focused(window) && self.emulator.cursor_blinks()
     }
 
     // Typing.
@@ -774,17 +768,12 @@ impl TerminalView {
         )
     }
 
-    fn scrollbar(&self, cx: &App) -> Option<impl IntoElement + use<>> {
-        let mode = match preferences(cx).scrollbar {
-            ScrollbarShow::Scrolling => ScrollbarMode::Scrolling,
-            ScrollbarShow::Always => ScrollbarMode::Always,
-            ScrollbarShow::Never => return None,
-        };
+    fn scrollbar(&self) -> Option<impl IntoElement + use<>> {
         (self.emulator.history() > 0).then(|| {
             div()
                 .absolute()
                 .inset_0()
-                .child(Scrollbar::vertical(&self.scroll).mode(mode))
+                .child(Scrollbar::vertical(&self.scroll).mode(ScrollbarMode::Scrolling))
         })
     }
 }
@@ -877,7 +866,7 @@ impl Render for TerminalView {
             }))
             .child(surface)
             .children(self.block_buttons(cx))
-            .children(self.scrollbar(cx))
+            .children(self.scrollbar())
     }
 }
 

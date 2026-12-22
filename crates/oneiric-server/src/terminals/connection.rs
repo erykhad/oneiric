@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use oneiric_core::{DecideError, TerminalPlace, ThreadId};
 use oneiric_engine::EngineError;
 use oneiric_protocol::ServerMessage;
-use oneiric_protocol::terminal::{TerminalId, WireBlock, WireOpenTerminal, WireTerminalCount};
+use oneiric_protocol::terminal::{TerminalId, WireBlock, WireOpenTerminal};
 use oneiric_pty::Size;
 use tokio::sync::broadcast;
 
@@ -233,20 +233,6 @@ impl Connection {
             terminals,
         })
         .await
-    }
-
-    /// Send how many terminals each thread has open.
-    pub(crate) async fn send_terminal_counts(&mut self) -> Result<(), ConnectionError> {
-        let counts = self
-            .terminal_counts
-            .borrow_and_update()
-            .iter()
-            .map(|(thread_id, count)| WireTerminalCount {
-                thread_id: wire::thread_id_to_wire(*thread_id),
-                count: *count,
-            })
-            .collect();
-        self.send(&ServerMessage::TerminalCounts { counts }).await
     }
 
     async fn send_screen(&mut self, id: u64) -> Result<(), ConnectionError> {

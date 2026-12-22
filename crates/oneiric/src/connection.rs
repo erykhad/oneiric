@@ -40,9 +40,7 @@ use oneiric_protocol::pull_requests::{
 };
 use oneiric_protocol::settings::{SettingStatus, Settings};
 use oneiric_protocol::start::WireStartKind;
-use oneiric_protocol::terminal::{
-    TerminalId, WireBlock, WireScript, WireTerminal, WireTerminalCount,
-};
+use oneiric_protocol::terminal::{TerminalId, WireBlock, WireScript, WireTerminal};
 use oneiric_protocol::transcript::{
     TranscriptChange, WireEntry, WireEntryAt, WireStreaming, WireTask, WireTurn,
 };
@@ -257,8 +255,6 @@ pub enum Update {
         text: String,
         blocks: Vec<WireBlock>,
     },
-    /// How many terminals each thread has open, for those that have any.
-    TerminalCounts(Vec<WireTerminalCount>),
     /// What a terminal wrote since.
     TerminalOutput {
         terminal_id: TerminalId,
@@ -967,9 +963,6 @@ async fn serve(
                         text,
                         blocks,
                     },
-                    Ok(Incoming::Message(ServerMessage::TerminalCounts { counts })) => {
-                        Update::TerminalCounts(counts)
-                    }
                     Ok(Incoming::Message(ServerMessage::TerminalOutput {
                         terminal_id,
                         text,

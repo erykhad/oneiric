@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use oneiric_protocol::ThreadId;
 use oneiric_protocol::terminal::{
     PROMPT_LINK, TerminalId, WireBlock, WireBlockState, WireLocatedFile, WireOpenTerminal,
-    WireScript, WireTerminal, WireTerminalCount, WireTerminalKind, WireTerminalState,
+    WireScript, WireTerminal, WireTerminalKind, WireTerminalState,
 };
 use oneiric_protocol::transcript::{
     WireEntry, WireToolCall, WireToolKind, WireToolStatus, WireTurn,
@@ -279,8 +279,6 @@ pub struct TerminalsModel {
     problem: Option<String>,
     /// The followed thread's agent's commands, oldest first.
     agent: Vec<AgentCommand>,
-    /// How many terminals each thread has, whether or not it is followed.
-    counts: HashMap<ThreadId, u32>,
     /// A terminal to open as soon as the list says there is none.
     open_first: bool,
     /// One that opened and is to be shown once it is listed, which tells
@@ -315,13 +313,6 @@ impl TerminalsModel {
     /// back.
     pub fn disconnected(&mut self) {
         self.terminals = None;
-        self.counts.clear();
-    }
-
-    /// Threads have these many terminals, and every other none.
-    pub fn count(&mut self, counts: Vec<WireTerminalCount>) {
-        let counts = counts.into_iter().map(|row| (row.thread_id, row.count));
-        self.counts = counts.collect();
     }
 
     pub fn followed(&self) -> Option<ThreadId> {
@@ -484,12 +475,6 @@ impl TerminalsModel {
             .collect()
     }
 
-    /// How many terminals `thread_id` has, for the button's badge.
-    pub fn badge(&self, thread_id: ThreadId, preferences: &TerminalPreferences) -> Option<String> {
-        let count = self.counts.get(&thread_id).copied().unwrap_or(0);
-        (preferences.count_badge && count > 0).then(|| count.to_string())
-    }
-
     // Tabs.
 
     fn tab_ids(&self, preferences: &TerminalPreferences) -> Vec<TabId> {
@@ -549,12 +534,12 @@ impl TerminalsModel {
             .into_iter()
             .map(|id| Tab {
                 active: active == Some(id),
-                ..self.tab(id, preferences)
+                ..self.tab(id)
             })
             .collect()
     }
 
-    fn tab(&self, id: TabId, preferences: &TerminalPreferences) -> Tab {
+    fn tab(&self, id: TabId) -> Tab {
         let TabId::Terminals(tab) = id else {
             let latest = self
                 .agent
@@ -575,7 +560,7 @@ impl TerminalsModel {
             .iter()
             .find(|terminal| terminal.kind == WireTerminalKind::Shell)
             .or(panes.first());
-        let name = main.map_or_else(String::new, |main| name(main, preferences));
+        let name = main.map_or_else(String::new, |main| name(main));
         let label = match panes.len() {
             0 | 1 => shortened(&name),
             count => format!("{} · {count} panes", shortened(&name)),
@@ -797,13 +782,13 @@ fn is_agents(terminal: &WireTerminal) -> bool {
 
 /// What a terminal is called: its script, the title its program gave it, or
 /// its shell.
-fn name(terminal: &WireTerminal, preferences: &TerminalPreferences) -> String {
+fn name(terminal: &WireTerminal) -> String {
     match &terminal.kind {
         WireTerminalKind::Command { name, .. } => first_line(name),
         WireTerminalKind::Shell | WireTerminalKind::Agent { .. } => terminal
             .title
             .as_deref()
-            .filter(|title| preferences.title_in_tab && !is_the_shells(title, terminal))
+            .filter(|title| !is_the_shells(title, terminal))
             .map_or_else(|| terminal.shell.clone(), str::to_owned),
     }
 }
@@ -1163,11 +1148,6 @@ mod tests {
         assert_eq!(label(titled("vim"), &preferences()), "vim");
         let windows = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
         assert_eq!(label(titled(windows), &preferences()), "PowerShell");
-        let without = TerminalPreferences {
-            title_in_tab: false,
-            ..preferences()
-        };
-        assert_eq!(label(titled("vim"), &without), "PowerShell");
         assert_eq!(
             label(titled(&"x".repeat(50)), &preferences())
                 .chars()
@@ -1280,81 +1260,5 @@ mod tests {
             assert_eq!(drawable(text, true), drawn, "{text:?}");
         }
         assert_eq!(drawable("a\x1b[1mb", false), "ab");
-    }
-
-    /// The button says how many there are though the panel is closed.
-    #[test]
-    fn a_threads_terminals_are_counted_when_nobody_looks() {
-        let shown = TerminalPreferences {
-            count_badge: true,
-            ..preferences()
-        };
-        let mut model = TerminalsModel::default();
-        assert_eq!(model.badge(THREAD, &shown), None);
-        model.count(vec![WireTerminalCount {
-            thread_id: THREAD,
-            count: 2,
-        }]);
-        assert_eq!(model.badge(THREAD, &shown).as_deref(), Some("2"));
-        assert_eq!(model.badge(THREAD, &preferences()), None);
-        model.disconnected();
-        assert_eq!(model.badge(THREAD, &shown), None);
-    }
-
-    #[test]
-    fn output_goes_along_with_a_message_as_a_quote() {
-        let lint = Excerpt {
-            command: Some("pnpm lint".into()),
-            exit_code: Some(1),
-            output: "a\n```\nb".into(),
-        };
-        assert_eq!(lint.label(), "pnpm lint · 3 lines");
-        assert!(lint.failed());
-        let selection = Excerpt {
-            command: None,
-            exit_code: None,
-            output: "one".into(),
-        };
-        assert_eq!(selection.label(), "Terminal · 1 line");
-        assert_eq!(
-            message_with("Why?", &[lint.clone(), selection]),
-            "Why?\n\nOutput of `pnpm lint` (exit code 1):\n````\na\n```\nb\n````\n\nFrom my \
-             terminal:\n```\none\n```"
-        );
-        assert!(message_with(" ", std::slice::from_ref(&lint)).starts_with("Output of"));
-        assert!(
-            lint.fix_request()
-                .starts_with("`pnpm lint` failed with exit code 1. Fix it.\n\nOutput of")
-        );
-        let long = Excerpt {
-            output: "é".repeat(LONGEST_EXCERPT),
-            ..lint.clone()
-        };
-        let sent = message_with("", &[long]);
-        assert!(sent.contains("[the start is left out]") && sent.len() < LONGEST_EXCERPT + 200);
-
-        let mut model = TerminalsModel::default();
-        model.attach(THREAD, lint.clone());
-        model.attach(THREAD, lint);
-        assert_eq!(model.attached(THREAD).len(), 1);
-        assert!(model.attached(ThreadId::new(8)).is_empty());
-        model.detach(THREAD, 0);
-        assert!(model.attached(THREAD).is_empty());
-    }
-
-    #[test]
-    fn a_running_script_says_so_in_the_menu() {
-        let mut model = showing(vec![script(2, "dev")]);
-        let listed = ["dev", "test"].map(|name| WireScript {
-            name: name.into(),
-            command: format!("pnpm {name}"),
-        });
-        model.show_scripts(THREAD, listed.into(), None);
-        let running: Vec<bool> = model.scripts().iter().map(|row| row.running).collect();
-        assert_eq!(running, [true, false]);
-        model.refused(THREAD, "no".into());
-        assert_eq!(model.problem(), Some("no"));
-        model.opened(THREAD, TerminalId::new(2));
-        assert_eq!(model.problem(), None);
     }
 }

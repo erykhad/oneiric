@@ -137,7 +137,8 @@ const COMPONENTS: &str = "workspace, workspace-empty, first-run, project-without
                           changes-list, changes-tree, changes-base, changes-clean, changes-not-a-repository, changes-many, \
                           changes-git-running, changes-git-failed, \
                           history-commits, history-empty, history-many, \
-                          settings-terminal, settings-terminal-display, \
+                          settings-terminal, settings-terminal-arguments, \
+                          settings-terminal-behavior, \
                           terminal-panel, terminal-agent-commands, terminal-split, \
                           terminal-thread, terminal-empty, \
                           pull-requests-list, pull-request-open, pull-request-ready, \
@@ -270,14 +271,24 @@ fn component(name: &str) -> Option<Component> {
             "",
             Some(SectionId::SourceControl),
         )),
-        "settings-terminal" | "settings-terminal-display" => Some(Component::TerminalSettings(
-            Box::new(SettingsModel::fixture(LogLevel::Info)),
-            if name == "settings-terminal" {
-                "Shell"
-            } else {
-                "Display"
-            },
-        )),
+        "settings-terminal" | "settings-terminal-arguments" | "settings-terminal-behavior" => {
+            use oneiric_protocol::settings::{TerminalSettings, TerminalShell};
+            let terminal = match name {
+                "settings-terminal-arguments" => TerminalSettings {
+                    shell: TerminalShell::WithArguments,
+                    program: Some("/opt/homebrew/bin/fish".into()),
+                    arguments: vec!["--login".into()],
+                    ..TerminalSettings::default()
+                },
+                _ => TerminalSettings::default(),
+            };
+            let heading = match name {
+                "settings-terminal-behavior" => "Behavior settings",
+                _ => "Environment",
+            };
+            let model = SettingsModel::fixture_with_terminal(terminal);
+            Some(Component::TerminalSettings(Box::new(model), heading))
+        }
         _ if name.starts_with("terminal-") => WorkspaceModel::fixture_terminals(name)
             .map(|(model, shown)| Component::Terminals(Box::new(model), Box::new(shown))),
         "settings-appearance" => Some(Component::Settings(
@@ -1169,13 +1180,8 @@ fn main() {
                             let model = cx.new(|_| *model);
                             let view = cx.new(|cx| {
                                 let mut view = SettingsView::new(model, window, cx);
-                                view.select(SectionId::Terminal, window, cx);
+                                view.open_group(SectionId::Terminal, heading, window, cx);
                                 view
-                            });
-                            // Its headings are there once it was drawn.
-                            let scrolled = view.clone();
-                            window.on_next_frame(move |window, cx| {
-                                scrolled.update(cx, |view, cx| view.go_to(heading, window, cx));
                             });
                             cx.new(|cx| Root::new(view, window, cx))
                         }
