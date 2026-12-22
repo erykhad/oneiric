@@ -3,11 +3,12 @@
 //! effect). Questions and plans came with schema 10; a request stored
 //! before then reads as a tool call, and its answers as before. What
 //! "always allow" grants, and allowing always, came with schema 12; a
-//! request stored before then offers nothing to always allow. Own types,
-//! mapped explicitly, for the same reason as the events'.
+//! request stored before then offers nothing to always allow. Who asks
+//! came with schema 19; before, it is not known to be a subagent. Own
+//! types, mapped explicitly, for the same reason as the events'.
 
 use oneiric_core::{
-    AlwaysAllow, Answer, ApprovalDecision, ApprovalOutcome, PermissionMode, Question,
+    AlwaysAllow, Answer, ApprovalDecision, ApprovalOutcome, Asker, PermissionMode, Question,
     QuestionOption, RequestKind,
 };
 use serde::{Deserialize, Serialize};
@@ -55,6 +56,40 @@ pub(super) struct StoredAnswer {
     chosen: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     other: Option<String>,
+}
+
+/// The subagent that asked (schema 19).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct StoredAsker {
+    agent_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    agent_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    workflow: Option<String>,
+}
+
+impl From<&Asker> for StoredAsker {
+    fn from(asker: &Asker) -> Self {
+        Self {
+            agent_id: asker.agent_id.clone(),
+            agent_type: asker.agent_type.clone(),
+            description: asker.description.clone(),
+            workflow: asker.workflow.clone(),
+        }
+    }
+}
+
+impl From<StoredAsker> for Asker {
+    fn from(asker: StoredAsker) -> Self {
+        Self {
+            agent_id: asker.agent_id,
+            agent_type: asker.agent_type,
+            description: asker.description,
+            workflow: asker.workflow,
+        }
+    }
 }
 
 /// What "always allow" grants: a word for accepting edits, an object for

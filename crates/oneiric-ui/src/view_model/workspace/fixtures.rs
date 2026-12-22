@@ -314,6 +314,7 @@ impl WorkspaceModel {
             archived_at_ms: None,
             status: WireThreadStatus::NeedsApproval,
             approvals: vec![WireApproval {
+                asked_by: None,
                 request_id: "r1".into(),
                 tool: "Bash".into(),
                 subject: "cargo add gpui-component --features tree-sitter".into(),
@@ -527,6 +528,7 @@ mod conversation {
 
     pub(super) fn answered(subject: &str, outcome: WireApprovalOutcome) -> WireEntry {
         WireEntry::Approval {
+            asked_by: None,
             request_id: "r0".into(),
             tool: "Bash".into(),
             subject: subject.into(),
@@ -592,6 +594,7 @@ mod conversation {
         [
             WireEntry::Tool(hidden),
             WireEntry::Approval {
+                asked_by: None,
                 request_id: request_id.into(),
                 tool: tool.into(),
                 subject: String::new(),
@@ -622,6 +625,7 @@ mod conversation {
         now: u64,
     ) -> WireApproval {
         WireApproval {
+            asked_by: None,
             request_id: request_id.into(),
             tool: tool.into(),
             subject: String::new(),
@@ -876,6 +880,7 @@ impl WorkspaceModel {
             "conversation-approval" => {
                 status = WireThreadStatus::NeedsApproval;
                 approvals.push(WireApproval {
+                    asked_by: None,
                     request_id: "r1".into(),
                     tool: "Bash".into(),
                     subject: "pnpm add ioredis".into(),
@@ -904,6 +909,7 @@ impl WorkspaceModel {
                             "The limiter now talks to Redis. It needs the `ioredis` client, which isn't installed yet.",
                         ),
                         WireEntry::Approval {
+                            asked_by: None,
                             request_id: "r1".into(),
                             tool: "Bash".into(),
                             subject: "pnpm add ioredis".into(),
@@ -918,6 +924,7 @@ impl WorkspaceModel {
             "conversation-always-edit" => {
                 status = WireThreadStatus::NeedsApproval;
                 approvals.push(WireApproval {
+                    asked_by: None,
                     request_id: "r1".into(),
                     tool: "Edit".into(),
                     subject: "src/server/middleware/rateLimit.ts".into(),
@@ -937,6 +944,7 @@ impl WorkspaceModel {
                         tool(Kind::Read, "src/server/middleware/rateLimit.ts", ok, None),
                         text("I'll swap the in-memory counter for a Redis one."),
                         WireEntry::Approval {
+                            asked_by: None,
                             request_id: "r1".into(),
                             tool: "Edit".into(),
                             subject: "src/server/middleware/rateLimit.ts".into(),
@@ -954,6 +962,7 @@ impl WorkspaceModel {
                 permission_mode = Some(WirePermissionMode::AcceptEdits);
                 let allowed =
                     |id: &str, tool: &str, subject: &str, call: &str| WireEntry::Approval {
+                        asked_by: None,
                         request_id: id.into(),
                         tool: tool.into(),
                         subject: subject.into(),

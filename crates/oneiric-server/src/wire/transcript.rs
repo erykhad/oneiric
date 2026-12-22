@@ -100,10 +100,10 @@ pub(crate) fn task_change(change: &TaskChange) -> ServerMessage {
             thread_id: super::thread_id_to_wire(*thread_id),
             task_id: task_id.clone(),
             seq: *seq,
-            entry: WireEntryAt {
+            entry: Box::new(WireEntryAt {
                 index: u32::try_from(*index).unwrap_or(u32::MAX),
                 entry: self::entry(entry),
-            },
+            }),
         },
     }
 }
@@ -270,6 +270,7 @@ fn entry(entry: &Entry) -> WireEntry {
             tool: request.tool.clone(),
             subject: request.subject.clone(),
             tool_call: request.tool_call.clone(),
+            asked_by: request.asked_by.as_ref().map(super::asker),
             request: super::request_kind(&request.kind),
             outcome: outcome.as_ref().map(|outcome| match outcome {
                 ApprovalOutcome::Allowed => WireApprovalOutcome::Allowed,
@@ -322,6 +323,33 @@ mod tests {
             usage: None,
         };
         self::ending(&ending, stop_requested).outcome
+    }
+
+    /// The entry says which subagent asked, as the row does.
+    #[test]
+    fn an_approval_says_which_subagent_asked() {
+        let asked_by = oneiric_core::Asker {
+            agent_id: "a1".into(),
+            agent_type: Some("general-purpose".into()),
+            description: Some("Audit routes".into()),
+            workflow: Some("red-blue".into()),
+        };
+        let request = oneiric_core::ApprovalRequest {
+            request_id: "r1".into(),
+            tool: "Write".into(),
+            subject: "hello.txt".into(),
+            description: None,
+            tool_call: None,
+            asked_by: Some(asked_by),
+            kind: oneiric_core::RequestKind::Tool,
+            always: None,
+        };
+        let sent = entry(&Entry::Approval {
+            request,
+            outcome: None,
+        });
+        let json = r#"{"kind":"approval","request_id":"r1","tool":"Write","subject":"hello.txt","asked_by":{"agent_id":"a1","agent_type":"general-purpose","description":"Audit routes","workflow":"red-blue"}}"#;
+        assert_eq!(serde_json::to_string(&sent).unwrap(), json);
     }
 
     /// A task keeps its kind on the wire, with a workflow's name and a

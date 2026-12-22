@@ -734,7 +734,7 @@ async fn serve(
                         task_id,
                         seq,
                         entry,
-                    })) => Update::SubagentChanged { thread_id, task_id, seq, entry },
+                    })) => Update::SubagentChanged { thread_id, task_id, seq, entry: *entry },
                     Ok(Incoming::Message(ServerMessage::PullRequests { thread_id, list })) => {
                         Update::PullRequests { thread_id, list }
                     }

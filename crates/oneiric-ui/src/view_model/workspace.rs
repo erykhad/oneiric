@@ -3984,6 +3984,7 @@ mod tests {
 
     fn bash(id: &str, command: &str) -> WireApproval {
         WireApproval {
+            asked_by: None,
             request_id: id.into(),
             tool: "Bash".into(),
             subject: command.into(),

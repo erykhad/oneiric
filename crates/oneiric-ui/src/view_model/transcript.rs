@@ -1457,6 +1457,7 @@ mod tests {
     #[test]
     fn a_call_allowed_always_says_so_on_its_row() {
         let approval = |id: &str, call: &str, outcome| WireEntry::Approval {
+            asked_by: None,
             request_id: id.into(),
             tool: "Bash".into(),
             subject: "pnpm add ioredis".into(),
