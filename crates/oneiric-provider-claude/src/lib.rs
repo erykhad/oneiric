@@ -55,6 +55,7 @@ mod commands;
 mod config;
 mod control;
 mod draft;
+mod host;
 mod lenient;
 mod message;
 mod monitor;
@@ -87,6 +88,7 @@ pub use draft::{
     ChangesToDescribe, CommitDrafter, CommitMessage, DRAFT_MODEL, DRAFT_TIMEOUT, DraftError,
     Drafting, UsersClaudeDrafter,
 };
+pub use host::{CREATE_THREADS, NewThread, THREADS_NOT_ALLOWED, ThreadsAsked};
 pub use message::{
     ApiRetry, Assistant, ControlRequest, ControlResponse, Message, RateLimitEvent, RateLimitInfo,
     RateLimitStatus, SessionState, SessionStateChanged, SystemInit, TurnResult, UnifiedWindow,

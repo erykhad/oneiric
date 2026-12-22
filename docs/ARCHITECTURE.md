@@ -325,6 +325,19 @@ stopping after it went idle), nothing can be running the turn, so the
 effect's result ends it interrupted. Approvals still pending when it ends are
 cancelled with it, as at any turn's end.
 
+**Creating threads.** A thread's `claude` is given one tool of oneiric's own,
+`create_threads` (ADR 0026), as an MCP server served over its pipe: the
+session answers the handshake and the list of tools by itself
+(`oneiric-provider-claude`'s `host`), since `claude` asks for them before it
+answers `initialize`, and a call becomes `RunEvent::ThreadsAsked`. The owner
+submits `CreateThreads` for it and answers `claude` from what that commits:
+the threads, each with its first turn asked for, or why there are none. When
+they are many (`oneiric_core::created` counts the family) it commits an
+approval of the kind `Threads` instead; `claude` waits, and the threads are
+created by the `ResolveApproval` that allows it, whose `AnswerApproval` then
+answers `claude`; a call it gives up is withdrawn as any approval. Nothing links a created thread to its creator but
+`created_by`, which clients use to link it under the call.
+
 **Stopping one task.** A client's `stop_task` commits `Effect::StopTask` and no
 event. It is routed the same way, and the owner sends `claude` `stop_task` for that task alone. Nothing is recorded
 for the request: the task ends when `claude` reports it stopped, an
@@ -712,7 +725,8 @@ stands too (`subagents::CallTasks`): how long it has run, or "2 tool uses ·
 background, or "background · 4m 03s" for a command. Such a row has no output to
 open: a subagent's opens it in the pane instead, showing the pane if it is
 hidden (`WorkspaceModel::open_subagent`), and is highlighted while the
-pane shows that subagent. `AppView` has the connection
+pane shows that subagent. A call that created threads says how many, with a
+line under it per thread that opens it (`Row::Created`). `AppView` has the connection
 follow the open subagent (`watch_subagent`, sent again after every
 reconnect, and stopped when it closes or another thread is selected). A
 background command does not open: it shows its status only. With no tasks
@@ -769,7 +783,9 @@ conversation where the call was made, or over the composer while that row
 is not in view; one a subagent asks for starts with a line that says which
 (`view_model::asker`, `components::Asker`: "Explore subagent · Audit
 routes/reports", "blue · red-blue workflow", or "A subagent") and opens it
-in the subagents pane if it is one of the thread's tasks;
+in the subagents pane if it is one of the thread's tasks; one that asks to
+create many threads lists them, each opening to its task
+(`ApprovalCard::threads`);
 `WorkspaceModel::approvals` words them from the row's `approvals` and
 `submit_approval` sends `resolve_approval`. A card's buttons wait while
 its answer is on its way, and the card goes when the row no longer lists

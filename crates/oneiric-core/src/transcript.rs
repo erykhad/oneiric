@@ -145,6 +145,8 @@ pub enum ToolKind {
     Agent,
     /// Updates the agent's plan or to-do list.
     Plan,
+    /// Creates threads ([`crate::CreatedBy`]).
+    Threads,
     Other,
 }
 

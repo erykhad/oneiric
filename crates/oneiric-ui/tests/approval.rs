@@ -55,6 +55,7 @@ fn deny_answers_it_and_the_card_goes_when_the_row_says_so(cx: &mut TestAppContex
             view.command_outcome(id, CommandOutcome::Accepted, window, cx);
             view.upsert_thread(
                 &WireThread {
+                    created_by: None,
                     context: None,
                     effort: None,
                     model: None,
@@ -100,6 +101,46 @@ fn the_line_that_says_who_asks_opens_the_subagent(cx: &mut TestAppContext) {
             .filter(|_| model.shows_panel(RightPanel::Subagents))
     });
     assert_eq!(shown, Some((ThreadId::new(THREAD), "reports".into())));
+}
+
+/// What a thread asked for would do is read by opening it on the card.
+#[gpui::test]
+fn a_thread_asked_for_opens_to_its_task(cx: &mut TestAppContext) {
+    const SECOND: &str = "asked-thread-r1-1";
+    let model = WorkspaceModel::fixture_conversation("conversation-many-threads").unwrap();
+    let (view, recorder, cx) = open(cx, model);
+    assert_eq!(selector::asked_thread("r1", Some(1)), SECOND);
+    let open = |cx: &mut gpui::VisualTestContext| {
+        cx.update(|_, cx| view.read(cx).model().approvals()[0].threads[1].open)
+    };
+    assert!(open(cx), "the fixture has it open");
+    click(cx, SECOND);
+    assert!(!open(cx));
+    click(cx, SECOND);
+    assert!(open(cx));
+    assert!(recorder.sent().is_empty(), "reading answers nothing");
+}
+
+/// Asked to create many threads, one answer is for all of them.
+#[gpui::test]
+fn one_answer_is_for_all_the_threads_asked_for(cx: &mut TestAppContext) {
+    let model = WorkspaceModel::fixture_conversation("conversation-many-threads").unwrap();
+    let (_view, recorder, cx) = open(cx, model);
+    click(cx, ALLOW);
+    assert_eq!(recorder.sent(), [answer(WireApprovalDecision::Allow)]);
+}
+
+/// A thread the agent created opens from its line under the call.
+#[gpui::test]
+fn a_created_thread_opens_from_the_call_that_created_it(cx: &mut TestAppContext) {
+    const CREATED: &str = "created-thread-21";
+    let model = WorkspaceModel::fixture_conversation("conversation-created-threads").unwrap();
+    let (view, _recorder, cx) = open(cx, model);
+    let created = ThreadId::new(21);
+    assert_eq!(selector::created_thread(created), CREATED);
+    click(cx, CREATED);
+    let selected = cx.update(|_, cx| view.read(cx).model().selected_thread());
+    assert_eq!(selected, Some(created));
 }
 
 /// The card's keys answer it from the composer, but only while nothing is

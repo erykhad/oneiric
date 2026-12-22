@@ -242,7 +242,7 @@ impl WorkspaceView {
             self.subagent_rows.clear();
             self.subagent_list.set_follow_mode(FollowMode::Tail);
         }
-        let rows = self.model.subagents().subagent_rows(self.model.now_ms());
+        let rows = self.model.subagent_rows();
         sync_list(&self.subagent_list, &mut self.subagent_rows, rows);
     }
 }

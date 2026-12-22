@@ -3499,6 +3499,26 @@ expression: json_schema()
         ],
         "type": "object"
       },
+      "WireCreatedBy": {
+        "description": "The agent that created a thread.",
+        "properties": {
+          "thread_id": {
+            "$ref": "#/$defs/ThreadId",
+            "description": "The thread whose agent it was; it may have been deleted since."
+          },
+          "tool_call": {
+            "description": "The tool call that asked for it (`WireToolCall.id`), if known: its\nrow links the threads it created.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "thread_id"
+        ],
+        "type": "object"
+      },
       "WireDetailOption": {
         "properties": {
           "chosen": {
@@ -4941,6 +4961,38 @@ expression: json_schema()
         ],
         "type": "object"
       },
+      "WireNewThread": {
+        "description": "A thread an agent asks to create.",
+        "properties": {
+          "model": {
+            "description": "The model the agent named for it; left out: its creator's.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "task": {
+            "description": "Its first message.",
+            "type": "string"
+          },
+          "title": {
+            "description": "Blank: it is titled after its task.",
+            "type": "string"
+          },
+          "worktree": {
+            "description": "Whether it works in a worktree of its own; left out when the agent\ndid not say: as the user's last new thread in the project does.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "title",
+          "task"
+        ],
+        "type": "object"
+      },
       "WireNoDiff": {
         "description": "Why a file's diff is not there.",
         "oneOf": [
@@ -5956,6 +6008,26 @@ expression: json_schema()
               "plan"
             ],
             "type": "object"
+          },
+          {
+            "description": "The agent asks to create these threads, which are many: allow or\ndeny them all.",
+            "properties": {
+              "threads": {
+                "items": {
+                  "$ref": "#/$defs/WireNewThread"
+                },
+                "type": "array"
+              },
+              "type": {
+                "const": "threads",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "threads"
+            ],
+            "type": "object"
           }
         ]
       },
@@ -6682,6 +6754,17 @@ expression: json_schema()
             "minimum": 0,
             "type": "integer"
           },
+          "created_by": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WireCreatedBy"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The agent that created it, with its first message (ADR 0026); left\nout for a thread the user started. It says nothing else of either."
+          },
           "effort": {
             "description": "How hard its model thinks: the thread's own choice. Left out while\nit thinks as hard as the agent has it by itself.",
             "type": [
@@ -7045,6 +7128,11 @@ expression: json_schema()
           {
             "const": "plan",
             "description": "Updates the agent's plan or to-do list.",
+            "type": "string"
+          },
+          {
+            "const": "threads",
+            "description": "Creates threads; those whose `created_by` names the call are its.",
             "type": "string"
           }
         ]

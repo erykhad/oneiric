@@ -104,6 +104,8 @@ pub enum ToolKind {
     Fetch,
     Agent,
     Plan,
+    /// oneiric's own [`crate::CREATE_THREADS`].
+    Threads,
     Other,
 }
 
@@ -760,6 +762,7 @@ fn tool_use(block: &Value, cwd: Option<&str>) -> Option<ToolUse> {
         "Bash" => (ToolKind::Command, field("command"), None),
         "Agent" | "Task" => (ToolKind::Agent, field("description"), None),
         "TodoWrite" | "ExitPlanMode" => (ToolKind::Plan, String::new(), None),
+        crate::CREATE_THREADS => (ToolKind::Threads, thread_titles(input), None),
         _ => (ToolKind::Other, crate::run::subject_of(input), None),
     };
     Some(ToolUse {
@@ -769,6 +772,15 @@ fn tool_use(block: &Value, cwd: Option<&str>) -> Option<ToolUse> {
         target: one_line(&target),
         change,
     })
+}
+
+/// The titles of the threads a [`crate::CREATE_THREADS`] call asks for.
+fn thread_titles(input: &Value) -> String {
+    let threads = input["threads"].as_array().into_iter().flatten();
+    let titles: Vec<&str> = threads
+        .filter_map(|thread| thread["title"].as_str())
+        .collect();
+    titles.join(", ")
 }
 
 fn change(removed: &str, added: &str) -> Change {

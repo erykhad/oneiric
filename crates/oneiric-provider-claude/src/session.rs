@@ -13,6 +13,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::binary::{Claude, VersionError, VersionStatus};
 use crate::control::{self, Initialized, Usage};
+use crate::host;
 use crate::message::{self, Message};
 use crate::spawn::{SessionOptions, with_env};
 use crate::transport::{self, StderrTail, Transport};
@@ -146,7 +147,13 @@ impl Session {
     pub(crate) fn over(transport: Transport) -> Self {
         let pending = Pending::default();
         let (messages_tx, messages) = mpsc::unbounded_channel();
-        tokio::spawn(route(transport.incoming, Arc::clone(&pending), messages_tx));
+        tokio::spawn(route(
+            transport.incoming,
+            // Weak: `claude`'s input closes when the session lets go of it.
+            transport.outgoing.downgrade(),
+            Arc::clone(&pending),
+            messages_tx,
+        ));
         Self {
             outgoing: Some(transport.outgoing),
             pending,
@@ -236,18 +243,22 @@ impl Session {
         request_id: &str,
         answer: Result<Value, String>,
     ) -> Result<(), Closed> {
-        let response = match answer {
-            Ok(payload) => {
-                json!({"subtype": "success", "request_id": request_id, "response": payload})
-            }
-            Err(error) => json!({"subtype": "error", "request_id": request_id, "error": error}),
-        };
-        self.write(&json!({"type": "control_response", "response": response}))
+        self.write(&control_response(request_id, answer))
     }
 
     /// Send `initialize` (no hooks): the first request of every session.
     pub async fn initialize(&self) -> Result<Initialized, ControlError> {
-        let answer = self.request(control::initialize_request()).await?;
+        self.initialize_serving(&[]).await
+    }
+
+    /// The same, naming the MCP servers the host serves over the pipe.
+    /// `claude` shakes hands with them before it answers; the session
+    /// answers that by itself ([`host::handshake`]).
+    pub(crate) async fn initialize_serving(
+        &self,
+        servers: &[&str],
+    ) -> Result<Initialized, ControlError> {
+        let answer = self.request(control::initialize_request(servers)).await?;
         Initialized::decode(answer.clone()).ok_or_else(|| malformed("initialize", &answer))
     }
 
@@ -287,6 +298,17 @@ impl Session {
     }
 }
 
+/// The line that answers `claude`'s control request `request_id`.
+fn control_response(request_id: &str, answer: Result<Value, String>) -> Value {
+    let response = match answer {
+        Ok(payload) => {
+            json!({"subtype": "success", "request_id": request_id, "response": payload})
+        }
+        Err(error) => json!({"subtype": "error", "request_id": request_id, "error": error}),
+    };
+    json!({"type": "control_response", "response": response})
+}
+
 fn malformed(subtype: &str, answer: &Value) -> ControlError {
     ControlError::Malformed {
         subtype: subtype.to_owned(),
@@ -294,11 +316,13 @@ fn malformed(subtype: &str, answer: &Value) -> ControlError {
     }
 }
 
-/// Decode each line; hand an answer to the request waiting for it, and
-/// pass everything else on. When the input ends, fail every request still
+/// Decode each line; hand an answer to the request waiting for it, answer
+/// what `claude` asks the host's MCP server but for calls, and pass
+/// everything else on. When the input ends, fail every request still
 /// waiting.
 async fn route(
     mut incoming: mpsc::UnboundedReceiver<String>,
+    outgoing: mpsc::WeakUnboundedSender<String>,
     pending: Pending,
     messages: mpsc::UnboundedSender<Message>,
 ) {
@@ -312,6 +336,16 @@ async fn route(
                 let _ = waiter.send(response.outcome());
                 continue;
             }
+        }
+        if let Message::ControlRequest(request) = &message
+            && request.subtype() == Some("mcp_message")
+            && let Some(request_id) = &request.request_id
+            && let Some(answer) = host::handshake(&request.raw["request"]["message"])
+        {
+            if let Some(outgoing) = outgoing.upgrade() {
+                let _ = outgoing.send(control_response(request_id, Ok(answer)).to_string());
+            }
+            continue;
         }
         tracing::trace!(kind = %message.kind(), "claude");
         // The caller may not be reading messages (a usage probe): fine.
@@ -360,7 +394,7 @@ mod tests {
 
     /// Every recorded process gets the `initialize` the adapter sends and
     /// answers it. A recorded host that serves tools of its own names them
-    /// there (`sdkMcpServers`), which the adapter does not do yet: its
+    /// there (`sdkMcpServers`), which only a thread's run does: this plain
     /// request must differ from that host's in nothing else.
     #[tokio::test]
     async fn every_recorded_process_initializes_as_recorded() {

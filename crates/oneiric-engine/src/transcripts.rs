@@ -322,6 +322,7 @@ mod tests {
             project_id: None,
             title: "t".into(),
             created_at: at(0),
+            created_by: None,
         }];
         for turn in 1..=turns {
             events.extend([started(turn), text(turn, "reply"), ended(turn)]);

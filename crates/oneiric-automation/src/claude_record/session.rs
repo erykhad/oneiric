@@ -177,7 +177,7 @@ pub struct Process<'r> {
 }
 
 /// An MCP server served over the control protocol (`sdkMcpServers`): what
-/// it answers one JSON-RPC message with.
+/// it answers one JSON-RPC message with; null leaves it unanswered.
 type Host = fn(&Value) -> Value;
 
 impl<'r> Process<'r> {
@@ -528,6 +528,10 @@ impl<'r> Process<'r> {
         };
         let id = request_id(line)?;
         let answer = host(&line["request"]["message"]);
+        // Nothing to say: the call stays open.
+        if answer.is_null() {
+            return Ok(());
+        }
         self.respond(&id, json!({"mcp_response": answer}))
     }
 

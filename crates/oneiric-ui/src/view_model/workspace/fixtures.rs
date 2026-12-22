@@ -26,6 +26,7 @@ impl WorkspaceModel {
         // Thread 1 changed most recently, so it is first.
         let threads: Vec<WireThread> = (1..=count)
             .map(|id| WireThread {
+                created_by: None,
                 context: None,
                 effort: None,
                 model: None,
@@ -65,6 +66,7 @@ impl WorkspaceModel {
             new_threads_in_worktree: false,
         };
         let thread = |thread_id: u64, project_id: Option<u64>, title: &str, minutes| WireThread {
+            created_by: None,
             context: None,
             effort: None,
             model: None,
@@ -130,6 +132,7 @@ impl WorkspaceModel {
         });
         let mut model = Self::fixture_with_projects();
         model.upsert_thread(&WireThread {
+            created_by: None,
             context: None,
             effort: None,
             model: None,
@@ -180,6 +183,7 @@ impl WorkspaceModel {
             new_threads_in_worktree: false,
         });
         model.upsert_thread(&WireThread {
+            created_by: None,
             context: None,
             effort: None,
             model: None,
@@ -200,6 +204,7 @@ impl WorkspaceModel {
             seed: None,
         });
         model.upsert_thread(&WireThread {
+            created_by: None,
             context: None,
             effort: None,
             model: None,
@@ -233,6 +238,7 @@ impl WorkspaceModel {
         let mut model = Self::fixture_with_projects();
         let now = unix_now_ms();
         model.upsert_thread(&WireThread {
+            created_by: None,
             context: None,
             effort: None,
             model: None,
@@ -255,6 +261,7 @@ impl WorkspaceModel {
             seed: None,
         });
         model.upsert_thread(&WireThread {
+            created_by: None,
             context: None,
             effort: None,
             model: None,
@@ -277,6 +284,7 @@ impl WorkspaceModel {
             seed: None,
         });
         model.upsert_thread(&WireThread {
+            created_by: None,
             context: None,
             effort: None,
             model: None,
@@ -297,6 +305,7 @@ impl WorkspaceModel {
             seed: None,
         });
         model.upsert_thread(&WireThread {
+            created_by: None,
             context: None,
             effort: None,
             model: None,
@@ -327,6 +336,7 @@ impl WorkspaceModel {
         let mut model = Self::fixture_with_projects();
         let now = unix_now_ms();
         model.upsert_thread(&WireThread {
+            created_by: None,
             context: None,
             effort: None,
             model: None,
@@ -384,6 +394,7 @@ impl WorkspaceModel {
             ]
         };
         model.upsert_thread(&WireThread {
+            created_by: None,
             context: None,
             effort: None,
             model: None,
@@ -419,9 +430,12 @@ fn fixture_machine() -> WireMachine {
     }
 }
 
+/// What the fixtures' call that creates threads is about.
+const CREATED_CALL: &str = "Threads";
+
 /// The conversation fixtures the gallery renders, one per scenario the
 /// design canvas's Conversation page draws.
-pub const CONVERSATION_FIXTURES: [&str; 27] = [
+pub const CONVERSATION_FIXTURES: [&str; 29] = [
     "conversation-empty",
     "conversation-history",
     "conversation-streaming",
@@ -430,6 +444,8 @@ pub const CONVERSATION_FIXTURES: [&str; 27] = [
     "conversation-done",
     "conversation-tools",
     "conversation-agents",
+    "conversation-created-threads",
+    "conversation-many-threads",
     "conversation-approval",
     "conversation-denied",
     "conversation-queue",
@@ -516,6 +532,7 @@ mod conversation {
                 WireToolKind::Fetch => "WebFetch",
                 WireToolKind::Agent => "Agent",
                 WireToolKind::Plan => "TodoWrite",
+                WireToolKind::Threads => "mcp__oneiric__create_threads",
                 WireToolKind::Other => "mcp__docs__search",
             }
             .into(),
@@ -801,6 +818,7 @@ impl WorkspaceModel {
         let mut open_rows: Vec<(u64, u32)> = Vec::new();
         let mut attached = false;
         let mut in_repository = false;
+        let mut created: Vec<&str> = Vec::new();
         let mut background: Option<&str> = None;
         // A question part-answered: the first chosen, the second ticked.
         let mut progress: Option<&str> = None;
@@ -1083,6 +1101,73 @@ impl WorkspaceModel {
                             ok,
                             Some("Command running in background with ID: dev"),
                         ),
+                    ],
+                )]
+            }
+            "conversation-created-threads" => {
+                created = ["Add the CSV export", "Write the import tests"].to_vec();
+                vec![turn(
+                    1,
+                    Some("Split the export and the import tests off into threads of their own."),
+                    ago(3),
+                    Some((Outcome::Completed, 9_000)),
+                    vec![
+                        tool(
+                            Kind::Threads,
+                            CREATED_CALL,
+                            ok,
+                            Some("Created 2 threads. They work on their own; nothing comes back."),
+                        ),
+                        text("Both are at work in threads of their own, in your sidebar."),
+                    ],
+                )]
+            }
+            "conversation-many-threads" => {
+                status = WireThreadStatus::NeedsApproval;
+                let titles = [
+                    "Add rate limits to routes/export",
+                    "Add rate limits to routes/reports",
+                    "Add rate limits to routes/admin",
+                    "Add rate limits to routes/billing",
+                    "Add rate limits to routes/webhooks",
+                    "Write down the limits in the README",
+                ];
+                approvals.push(WireApproval {
+                    tool: "create_threads".into(),
+                    subject: titles.join(", "),
+                    description: None,
+                    tool_call: Some(format!("toolu-{CREATED_CALL}")),
+                    kind: WireRequestKind::Threads {
+                        threads: titles
+                            .map(|title| oneiric_protocol::WireNewThread {
+                                title: title.into(),
+                                task: format!(
+                                    "{title}. Use the limiter in src/server/middleware/rateLimit.ts, 10 requests a minute per org, and add a test for the 11th."
+                                ),
+                                worktree: Some(true),
+                                model: None,
+                            })
+                            .to_vec(),
+                    },
+                    ..fixture_approval("r1", None, now)
+                });
+                vec![turn(
+                    1,
+                    Some("Put a rate limit on every route folder, one thread each."),
+                    now - 24_000,
+                    None,
+                    vec![
+                        text("One thread per route folder, and one for the README."),
+                        tool(Kind::Threads, CREATED_CALL, None, None),
+                        WireEntry::Approval {
+                            asked_by: None,
+                            request_id: "r1".into(),
+                            tool: "create_threads".into(),
+                            subject: String::new(),
+                            tool_call: Some(format!("toolu-{CREATED_CALL}")),
+                            request: Default::default(),
+                            outcome: None,
+                        },
                     ],
                 )]
             }
@@ -1608,6 +1693,7 @@ impl WorkspaceModel {
         let mut model = Self::fixture_with_projects();
         let thread_id = ThreadId::new(4);
         model.upsert_thread(&WireThread {
+            created_by: None,
             context: Some(WireContextUse {
                 tokens: 374_000,
                 window: 1_000_000,
@@ -1672,6 +1758,23 @@ impl WorkspaceModel {
             model
                 .changes_mut()
                 .set(thread_id, crate::view_model::changes::fixture_status());
+        }
+        for (id, title) in (20..).zip(created) {
+            model.upsert_thread(&WireThread {
+                thread_id: ThreadId::new(id),
+                project_id: Some(ProjectId::new(1)),
+                title: title.into(),
+                created_at_ms: now - 170_000,
+                status: WireThreadStatus::Running,
+                created_by: Some(oneiric_protocol::WireCreatedBy {
+                    thread_id,
+                    tool_call: Some(format!("toolu-{CREATED_CALL}")),
+                }),
+                ..WireThread::default()
+            });
+        }
+        if name == "conversation-many-threads" {
+            model.toggle_asked_thread("r1", Some(1));
         }
         if let Some(description) = background {
             let task = crate::view_model::subagents::fixture_tasks(now)

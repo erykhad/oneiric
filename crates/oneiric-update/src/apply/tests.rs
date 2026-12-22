@@ -300,6 +300,7 @@ fn created(id: u64) -> Event {
     Event::ThreadCreated {
         thread_id: ThreadId::new(id),
         project_id: None,
+        created_by: None,
         title: format!("thread {id}"),
         created_at: Timestamp::from_millis(1),
     }
@@ -1338,6 +1339,7 @@ fn grow_log(f: &Fixture, mib: u64) {
             project_id: None,
             title: "x".repeat(1024 * 1024),
             created_at: Timestamp::from_millis(1),
+            created_by: None,
         };
         store.append(Timestamp::from_millis(2), &[event]).unwrap();
     }

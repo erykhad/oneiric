@@ -4,7 +4,7 @@
 //! to its turn: the thread needs approval while any waits, and the
 //! turn's end cancels whatever is left, so nothing waits forever.
 
-use crate::Timestamp;
+use crate::{NewThreads, Timestamp};
 
 /// What the provider asked, as a client shows it. The adapter works these
 /// words out from the provider's request; the input the provider gets
@@ -72,6 +72,8 @@ pub enum RequestKind {
     Question { questions: Vec<Question> },
     /// Whether to accept its plan (Markdown) and leave plan mode.
     Plan { plan: String },
+    /// Whether it may create these threads, which are many (ADR 0026).
+    Threads(NewThreads),
 }
 
 /// One question the provider asks, with the options it offers. The user
