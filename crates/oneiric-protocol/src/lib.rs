@@ -697,6 +697,15 @@ pub enum WireCommand {
     StopTurn {
         thread_id: ThreadId,
     },
+    /// Stop the thread's task `task_id` (a subagent, a background command
+    /// or a workflow) alone: its turn, its queue and its other tasks go
+    /// on. The task shows as stopped once the agent says it has ended
+    /// (`task_changed`). Accepted, and nothing changes, for one that has
+    /// ended already.
+    StopTask {
+        thread_id: ThreadId,
+        task_id: String,
+    },
     /// Send turn `turn`'s message again, as a new turn, as `send_message`
     /// would (queued while a turn runs). The daemon looks the message up.
     /// Rejected unless the thread's row lists the turn in `retry_turns`.
@@ -1654,6 +1663,17 @@ mod tests {
     }
 
     #[test]
+    fn stop_task_wire_format() {
+        let command = WireCommand::StopTask {
+            thread_id: ThreadId::new(7),
+            task_id: "a1b2".into(),
+        };
+        let json = r#"{"type":"stop_task","thread_id":7,"task_id":"a1b2"}"#;
+        assert_eq!(serde_json::to_string(&command).unwrap(), json);
+        assert_eq!(serde_json::from_str::<WireCommand>(json).unwrap(), command);
+    }
+
+    #[test]
     fn resolve_approval_wire_format() {
         let command = WireCommand::ResolveApproval {
             thread_id: ThreadId::new(7),
@@ -2191,6 +2211,7 @@ mod tests {
                 thread_id: ThreadId::new(4),
                 seq: 32,
                 task: Box::new(WireTask {
+                    tool_call: None,
                     task_id: "w1".into(),
                     kind: WireTaskKind::Workflow,
                     description: "Run two agents".into(),

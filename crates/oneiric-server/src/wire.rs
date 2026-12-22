@@ -131,6 +131,10 @@ pub(crate) fn command(command: WireCommand, settings: &Loaded) -> Command {
         WireCommand::StopTurn { thread_id } => Command::StopTurn {
             thread_id: thread_id_from_wire(thread_id),
         },
+        WireCommand::StopTask { thread_id, task_id } => Command::StopTask {
+            thread_id: thread_id_from_wire(thread_id),
+            task_id,
+        },
         WireCommand::EditQueuedMessage {
             thread_id,
             message_id,
@@ -989,6 +993,20 @@ mod tests {
             Command::SendMessage {
                 thread_id: ThreadId::new(4),
                 text: " hi ".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn stopping_a_task_names_it_and_its_thread() {
+        assert_eq!(
+            to_domain(WireCommand::StopTask {
+                thread_id: protocol::ThreadId::new(4),
+                task_id: "a1".into(),
+            }),
+            Command::StopTask {
+                thread_id: ThreadId::new(4),
+                task_id: "a1".into(),
             }
         );
     }

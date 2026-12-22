@@ -333,6 +333,51 @@ async fn a_message_while_a_turn_runs_is_queued() {
     assert_eq!(empty, Reply::Rejected("message must not be empty".into()));
 }
 
+/// Stopping one task is asked of the thread's `claude` and touches nothing
+/// else: the turn runs on. It is not judged whether there is such a task.
+#[tokio::test]
+async fn stopping_one_task_leaves_the_turn_running() {
+    let claude = FakeClaude::playing([Recorded::new(VERSION, "interrupt", 0)]);
+    let daemon = TestDaemon::start_on_disk_with_claude(claude).await;
+    let mut client = connect(&daemon).await;
+    let id = create_thread(&mut client).await;
+    let stop = |thread_id| WireCommand::StopTask {
+        thread_id,
+        task_id: "bmw9dtyuy".into(),
+    };
+    send(&mut client, message(id, SLEEP)).await;
+    until_status(&mut client, id, WireThreadStatus::Running).await;
+    let logged = daemon.events().len();
+    assert_eq!(send(&mut client, stop(id)).await, Reply::Accepted);
+
+    let asked = oneiric_core::Effect::StopTask {
+        thread_id: oneiric_core::ThreadId::new(id.get()),
+        task_id: "bmw9dtyuy".into(),
+    };
+    assert_eq!(
+        daemon.effects().iter().filter(|e| **e == asked).count(),
+        1,
+        "{:#?}",
+        daemon.effects()
+    );
+    let after = daemon.events().split_off(logged);
+    assert!(
+        !after.iter().any(|event| matches!(
+            event,
+            Event::TurnStopRequested { .. } | Event::TurnEnded { .. }
+        )),
+        "{after:#?}"
+    );
+    assert_eq!(
+        daemon_row(&daemon, id).await.status,
+        WireThreadStatus::Running
+    );
+    assert_eq!(
+        send(&mut client, stop(ThreadId::new(9))).await,
+        Reply::Rejected("thread-9 does not exist".into())
+    );
+}
+
 /// Send Now stops the running turn and sends that message as soon as it
 /// has ended, and nothing else; when that turn completes, the queue goes
 /// on with the next message.

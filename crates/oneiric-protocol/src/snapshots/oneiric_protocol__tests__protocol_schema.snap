@@ -574,6 +574,27 @@ expression: json_schema()
             "type": "object"
           },
           {
+            "description": "Stop the thread's task `task_id` (a subagent, a background command\nor a workflow) alone: its turn, its queue and its other tasks go\non. The task shows as stopped once the agent says it has ended\n(`task_changed`). Accepted, and nothing changes, for one that has\nended already.",
+            "properties": {
+              "task_id": {
+                "type": "string"
+              },
+              "thread_id": {
+                "$ref": "#/$defs/ThreadId"
+              },
+              "type": {
+                "const": "stop_task",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "thread_id",
+              "task_id"
+            ],
+            "type": "object"
+          },
+          {
             "description": "Send turn `turn`'s message again, as a new turn, as `send_message`\nwould (queued while a turn runs). The daemon looks the message up.\nRejected unless the thread's row lists the turn in `retry_turns`.",
             "properties": {
               "thread_id": {
