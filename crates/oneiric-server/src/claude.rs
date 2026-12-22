@@ -45,7 +45,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use oneiric_core::{
-    AlwaysAllow, ApprovalDecision, ApprovalRequest, Command, Effect, Event, Question,
+    AlwaysAllow, ApprovalDecision, ApprovalRequest, Asker, Command, Effect, Event, Question,
     QuestionOption, RequestKind, ThreadId, Timestamp, TurnOutcome, TurnUsage, WorkingFolder,
 };
 use oneiric_engine::{EffectContext, EffectFuture, Executor, NoExecutor};
@@ -878,7 +878,12 @@ impl Owner {
                     thread_id: self.thread_id,
                     turn,
                     request: ApprovalRequest {
-                        asked_by: None,
+                        asked_by: approval.asked_by.map(|asker| Asker {
+                            agent_id: asker.agent_id,
+                            agent_type: asker.agent_type,
+                            description: asker.description,
+                            workflow: asker.workflow,
+                        }),
                         request_id: approval.request_id.clone(),
                         tool: approval.tool,
                         subject: approval.subject,
