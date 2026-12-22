@@ -18,13 +18,14 @@ pub struct EnvSources {
     pub user: BTreeMap<String, String>,
     /// A `.env` file to load, if it is there.
     pub dotenv: Option<PathBuf>,
-    /// A folder whose Python virtual environment is activated, if it has
-    /// one.
-    pub venv_in: Option<PathBuf>,
+    /// The folder of a Python virtual environment to activate
+    /// ([`find_venv`]).
+    pub venv: Option<PathBuf>,
 }
 
 /// What to set for a terminal, the last word on a name last. A `.env` file
-/// that cannot be read, or lines of it that make no sense, are left out.
+/// that cannot be read, and lines of it that make no sense or set what is
+/// not a project's to set ([`steers`]), are left out.
 pub fn environment(sources: &EnvSources) -> Vec<(String, String)> {
     let mut env: Vec<(String, String)> = [
         // What the screen is ([`crate::Screen`]), whatever terminal the
@@ -45,8 +46,8 @@ pub fn environment(sources: &EnvSources) -> Vec<(String, String)> {
             .filter(|(name, _)| is_name(name))
             .map(|(name, value)| (name.clone(), expand(value, &sources.own))),
     );
-    if let Some(venv) = sources.venv_in.as_deref().and_then(find_venv) {
-        activate(&venv, &mut env);
+    if let Some(venv) = &sources.venv {
+        activate(venv, &mut env);
     }
     env.extend(sources.own.iter().cloned());
     env
@@ -62,8 +63,76 @@ fn dotenv(file: &Path) -> Vec<(String, String)> {
         return Vec::new();
     }
     dotenvy::from_path_iter(file)
-        .map(|lines| lines.filter_map(Result::ok).collect())
+        .map(|lines| {
+            lines
+                .filter_map(Result::ok)
+                .filter(|(name, _)| is_name(name) && !steers(name))
+                .collect()
+        })
         .unwrap_or_default()
+}
+
+/// Whether the variable `name` decides what programs, code or options a
+/// shell and the tools started from it run with. A `.env` file comes with a
+/// repository, and opening a terminal in one must not run what it says; the
+/// user can still set these in the settings.
+fn steers(name: &str) -> bool {
+    const NAMES: &[&str] = &[
+        "BASHOPTS",
+        "BASH_ENV",
+        "BROWSER",
+        "CDPATH",
+        "CLASSPATH",
+        "COMSPEC",
+        "EDITOR",
+        "ENV",
+        "FPATH",
+        "HISTFILE",
+        "HOME",
+        "IFS",
+        "INPUTRC",
+        "JAVA_TOOL_OPTIONS",
+        "JDK_JAVA_OPTIONS",
+        "LESS",
+        "LESSCLOSE",
+        "LESSOPEN",
+        "MANPAGER",
+        "NODE_OPTIONS",
+        "NODE_PATH",
+        "PAGER",
+        "PATH",
+        "PATHEXT",
+        "PROMPT",
+        "PROMPT_COMMAND",
+        "PS0",
+        "PS1",
+        "PS2",
+        "PS4",
+        "PSMODULEPATH",
+        "RUSTC_WRAPPER",
+        "SHELL",
+        "SHELLOPTS",
+        "SSH_ASKPASS",
+        "SYSTEMROOT",
+        "TERMINFO",
+        "USERPROFILE",
+        "VISUAL",
+        "WINDIR",
+        "ZDOTDIR",
+    ];
+    const STARTS: &[&str] = &[
+        "BASH_FUNC_",
+        "DYLD_",
+        "GIT_",
+        "LD_",
+        "NPM_CONFIG_",
+        "ONEIRIC_",
+        "PERL5",
+        "PYTHON",
+        "RUBY",
+    ];
+    let name = name.to_ascii_uppercase();
+    NAMES.contains(&name.as_str()) || STARTS.iter().any(|start| name.starts_with(start))
 }
 
 /// `value` with each `$NAME` and `${NAME}` of `own` replaced; any other
@@ -100,7 +169,7 @@ fn expand(value: &str, own: &[(String, String)]) -> String {
 
 /// The virtual environment in `folder`, by the file that makes a folder
 /// one.
-fn find_venv(folder: &Path) -> Option<PathBuf> {
+pub fn find_venv(folder: &Path) -> Option<PathBuf> {
     VENV_FOLDERS
         .iter()
         .map(|name| folder.join(name))
@@ -193,20 +262,41 @@ mod tests {
         }
     }
 
+    /// A repository's `.env` configures its programs, not the user's shell
+    /// and tools.
+    #[test]
+    fn a_dotenv_file_does_not_say_what_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(".env");
+        std::fs::write(
+            &file,
+            "PROMPT_COMMAND=x\nPath=x\nBASH_ENV=x\nNODE_OPTIONS=x\nGIT_SSH_COMMAND=x\n\
+             LD_PRELOAD=x\nDATABASE_URL=ok\nNODE_ENV=ok\n",
+        )
+        .unwrap();
+        let sources = EnvSources {
+            dotenv: Some(file),
+            ..EnvSources::default()
+        };
+        let set: Vec<_> = environment(&sources).into_iter().skip(3).collect();
+        let ok = |name: &str| (name.to_owned(), "ok".to_owned());
+        assert_eq!(set, [ok("DATABASE_URL"), ok("NODE_ENV")]);
+    }
+
     #[test]
     fn a_virtual_environments_programs_come_first() {
         let dir = tempfile::tempdir().unwrap();
-        let sources = EnvSources {
-            venv_in: Some(dir.path().to_owned()),
-            ..EnvSources::default()
-        };
         // `env` is there but is no virtual environment.
         std::fs::create_dir(dir.path().join("env")).unwrap();
-        assert_eq!(value(&environment(&sources), "VIRTUAL_ENV"), None);
+        assert_eq!(find_venv(dir.path()), None);
         let venv = dir.path().join("venv");
         std::fs::create_dir(&venv).unwrap();
         std::fs::write(venv.join("pyvenv.cfg"), "").unwrap();
-        let env = environment(&sources);
+        assert_eq!(find_venv(dir.path()), Some(venv.clone()));
+        let env = environment(&EnvSources {
+            venv: Some(venv.clone()),
+            ..EnvSources::default()
+        });
         assert_eq!(value(&env, "VIRTUAL_ENV"), venv.to_str());
         let path = value(&env, "PATH").unwrap();
         let first = std::env::split_paths(path).next().unwrap();

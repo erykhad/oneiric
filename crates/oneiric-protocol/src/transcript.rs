@@ -161,6 +161,9 @@ pub struct WireToolCall {
     /// For a change to a file: what it replaces and with what.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub change: Option<WireFileChange>,
+    /// When it started; left out for one from before that was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at_ms: Option<u64>,
     /// How it went; left out while it runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<WireToolStatus>,

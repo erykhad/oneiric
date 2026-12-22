@@ -563,6 +563,7 @@ pub fn fixture_subagent() -> (String, Vec<WireEntry>) {
             status: Some(WireToolStatus::Succeeded),
             output: None,
             background: false,
+            started_at_ms: None,
         })
     };
     (
@@ -780,6 +781,7 @@ mod tests {
             status: None,
             output: None,
             background: false,
+            started_at_ms: None,
         });
         // Stale, then for another subagent: ignored.
         model.subagent_changed(

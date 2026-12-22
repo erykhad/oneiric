@@ -6,11 +6,11 @@ use std::collections::HashMap;
 use oneiric_core::{DecideError, TerminalPlace, ThreadId};
 use oneiric_engine::EngineError;
 use oneiric_protocol::ServerMessage;
-use oneiric_protocol::terminal::{TerminalId, WireBlock, WireOpenTerminal};
+use oneiric_protocol::terminal::{TerminalId, WireBlock, WireOpenTerminal, WireTerminalCount};
 use oneiric_pty::Size;
 use tokio::sync::broadcast;
 
-use super::{Change, Refusal, What};
+use super::{Refusal, What};
 use crate::{Connection, ConnectionError, wire};
 
 /// The most text one message carries when several outputs go together.
@@ -19,7 +19,7 @@ const MOST_TOGETHER: usize = 256 * 1024;
 /// The thread whose terminals a connection follows.
 pub(crate) struct Following {
     thread_id: ThreadId,
-    changes: broadcast::Receiver<Change>,
+    changes: broadcast::Receiver<What>,
     /// They are open: they could be when the thread was last looked at.
     open: bool,
     /// Each terminal's last output its client has.
@@ -33,34 +33,36 @@ pub(crate) async fn changed(following: &mut Option<Following>) -> Option<Vec<Wha
     let Some(following) = following else {
         return std::future::pending().await;
     };
-    let mut changes = Vec::new();
-    let mut text = 0;
-    loop {
-        let change = if changes.is_empty() {
-            match following.changes.recv().await {
-                Ok(change) => change,
-                Err(broadcast::error::RecvError::Lagged(_)) => return None,
-                // The daemon's terminals live as long as it does.
-                Err(broadcast::error::RecvError::Closed) => std::future::pending().await,
+    match following.changes.recv().await {
+        Ok(first) => gathered(first, &mut following.changes),
+        Err(broadcast::error::RecvError::Lagged(_)) => None,
+        // Told no more: nobody is left to change them.
+        Err(broadcast::error::RecvError::Closed) => std::future::pending().await,
+    }
+}
+
+/// `first` and what came after it by now, as far as it goes in a message;
+/// `None` if something was lost in between.
+fn gathered(first: What, more: &mut broadcast::Receiver<What>) -> Option<Vec<What>> {
+    use broadcast::error::TryRecvError;
+    let length = |change: &What| match change {
+        What::Output { text, .. } => text.len(),
+        What::List | What::Screen { .. } => 0,
+    };
+    let mut text = length(&first);
+    let mut changes = vec![first];
+    while text <= MOST_TOGETHER {
+        match more.try_recv() {
+            Ok(change) => {
+                text += length(&change);
+                changes.push(change);
             }
-        } else {
-            match following.changes.try_recv() {
-                Ok(change) => change,
-                // Whatever is wrong shows at the next look.
-                Err(_) => return Some(changes),
-            }
-        };
-        if change.thread_id != following.thread_id {
-            continue;
-        }
-        if let What::Output { text: more, .. } = &change.what {
-            text += more.len();
-        }
-        changes.push(change.what);
-        if text > MOST_TOGETHER {
-            return Some(changes);
+            // Told of once: the next look would go on after the gap.
+            Err(TryRecvError::Lagged(_)) => return None,
+            Err(TryRecvError::Empty | TryRecvError::Closed) => break,
         }
     }
+    Some(changes)
 }
 
 impl Connection {
@@ -75,12 +77,14 @@ impl Connection {
             return Ok(());
         };
         // Listened to first, so nothing falls between.
-        let changes = self.terminals.changes();
+        let changes = self.terminals.changes(thread_id);
         let place = self.terminal_place(thread_id).await?;
-        let open = place.is_ok();
+        let mut open = place.is_ok();
         if let Ok(place) = place {
             let terminals = self.terminals.clone();
             blocking(move || terminals.open_thread(thread_id, &place)).await?;
+            // It may have been archived or deleted while they opened.
+            open = self.terminals.settle(&self.engine, thread_id).await;
         }
         self.following_terminals = Some(Following {
             thread_id,
@@ -89,7 +93,8 @@ impl Connection {
             seen: HashMap::new(),
         });
         self.send_terminals(thread_id).await?;
-        for terminal in self.terminals.list(thread_id) {
+        let terminals = self.terminals.clone();
+        for terminal in blocking(move || terminals.list(thread_id)).await? {
             self.send_screen(terminal.terminal_id.get()).await?;
         }
         Ok(())
@@ -161,6 +166,10 @@ impl Connection {
                     let Some(seen) = seen.filter(|seen| **seen < seq) else {
                         continue;
                     };
+                    if seq > *seen + 1 {
+                        // What came between was lost: all of it again.
+                        return self.follow_terminals(Some(thread_id)).await;
+                    }
                     *seen = seq;
                     // A command that ended, or an agent that asks for the
                     // user, may have changed files.
@@ -217,11 +226,27 @@ impl Connection {
     }
 
     async fn send_terminals(&mut self, thread_id: ThreadId) -> Result<(), ConnectionError> {
+        let terminals = self.terminals.clone();
+        let terminals = blocking(move || terminals.list(thread_id)).await?;
         self.send(&ServerMessage::Terminals {
             thread_id: wire::thread_id_to_wire(thread_id),
-            terminals: self.terminals.list(thread_id),
+            terminals,
         })
         .await
+    }
+
+    /// Send how many terminals each thread has open.
+    pub(crate) async fn send_terminal_counts(&mut self) -> Result<(), ConnectionError> {
+        let counts = self
+            .terminal_counts
+            .borrow_and_update()
+            .iter()
+            .map(|(thread_id, count)| WireTerminalCount {
+                thread_id: wire::thread_id_to_wire(*thread_id),
+                count: *count,
+            })
+            .collect();
+        self.send(&ServerMessage::TerminalCounts { counts }).await
     }
 
     async fn send_screen(&mut self, id: u64) -> Result<(), ConnectionError> {
@@ -236,6 +261,7 @@ impl Connection {
             terminal_id: TerminalId::new(id),
             cols: shown.size.cols,
             rows: shown.size.rows,
+            scrollback: u32::try_from(shown.scrollback).unwrap_or(u32::MAX),
             text: shown.text,
             blocks: shown.blocks,
         })
@@ -254,11 +280,14 @@ impl Connection {
             Err(why) => Err(Refusal::Rejected(why.to_string())),
             Ok(place) => {
                 let terminals = self.terminals.clone();
-                blocking(move || {
+                let opened = blocking(move || {
                     let beside = beside.map(TerminalId::get);
                     terminals.open(thread_id, &place, what, beside, size)
                 })
-                .await?
+                .await?;
+                // It may have been archived or deleted meanwhile.
+                self.terminals.settle(&self.engine, thread_id).await;
+                opened
             }
         };
         self.send(&match opened {
@@ -275,13 +304,53 @@ impl Connection {
         self.terminals.input(id.get(), text);
     }
 
-    pub(crate) fn resize_terminal(&self, id: TerminalId, size: Size) {
-        self.terminals.resize(id.get(), size);
+    pub(crate) async fn resize_terminal(
+        &mut self,
+        id: TerminalId,
+        size: Size,
+    ) -> Result<(), ConnectionError> {
+        let terminals = self.terminals.clone();
+        blocking(move || terminals.resize(id.get(), size)).await
+    }
+
+    pub(crate) async fn clear_terminal(&mut self, id: TerminalId) -> Result<(), ConnectionError> {
+        let terminals = self.terminals.clone();
+        blocking(move || terminals.clear(id.get())).await
     }
 
     pub(crate) async fn restart_terminal(&mut self, id: TerminalId) -> Result<(), ConnectionError> {
+        let Some(thread_id) = self.terminals.thread_of(id.get()) else {
+            return Ok(());
+        };
+        // One that cannot be open any more closes by itself.
+        let Ok(place) = self.terminal_place(thread_id).await? else {
+            return Ok(());
+        };
         let terminals = self.terminals.clone();
-        blocking(move || terminals.restart(id.get())).await
+        blocking(move || {
+            // The terminal says why, where the user looks.
+            let _ = terminals.restart(id.get(), &place, None);
+        })
+        .await
+    }
+
+    pub(crate) async fn locate_file(
+        &mut self,
+        request_id: u64,
+        thread_id: ThreadId,
+        terminal: Option<TerminalId>,
+        written: String,
+    ) -> Result<(), ConnectionError> {
+        let reply = match self.terminal_place(thread_id).await? {
+            Err(why) => refused(request_id, Refusal::Rejected(why.to_string())),
+            Ok(place) => {
+                let terminals = self.terminals.clone();
+                let terminal = terminal.map(TerminalId::get);
+                let file = blocking(move || terminals.locate(&place, terminal, &written)).await?;
+                ServerMessage::FileLocated { request_id, file }
+            }
+        };
+        self.send(&reply).await
     }
 
     pub(crate) async fn close_terminal(&mut self, id: TerminalId) -> Result<(), ConnectionError> {
@@ -362,4 +431,43 @@ async fn blocking<T: Send + 'static>(
         tracing::error!(%err, "a terminal request did not finish");
         ConnectionError::Engine(EngineError::Stopped)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn output(seq: u64) -> What {
+        What::Output {
+            id: 1,
+            seq,
+            text: "x".repeat(MOST_TOGETHER / 2),
+            blocks: Vec::new(),
+            bell: false,
+        }
+    }
+
+    #[test]
+    fn what_is_lost_between_two_outputs_is_noticed() {
+        let (sender, mut receiver) = broadcast::channel(2);
+        sender.send(output(1)).unwrap();
+        sender.send(output(2)).unwrap();
+        let first = receiver.try_recv().unwrap();
+        // The program goes on while the first is taken.
+        sender.send(output(3)).unwrap();
+        sender.send(output(4)).unwrap();
+        assert!(gathered(first, &mut receiver).is_none());
+    }
+
+    #[test]
+    fn outputs_go_together_until_they_fill_a_message() {
+        let (sender, mut receiver) = broadcast::channel(8);
+        for seq in 2..=5 {
+            sender.send(output(seq)).unwrap();
+        }
+        let together = gathered(output(1), &mut receiver).unwrap();
+        assert_eq!(together.len(), 3);
+        let first = receiver.try_recv().unwrap();
+        assert_eq!(gathered(first, &mut receiver).unwrap().len(), 2);
+    }
 }

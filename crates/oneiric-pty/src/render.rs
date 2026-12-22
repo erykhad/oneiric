@@ -6,31 +6,42 @@ use std::fmt::Write as _;
 
 use alacritty_terminal::Term;
 use alacritty_terminal::event::EventListener;
-use alacritty_terminal::grid::Dimensions as _;
+use alacritty_terminal::grid::{Cursor, Dimensions as _};
 use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::term::TermMode;
 use alacritty_terminal::term::cell::{Cell, Flags, Hyperlink};
-use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor};
+use alacritty_terminal::vte::ansi::{
+    CharsetIndex, Color, CursorShape, CursorStyle, NamedColor, StandardCharset,
+};
+
+use crate::screen::PROMPT_LINK;
 
 /// The most text a screen is drawn with, so that it always fits a message:
 /// the oldest of a longer scrollback is left out.
-const MOST_TEXT: usize = 4 * 1024 * 1024;
+pub(crate) const MOST_TEXT: usize = 4 * 1024 * 1024;
+/// The most characters drawn over one another in a cell.
+const MOST_MARKS: usize = 16;
 
-/// What the grid `term` shows (the alternate screen's, while a program
-/// uses it) holds, from an empty terminal with the cursor at the top left.
-pub(crate) fn grid<T: EventListener>(term: &Term<T>) -> String {
+/// The lines of the grid `term` shows (the alternate screen's, while a
+/// program uses it), drawn from an empty terminal with the cursor at the
+/// top left.
+pub(crate) fn lines<T: EventListener>(term: &Term<T>) -> String {
     let mut first = term.topmost_line();
     loop {
-        let drawn = grid_from(term, first);
-        if drawn.len() <= MOST_TEXT || first >= Line(0) {
+        let drawn = lines_from(term, first, true);
+        if drawn.len() <= MOST_TEXT {
             return drawn;
+        }
+        if first >= Line(0) {
+            // The addresses its links name are what is long.
+            return lines_from(term, first, false);
         }
         // Half of what is left of the scrollback.
         first = Line(first.0 / 2);
     }
 }
 
-fn grid_from<T: EventListener>(term: &Term<T>, first: Line) -> String {
+fn lines_from<T: EventListener>(term: &Term<T>, first: Line, links: bool) -> String {
     let grid = term.grid();
     let cursor = grid.cursor.point;
     let history = term.history_size();
@@ -54,16 +65,17 @@ fn grid_from<T: EventListener>(term: &Term<T>, first: Line) -> String {
         let length = if wraps { row.len() } else { line_length(row) };
         for column in 0..length {
             let cell = &row[Column(column)];
-            if cell
-                .flags
-                .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
-            {
+            if is_spacer(cell) {
                 continue;
             }
-            style.change_to(&Style::of(cell), &mut out);
-            // A tab's cell holds the tab: draw the gap, not the jump.
-            out.push(if cell.c == '\t' { ' ' } else { cell.c });
-            out.extend(cell.zerowidth().into_iter().flatten());
+            let mut looks = Style::of(cell);
+            if !links {
+                looks.link = looks
+                    .link
+                    .filter(|link| link.uri().starts_with(PROMPT_LINK));
+            }
+            style.change_to(&looks, &mut out);
+            push_cell(cell, &mut out);
         }
         if !wraps && line < last {
             // Plain, so the line break fills nothing with a background.
@@ -73,10 +85,106 @@ fn grid_from<T: EventListener>(term: &Term<T>, first: Line) -> String {
         line += 1;
     }
     style.change_to(&Style::default(), &mut out);
-    let _ = write!(out, "\x1b[{};{}H", cursor.line.0 + 1, cursor.column.0 + 1);
-    // Where the program left off: what it writes next looks as it would.
-    style.change_to(&Style::of(&grid.cursor.template), &mut out);
     out
+}
+
+fn is_spacer(cell: &Cell) -> bool {
+    cell.flags
+        .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+}
+
+fn push_cell(cell: &Cell, out: &mut String) {
+    // A tab's cell holds the tab: draw the gap, not the jump.
+    out.push(if cell.c == '\t' { ' ' } else { cell.c });
+    let marks = cell.zerowidth().unwrap_or_default();
+    out.extend(marks.iter().take(MOST_MARKS));
+}
+
+/// Put the cursor, and the one the program saved, where the grid `term`
+/// shows has them, to write on as the program would. `region` is what
+/// scrolls ([`crate::scan::Scanner::region`]). The style before is plain,
+/// and so are the character sets.
+pub(crate) fn cursors<T: EventListener>(
+    term: &Term<T>,
+    region: Option<(usize, Option<usize>)>,
+) -> String {
+    let grid = term.grid();
+    let mut out = String::new();
+    // Setting it moves the cursor, so it comes first.
+    if let Some((top, bottom)) = region {
+        let bottom = bottom.map_or_else(String::new, |bottom| bottom.to_string());
+        let _ = write!(out, "\x1b[{top};{bottom}r");
+    }
+    let mut style = Style::default();
+    let mut sets = [StandardCharset::Ascii; 4];
+    if grid.saved_cursor != Cursor::default() {
+        cursor(term, &grid.saved_cursor, 0, &mut style, &mut sets, &mut out);
+        out.push_str("\x1b7");
+    }
+    let mut above = 0;
+    if term.mode().contains(TermMode::ORIGIN) {
+        out.push_str("\x1b[?6h");
+        above = region.map_or(0, |(top, _)| top - 1);
+    }
+    cursor(term, &grid.cursor, above, &mut style, &mut sets, &mut out);
+    out
+}
+
+/// Move the cursor to where `cursor` is, counted from the line `above` rows
+/// are over, and have it write as `cursor` does.
+fn cursor<T: EventListener>(
+    term: &Term<T>,
+    cursor: &Cursor<Cell>,
+    above: usize,
+    style: &mut Style,
+    sets: &mut [StandardCharset; 4],
+    out: &mut String,
+) {
+    let point = cursor.point;
+    let line = usize::try_from(point.line.0).unwrap_or(0) + 1;
+    let line = line.saturating_sub(above).max(1);
+    // Past a line's last cell, the cursor waits to wrap: writing that cell
+    // again brings it there.
+    let rewritten = cursor.input_needs_wrap.then(|| {
+        let row = &term.grid()[point.line];
+        let wide = row[point.column].flags.contains(Flags::WIDE_CHAR_SPACER);
+        let column = point.column - usize::from(wide);
+        (column, &row[column])
+    });
+    let column = rewritten.map_or(point.column, |(column, _)| column);
+    let _ = write!(out, "\x1b[{line};{}H", column.0 + 1);
+    if let Some((_, cell)) = rewritten {
+        for (index, set) in sets.iter_mut().enumerate() {
+            choose_set(index, StandardCharset::Ascii, set, out);
+        }
+        style.change_to(&Style::of(cell), out);
+        push_cell(cell, out);
+    }
+    for (index, set) in sets.iter_mut().enumerate() {
+        choose_set(index, cursor.charsets[SETS[index]], set, out);
+    }
+    // Where the program left off: what it writes next looks as it would.
+    style.change_to(&Style::of(&cursor.template), out);
+}
+
+const SETS: [CharsetIndex; 4] = [
+    CharsetIndex::G0,
+    CharsetIndex::G1,
+    CharsetIndex::G2,
+    CharsetIndex::G3,
+];
+
+/// Make character set `index`, which is `now`, `wanted`.
+fn choose_set(index: usize, wanted: StandardCharset, now: &mut StandardCharset, out: &mut String) {
+    if *now == wanted {
+        return;
+    }
+    let set = match wanted {
+        StandardCharset::Ascii => 'B',
+        StandardCharset::SpecialCharacterAndLineDrawing => '0',
+    };
+    let _ = write!(out, "\x1b{}{set}", ['(', ')', '*', '+'][index]);
+    *now = wanted;
 }
 
 /// How many cells of `row` say anything: the rest are blank and plain.
@@ -90,7 +198,15 @@ fn line_length(row: &alacritty_terminal::grid::Row<Cell>) -> usize {
         .map_or(0, |column| column + 1)
 }
 
-/// The sequences that put a new terminal in `term`'s modes.
+/// The cursor of a program that chose none: a shape no program can ask for,
+/// so that the one it did ask for is always known.
+pub(crate) const UNSET_CURSOR: CursorStyle = CursorStyle {
+    shape: CursorShape::HollowBlock,
+    blinking: false,
+};
+
+/// The sequences that put a new terminal in `term`'s modes, but for
+/// [`TermMode::ORIGIN`], which the cursor's place depends on ([`cursors`]).
 pub(crate) fn modes<T: EventListener>(term: &Term<T>) -> String {
     let mode = *term.mode();
     let mut out = String::new();
@@ -121,13 +237,16 @@ pub(crate) fn modes<T: EventListener>(term: &Term<T>) -> String {
     }
     let style = term.cursor_style();
     let shape = match style.shape {
-        CursorShape::Block | CursorShape::HollowBlock | CursorShape::Hidden => 1,
-        CursorShape::Underline => 3,
-        CursorShape::Beam => 5,
+        CursorShape::Block => Some(1),
+        CursorShape::Underline => Some(3),
+        CursorShape::Beam => Some(5),
+        // The terminal's own, which a client chooses ([`UNSET_CURSOR`]).
+        CursorShape::HollowBlock | CursorShape::Hidden => None,
     };
-    // 0 is the terminal's own default, which a client chooses.
-    if style != Default::default() {
+    if let Some(shape) = shape {
         let _ = write!(out, "\x1b[{} q", shape + u8::from(!style.blinking));
+    } else if style.blinking {
+        out.push_str("\x1b[?12h");
     }
     out
 }

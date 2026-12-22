@@ -2,11 +2,12 @@
 //! scrollback, its commands, and what it says about itself.
 
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Instant;
 
 use alacritty_terminal::Term;
 use alacritty_terminal::event::{Event, EventListener, WindowSize};
 use alacritty_terminal::grid::Dimensions;
+use alacritty_terminal::index::{Column, Line, Point};
+use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{Config, TermMode};
 use alacritty_terminal::vte::ansi::Processor;
 
@@ -21,6 +22,16 @@ pub const PROMPT_LINK: &str = "oneiric-prompt:";
 const MOST_SCROLLBACK: usize = 100_000;
 /// The most commands a terminal remembers; the oldest go first.
 const MOST_BLOCKS: usize = 500;
+/// The longest command, title and folder kept: each goes to every client,
+/// and into the file a restart reads, whatever a program calls one.
+const LONGEST_COMMAND: usize = 4 * 1024;
+const LONGEST_TITLE: usize = 256;
+const LONGEST_FOLDER: usize = 4 * 1024;
+/// How many rows a prompt and the command typed at it may take and still
+/// be read off the screen.
+const TALLEST_PROMPT: i32 = 50;
+/// Has every character set hold plain characters.
+const PLAIN_SETS: &str = "\x1b(B\x1b)B\x1b*B\x1b+B";
 /// How much text without sequences is kept to find an address in that two
 /// writes cut in half.
 const ADDRESS_TAIL: usize = 64;
@@ -129,6 +140,8 @@ pub struct Screen {
     scanner: Scanner,
     reports: Reports,
     size: Size,
+    /// How many lines it keeps that scrolled away.
+    scrollback: usize,
     blocks: Vec<Block>,
     next_block: u64,
     title: Option<String>,
@@ -136,31 +149,41 @@ pub struct Screen {
     port: Option<u16>,
     /// The end of the text so far, without sequences.
     tail: String,
+    /// What runs was not named by the shell: it is read off the screen once
+    /// it is all there.
+    unnamed: bool,
+}
+
+/// How a terminal that keeps `scrollback` lines works.
+fn config(scrollback: usize) -> Config {
+    Config {
+        scrolling_history: scrollback.min(MOST_SCROLLBACK),
+        // No client encodes keys that way, so programs are told it is not
+        // there.
+        kitty_keyboard: false,
+        default_cursor_style: render::UNSET_CURSOR,
+        ..Config::default()
+    }
 }
 
 impl Screen {
     /// An empty screen that keeps `scrollback` lines.
     pub fn new(size: Size, scrollback: usize) -> Self {
         let reports = Reports::default();
-        let config = Config {
-            scrolling_history: scrollback.min(MOST_SCROLLBACK),
-            // No client encodes keys that way, so programs are told it is not
-            // there.
-            kitty_keyboard: false,
-            ..Config::default()
-        };
         Self {
-            term: Term::new(config, &size, reports.clone()),
+            term: Term::new(config(scrollback), &size, reports.clone()),
             parser: Processor::new(),
             scanner: Scanner::default(),
             reports,
             size,
+            scrollback: scrollback.min(MOST_SCROLLBACK),
             blocks: Vec::new(),
             next_block: 1,
             title: None,
             folder: None,
             port: None,
             tail: String::new(),
+            unnamed: false,
         }
     }
 
@@ -169,12 +192,10 @@ impl Screen {
     /// nobody saw it end.
     pub fn restored(size: Size, scrollback: usize, restored: Restored) -> Self {
         let mut screen = Self::new(size, scrollback);
-        screen
-            .parser
-            .advance(&mut screen.term, restored.text.as_bytes());
+        screen.draw(&restored.text);
         // A line of its own for the new shell's first prompt.
         if screen.term.grid().cursor.point.column.0 > 0 {
-            screen.parser.advance(&mut screen.term, b"\r\n");
+            screen.draw("\r\n");
         }
         screen.take_reports();
         screen.next_block = restored.blocks.last().map_or(1, |block| block.id + 1);
@@ -204,12 +225,23 @@ impl Screen {
                     None => continue,
                 },
             };
-            self.parser.advance(&mut self.term, text.as_bytes());
+            self.draw(&text);
             fed.text.push_str(&text);
         }
+        self.name_what_runs(&mut fed);
         self.look_for_an_address(&plain, &mut fed);
         self.report(&mut fed);
         fed
+    }
+
+    fn draw(&mut self, text: &str) {
+        self.parser.advance(&mut self.term, text.as_bytes());
+        // A program may hold back its drawing to show it at once (a
+        // synchronized update). Nobody looks here, and what it asks in the
+        // meantime waits for an answer.
+        if self.parser.sync_timeout().sync_timeout().is_some() {
+            self.parser.stop_sync(&mut self.term);
+        }
     }
 
     /// Act on a mark or a folder; what to draw in its place, if anything.
@@ -250,7 +282,7 @@ impl Screen {
                     && block.state == BlockState::Prompt
                     && !command.trim().is_empty()
                 {
-                    block.command = Some(command.trim().to_owned());
+                    block.command = Some(cut(command.trim(), LONGEST_COMMAND));
                     self.changed(fed);
                 }
                 None
@@ -260,11 +292,14 @@ impl Screen {
                     && block.state == BlockState::Prompt
                 {
                     block.state = BlockState::Running;
+                    self.unnamed = block.command.is_none();
                     self.changed(fed);
                 }
                 None
             }
             "D" => {
+                // It may have ended in the output it started in.
+                self.name_what_runs(fed);
                 if let Some(block) = self.blocks.last_mut()
                     && block.state == BlockState::Running
                 {
@@ -275,6 +310,7 @@ impl Screen {
                             .and_then(|code| code.trim().parse().ok()),
                     };
                     self.changed(fed);
+                    self.unnamed = false;
                     // What it served has gone with it.
                     fed.about |= self.port.take().is_some();
                     self.tail.clear();
@@ -285,7 +321,86 @@ impl Screen {
         }
     }
 
+    /// What was typed at the prompt was run, in a shell that does not say
+    /// when a command starts. What runs, if that is so.
+    pub fn entered(&mut self) -> Option<Block> {
+        let block = self.blocks.last_mut()?;
+        if block.state != BlockState::Prompt {
+            return None;
+        }
+        block.state = BlockState::Running;
+        self.unnamed = true;
+        Some(block.clone())
+    }
+
+    fn name_what_runs(&mut self, fed: &mut Fed) {
+        if !self.unnamed {
+            return;
+        }
+        let Some(id) = self.blocks.last().map(|block| block.id) else {
+            return;
+        };
+        let Some(typed) = self.typed_at(id) else {
+            return;
+        };
+        self.unnamed = false;
+        if !typed.is_empty()
+            && let Some(block) = self.blocks.last_mut()
+        {
+            block.command = Some(cut(&typed, LONGEST_COMMAND));
+            self.changed(fed);
+        }
+    }
+
+    /// What was typed at prompt `id`, once the cursor has left its line.
+    fn typed_at(&self, id: u64) -> Option<String> {
+        let cursor = self.term.grid().cursor.point.line;
+        let link = format!("{PROMPT_LINK}{id}");
+        let first = Line((cursor.0 - TALLEST_PROMPT).max(self.term.topmost_line().0));
+        let mut line = cursor;
+        let prompt = loop {
+            let row = &self.term.grid()[line];
+            let linked = |column: &usize| {
+                let cell = &row[Column(*column)];
+                cell.hyperlink().is_some_and(|found| found.uri() == link)
+            };
+            if let Some(column) = (0..row.len()).rev().find(linked) {
+                break Point::new(line, Column(column));
+            }
+            if line <= first {
+                return None;
+            }
+            line -= 1;
+        };
+        let last = self.term.last_column();
+        let wraps = |line: Line| {
+            let cell = &self.term.grid()[line][last];
+            cell.flags.contains(Flags::WRAPLINE)
+        };
+        let mut end = prompt.line;
+        while end < cursor && wraps(end) {
+            end += 1;
+        }
+        if end >= cursor {
+            return None;
+        }
+        let start = if prompt.column < last {
+            Point::new(prompt.line, prompt.column + 1)
+        } else if prompt.line < end {
+            Point::new(prompt.line + 1, Column(0))
+        } else {
+            return Some(String::new());
+        };
+        let typed = self.term.bounds_to_string(start, Point::new(end, last));
+        Some(typed.trim().to_owned())
+    }
+
     fn set_folder(&mut self, folder: String, fed: &mut Fed) {
+        // Any program can name one. Looking at one on another machine would
+        // sign in to it, so those are left alone.
+        if is_on_the_network(&folder) || folder.len() > LONGEST_FOLDER {
+            return;
+        }
         if self.folder.as_deref() != Some(folder.as_str()) {
             self.folder = Some(folder);
             fed.about = true;
@@ -339,7 +454,8 @@ impl Screen {
                     cell_height: 17,
                 })),
                 Event::Title(title) => {
-                    let title = Some(title.trim().to_owned()).filter(|title| !title.is_empty());
+                    let title =
+                        Some(cut(title.trim(), LONGEST_TITLE)).filter(|title| !title.is_empty());
                     fed.about |= self.title != title;
                     self.title = title;
                 }
@@ -362,63 +478,78 @@ impl Screen {
         )
     }
 
-    /// A program that holds back drawing (a synchronized update) is given
-    /// until this moment to finish; call [`Screen::end_update`] then.
-    pub fn update_ends(&self) -> Option<Instant> {
-        self.parser.sync_timeout().sync_timeout()
-    }
-
-    pub fn end_update(&mut self) {
-        if self.update_ends().is_some() {
-            self.parser.stop_sync(&mut self.term);
-        }
-    }
-
     pub fn resize(&mut self, size: Size) {
         self.size = size;
         self.term.resize(size);
+        self.scanner.resized();
     }
 
     pub fn size(&self) -> Size {
         self.size
     }
 
+    /// How many lines it keeps that scrolled away.
+    pub fn scrollback(&self) -> usize {
+        self.scrollback
+    }
+
+    /// Whether what is typed can be marked as pasted, so that a shell takes
+    /// its line breaks for text.
+    pub fn takes_pastes(&self) -> bool {
+        self.term.mode().contains(TermMode::BRACKETED_PASTE)
+    }
+
+    /// Forget the scrollback; what a client's terminal draws to do the
+    /// same.
+    pub fn clear_scrollback(&mut self) -> &'static str {
+        const CLEAR: &str = "\x1b[3J";
+        self.draw(CLEAR);
+        CLEAR
+    }
+
     /// Text that draws this screen on an empty terminal of its size.
     pub fn snapshot(&mut self) -> String {
-        self.end_update();
-        let modes = render::modes(&self.term);
-        let (primary, alternate) = self.grids();
-        match alternate {
-            Some(alternate) => format!("{primary}\x1b[?1049h{alternate}{modes}"),
-            None => primary + &modes,
+        let region = self.scanner.region();
+        let shown = render::lines(&self.term) + &render::cursors(&self.term, region);
+        let mut text = if self.term.mode().contains(TermMode::ALT_SCREEN) {
+            let behind = self.behind();
+            format!("{behind}\x1b[?1049h\x1b[0m\x1b]8;;\x1b\\{PLAIN_SETS}\x1b[H{shown}")
+        } else {
+            shown
+        };
+        text.push_str(&render::modes(&self.term));
+        if self.scanner.is_shifted() {
+            text.push('\x0e');
         }
+        text
     }
 
     /// What to keep to show this terminal again after a restart: what was
     /// on it, not what a program had it do.
     pub fn keepsake(&mut self) -> Restored {
-        self.end_update();
+        let shown = if self.term.mode().contains(TermMode::ALT_SCREEN) {
+            self.behind()
+        } else {
+            render::lines(&self.term) + &render::cursors(&self.term, None)
+        };
         Restored {
-            text: self.grids().0 + "\x1b]8;;\x1b\\\x1b[0m",
+            text: format!("{shown}\x1b[?6l\x1b]8;;\x1b\\\x1b[0m{PLAIN_SETS}"),
             blocks: self.blocks.clone(),
         }
     }
 
-    /// The screen, and the alternate one over it while a program uses it.
-    fn grids(&mut self) -> (String, Option<String>) {
-        let shown = render::grid(&self.term);
-        if !self.term.mode().contains(TermMode::ALT_SCREEN) {
-            return (shown, None);
-        }
-        // Entering the alternate screen clears it, so after a look at the
-        // one behind it, it is drawn again.
+    /// The screen behind the alternate one, which a program uses now.
+    fn behind(&mut self) -> String {
+        // Going back to the alternate screen clears it, so it is kept, not
+        // drawn again: what a program set (what scrolls, how it wraps)
+        // would change how that comes out.
+        let alternate = self.term.grid().clone();
         self.term.swap_alt();
-        let primary = render::grid(&self.term);
+        let behind = render::lines(&self.term) + &render::cursors(&self.term, None);
         self.term.swap_alt();
-        let alternate = format!("\x1b[0m\x1b]8;;\x1b\\\x1b[H{shown}");
-        self.parser.advance(&mut self.term, alternate.as_bytes());
+        *self.term.grid_mut() = alternate;
         self.take_reports();
-        (primary, Some(alternate))
+        behind
     }
 
     pub fn blocks(&self) -> &[Block] {
@@ -446,6 +577,19 @@ impl Screen {
     pub fn port(&self) -> Option<u16> {
         self.port
     }
+}
+
+/// The start of `text`, `longest` bytes at most.
+fn cut(text: &str, longest: usize) -> String {
+    text[..text.floor_char_boundary(longest)].to_owned()
+}
+
+/// Whether `path` names a share of another machine (or a device), as
+/// Windows writes them.
+pub fn is_on_the_network(path: &str) -> bool {
+    let mut start = path.chars();
+    let slash = |c: Option<char>| matches!(c, Some('/' | '\\'));
+    slash(start.next()) && slash(start.next())
 }
 
 /// The folder of a `file:` URL (`OSC 7`).
@@ -512,7 +656,6 @@ fn local_port(text: &str) -> Option<u16> {
 #[cfg(test)]
 mod tests {
     use alacritty_terminal::event::VoidListener;
-    use alacritty_terminal::index::{Column, Line, Point};
     use alacritty_terminal::term::cell::Cell;
 
     use super::*;
@@ -533,14 +676,7 @@ mod tests {
 
     /// A client's terminal that has drawn `text`.
     fn client(text: &str) -> Term<VoidListener> {
-        let config = Config {
-            scrolling_history: 100,
-            // No client encodes keys that way, so programs are told it is not
-            // there.
-            kitty_keyboard: false,
-            ..Config::default()
-        };
-        let mut term = Term::new(config, &SIZE, VoidListener);
+        let mut term = Term::new(config(100), &SIZE, VoidListener);
         draw(&mut term, text);
         term
     }
@@ -571,7 +707,7 @@ mod tests {
         assert_eq!(cells(&screen.term), before, "a look changed the screen");
         let client = client(&snapshot);
         assert_eq!(cells(&client), before, "{snapshot:?}");
-        assert_eq!(client.grid().cursor.point, screen.term.grid().cursor.point);
+        assert_eq!(client.grid().cursor, screen.term.grid().cursor);
         assert_eq!(client.mode(), screen.term.mode());
         assert_eq!(client.cursor_style(), screen.term.cursor_style());
     }
@@ -597,6 +733,18 @@ mod tests {
             // Modes: hidden cursor, bracketed paste, mouse, a bar cursor.
             "\x1b[?25l\x1b[?2004h\x1b[?1002h\x1b[?1006h\x1b[5 qhi",
             "\x1b[?1h\x1b=\x1b[?7lhi",
+            // The cursor waits to wrap, after a wide character too.
+            "01234567890123456789",
+            "\x1b[31m012345678901234567日",
+            // What scrolls, and the cursor counted from it; one it saved.
+            "a\r\nb\x1b[2;4r\x1b[?6h\x1b[2;3Hx",
+            "ab\x1b[1;32m\x1b7\x1b[0m\x1b[4;4Hc",
+            // Lines drawn with letters, chosen and shifted to.
+            "\x1b(0lqk\x1b)0",
+            "\x1b)0\x0e",
+            // Insert mode, and a steady block for a cursor.
+            "abc\x1b[4h\x1b[1;2H",
+            "\x1b[2 qhi",
             // A link.
             "see \x1b]8;id=a;https://a.example\x1b\\here\x1b]8;;\x1b\\ now",
         ] {
@@ -615,6 +763,96 @@ mod tests {
         assert_eq!(cells(&client), cells(&screen.term));
         assert!(text(&client).starts_with("$ vim"));
         assert_eq!(client.grid().cursor.point, Point::new(Line(1), Column(0)));
+    }
+
+    /// A look draws nothing into a full-screen program's rows, whatever it
+    /// has scroll.
+    #[test]
+    fn a_look_leaves_a_scroll_region_alone() {
+        let drawn = "\x1b[?1049h\x1b[1;4r\x1b[?7l1\x1b[2;1H2\x1b[3;1H3\x1b[4;1H4\x1b[5;1Hstatus";
+        let mut screen = screen(drawn);
+        for _ in 0..3 {
+            assert_draws_the_same(&mut screen);
+            screen.keepsake();
+        }
+        assert_eq!(text(&screen.term), "1\n2\n3\n4\nstatus");
+        // And what scrolls next scrolls the same rows on both.
+        let mut client = client(&screen.snapshot());
+        let next = "\x1b[4;1H\n5";
+        draw(&mut client, next);
+        screen.feed(next.as_bytes());
+        assert_eq!(cells(&client), cells(&screen.term));
+        assert_eq!(text(&client), "2\n3\n4\n5\nstatus");
+    }
+
+    /// Nothing a program prints makes a screen too large to send.
+    #[test]
+    fn what_programs_name_is_cut() {
+        let long = "x".repeat(60_000);
+        let mut screen = Screen::new(SIZE, 100);
+        for _ in 0..600 {
+            let run = format!("\x1b]133;A\x07$\x1b]133;B\x07\x1b]633;E;{long}\x07");
+            screen.feed(run.as_bytes());
+        }
+        let commands = screen.blocks().iter().filter_map(|b| b.command.as_ref());
+        let named: usize = commands.map(String::len).sum();
+        assert!(named <= MOST_BLOCKS * LONGEST_COMMAND, "{named}");
+        screen.feed(format!("\x1b]0;{long}\x07\x1b]9;9;C:\\{long}\x07").as_bytes());
+        assert_eq!(screen.title().map(str::len), Some(LONGEST_TITLE));
+        assert_eq!(screen.folder(), None);
+        // Links of the longest kind, one on each cell of a large screen.
+        let mut screen = Screen::new(Size::new(1000, 100), 0);
+        let address = "y".repeat(4000);
+        for cell in 0..5000 {
+            screen.feed(format!("\x1b]8;;http://{cell}{address}\x07a").as_bytes());
+        }
+        assert!(screen.snapshot().len() < render::MOST_TEXT);
+        // And marks piled up in one cell.
+        let mut screen = Screen::new(SIZE, 0);
+        screen.feed(format!("e{}", "\u{301}".repeat(100_000)).as_bytes());
+        assert!(screen.snapshot().len() < 1000);
+    }
+
+    /// A program is answered though it said to hold its drawing back.
+    #[test]
+    fn a_held_update_holds_no_answer() {
+        let mut screen = Screen::new(SIZE, 100);
+        let fed = screen.feed(b"\x1b[?2026hab\x1b[6n");
+        assert_eq!(fed.replies, ["\x1b[1;3R"]);
+        screen.feed(b"c\x1b[?2026l");
+        assert_eq!(text(&screen.term).trim_end(), "abc");
+    }
+
+    /// A shell that does not say what was typed, or that it started: both
+    /// are read off the screen.
+    #[test]
+    fn an_unnamed_command_is_what_was_typed_at_its_prompt() {
+        let mut screen = Screen::new(SIZE, 100);
+        screen.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07 ls -l a/very/long/name");
+        let started = screen.feed(b"\r\n\x1b]133;C\x07out\r\n");
+        assert_eq!(
+            started.blocks[0].command.as_deref(),
+            Some("ls -l a/very/long/name")
+        );
+        screen.feed(b"\x1b]133;D\x07\x1b]133;A\x07C:\\>\x1b]133;B\x07ping");
+        let running = screen.entered().unwrap();
+        assert_eq!(
+            (running.state, running.command),
+            (BlockState::Running, None)
+        );
+        assert!(screen.entered().is_none());
+        assert!(screen.feed(b" x").blocks.is_empty());
+        let named = screen.feed(b"\r\nReply\r\n");
+        assert_eq!(named.blocks[0].command.as_deref(), Some("ping x"));
+    }
+
+    #[test]
+    fn clearing_the_scrollback_leaves_the_screen() {
+        let mut screen = screen("1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n7");
+        let mut client = client(&screen.snapshot());
+        draw(&mut client, screen.clear_scrollback());
+        assert_eq!(cells(&client), cells(&screen.term));
+        assert_eq!(text(&screen.term), "3\n4\n5\n6\n7");
     }
 
     /// What a program writes after the snapshot looks as it would have,
@@ -684,6 +922,10 @@ mod tests {
         assert_eq!(screen.folder(), Some("/home/a b"));
         screen.feed(b"\x1b]7;file:///C:/a\x07");
         assert_eq!(screen.folder(), Some("C:/a"));
+        for share in ["\\\\host\\share", "//host/share", "\\/host/share"] {
+            screen.feed(format!("\x1b]9;9;{share}\x07").as_bytes());
+            assert_eq!(screen.folder(), Some("C:/a"), "{share}");
+        }
         assert!(screen.feed(b"").replies.is_empty());
     }
 

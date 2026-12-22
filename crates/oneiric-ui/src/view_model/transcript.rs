@@ -1151,6 +1151,7 @@ mod tests {
             status,
             output: Some("1 failed".into()),
             background: false,
+            started_at_ms: None,
         })
     }
 
@@ -1459,6 +1460,7 @@ mod tests {
                     status: Some(WireToolStatus::Succeeded),
                     output: None,
                     background: false,
+                    started_at_ms: None,
                 })],
             )],
             None,

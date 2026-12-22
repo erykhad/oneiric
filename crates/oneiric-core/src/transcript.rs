@@ -27,11 +27,15 @@ impl TranscriptItem {
         Self { parent: None, kind }
     }
 
-    /// The item as committed at `now`: a task's start or end gets the time
-    /// (unless it has one), so a client can say how long a task ran.
+    /// The item as committed at `now`: a tool call, and a task's start or
+    /// end, gets the time (unless it has one), so a client can say when
+    /// that was.
     #[must_use]
     pub fn stamped(mut self, now: Timestamp) -> Self {
         match &mut self.kind {
+            ItemKind::ToolCall(call) => {
+                call.started_at.get_or_insert(now);
+            }
             ItemKind::TaskStarted(started) => {
                 started.started_at.get_or_insert(now);
             }
@@ -84,6 +88,8 @@ pub struct ToolCall {
     pub target: String,
     /// For a change to a file: what it replaces and with what, shortened.
     pub change: Option<FileChange>,
+    /// When it was committed, as [`TaskStarted::started_at`].
+    pub started_at: Option<Timestamp>,
 }
 
 /// What kind of thing a tool call does, so a client can word it.
@@ -666,6 +672,7 @@ mod tests {
             kind,
             target: target.into(),
             change: None,
+            started_at: None,
         })
     }
 

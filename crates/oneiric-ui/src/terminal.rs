@@ -16,7 +16,7 @@ mod view;
 use gpui::{App, Global, KeyBinding, actions};
 
 pub use emulator::{Emulator, GridSize};
-pub use links::{Target, resolve, runs};
+pub use links::Target;
 pub use view::{SendKey, TerminalEvent, TerminalView};
 
 use crate::view_model::terminal_preferences::TerminalPreferences;

@@ -256,8 +256,22 @@ pub enum ClientMessage {
         cols: u16,
         rows: u16,
     },
+    /// Forget a terminal's scrollback, and have its shell clear the screen
+    /// if it waits for a command. Nothing replies but its output.
+    ClearTerminal { terminal_id: terminal::TerminalId },
+    /// Find the file or folder `written` names, as terminal `terminal_id`
+    /// printed it (or, without one, a command run in the thread's folder).
+    /// The reply is `file_located`, or `rejected` (no such thread, or it is
+    /// archived).
+    LocateFile {
+        request_id: u64,
+        thread_id: ThreadId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        terminal_id: Option<terminal::TerminalId>,
+        written: String,
+    },
     /// Run what an ended terminal ran again, in its place. Nothing
-    /// replies but its new screen.
+    /// replies but its new screen, which says so if it did not start.
     RestartTerminal { terminal_id: terminal::TerminalId },
     /// End a terminal and what runs in it, and forget it. Nothing replies
     /// but the list.
@@ -459,11 +473,13 @@ pub enum ServerMessage {
     },
     /// What a terminal shows, scrollback included, as text to draw on an
     /// empty emulator of `cols` by `rows` cells, with every command it
-    /// remembers: it replaces what the client drew for it.
+    /// remembers: it replaces what the client drew for it. It keeps
+    /// `scrollback` lines that scrolled away, and so should the emulator.
     TerminalScreen {
         terminal_id: terminal::TerminalId,
         cols: u16,
         rows: u16,
+        scrollback: u32,
         text: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         blocks: Vec<terminal::WireBlock>,
@@ -478,6 +494,18 @@ pub enum ServerMessage {
         /// Its program rang the bell. Left out while false.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         bell: bool,
+    },
+    /// How many terminals each thread has open, for the threads that have
+    /// any (a terminal thread's own is not counted): once connected, if
+    /// there are any, and whenever that changes. It replaces the last one.
+    TerminalCounts {
+        counts: Vec<terminal::WireTerminalCount>,
+    },
+    /// The file a `locate_file` asked for; left out if there is none.
+    FileLocated {
+        request_id: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        file: Option<terminal::WireLocatedFile>,
     },
     /// The terminal an `open_terminal` opened (or, for a script, ran in
     /// again).
@@ -1538,6 +1566,7 @@ mod tests {
                         status: Some(WireToolStatus::Stopped),
                         output: None,
                         background: false,
+                        started_at_ms: None,
                     }),
                 ],
             }],

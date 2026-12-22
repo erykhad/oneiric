@@ -455,6 +455,7 @@ mod conversation {
             status,
             output: output.map(str::to_owned),
             background: false,
+            started_at_ms: None,
         })
     }
 
@@ -474,6 +475,7 @@ mod conversation {
             status: Some(WireToolStatus::Succeeded),
             output: None,
             background: false,
+            started_at_ms: None,
         })
     }
 
@@ -577,6 +579,7 @@ mod conversation {
             status: Some(WireToolStatus::Succeeded),
             output: None,
             background: false,
+            started_at_ms: None,
         })
     }
 
@@ -1386,6 +1389,7 @@ impl WorkspaceModel {
                 status: None,
                 output: None,
                 background: false,
+                started_at_ms: None,
             });
             let subagents = model.subagents_mut();
             subagents.open("reports");

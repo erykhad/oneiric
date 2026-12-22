@@ -217,8 +217,11 @@ as they write and the list again when anything in it changes (a title, the
 folder, a command starting or ending, a port). One that falls behind gets
 the screens again. Watching opens what was kept from before a restart, and
 a terminal thread's own terminal. `open_terminal`, `terminal_input`,
-`resize_terminal`, `restart_terminal` and `close_terminal` act on them;
-`read_scripts` and `edit_scripts` on the project's scripts. A command that
+`resize_terminal`, `clear_terminal`, `restart_terminal` and
+`close_terminal` act on them, `locate_file` finds a file their text names,
+and `read_scripts` and `edit_scripts` are for the project's scripts. How
+many terminals each thread has open goes to every client
+(`terminal_counts`). A command that
 ends in the followed thread's terminal, or a bell, reads its git status
 again. `Terminals::follow` closes a deleted or archived thread's.
 

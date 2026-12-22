@@ -252,6 +252,7 @@ mod tests {
                 kind: ToolKind::Read,
                 target: target.into(),
                 change: None,
+                started_at: None,
             }),
         )
     }

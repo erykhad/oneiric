@@ -141,7 +141,7 @@ impl Executor for DaemonExecutor {
                 Box::pin(async move {
                     let held = held.await;
                     // Windows keeps a folder while a shell is in it.
-                    terminals.forget(thread_id);
+                    terminals.forget(thread_id).await;
                     let removed = tokio::task::spawn_blocking(move || removal.run()).await;
                     match removed {
                         Ok(Ok(())) => {}

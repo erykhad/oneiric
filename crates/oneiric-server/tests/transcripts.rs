@@ -487,8 +487,10 @@ async fn a_running_subagent_is_followed_as_it_goes() {
     let mut entries = Vec::new();
     let mut ended = None;
     let mut seen_running_activity = false;
+    // Its end and its last words come apart, in either order.
+    let last_words = WireEntry::Text { text: "2".into() };
     let wait = async {
-        loop {
+        while ended.is_none() || entries.last() != Some(&last_words) {
             match client.next_message().await.unwrap() {
                 Incoming::Message(ServerMessage::SubagentTranscript {
                     entries: so_far, ..
@@ -506,7 +508,6 @@ async fn a_running_subagent_is_followed_as_it_goes() {
                     seen_running_activity |= task.status.is_none() && task.activity.is_some();
                     if task.status.is_some() {
                         ended = Some(task);
-                        return;
                     }
                 }
                 _ => {}
@@ -515,7 +516,7 @@ async fn a_running_subagent_is_followed_as_it_goes() {
     };
     tokio::time::timeout(Duration::from_secs(10), wait)
         .await
-        .unwrap_or_else(|_| panic!("the subagent never ended"));
+        .expect("the subagent's end and its last words");
     let ended = ended.unwrap();
     assert_eq!(ended.status, Some(WireTaskStatus::Completed));
     assert_eq!(ended.tool_uses, 2);
@@ -528,5 +529,4 @@ async fn a_running_subagent_is_followed_as_it_goes() {
         })
         .collect();
     assert_eq!(calls, [WireToolKind::Search, WireToolKind::Command]);
-    assert_eq!(entries.last(), Some(&WireEntry::Text { text: "2".into() }));
 }

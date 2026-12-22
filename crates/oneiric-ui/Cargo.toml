@@ -30,4 +30,3 @@ workspace = true
 gpui = { workspace = true, features = ["test-support"] }
 gpui_platform.workspace = true
 oneiric-ui = { workspace = true, features = ["test-support"] }
-tempfile.workspace = true

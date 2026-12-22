@@ -311,6 +311,8 @@ struct Connection {
     terminals: Terminals,
     /// The thread whose terminals the client follows, if any.
     following_terminals: Option<terminals::Following>,
+    /// How many terminals each thread has open.
+    terminal_counts: watch::Receiver<terminals::Counts>,
     shutdown: watch::Receiver<bool>,
 }
 
@@ -384,6 +386,7 @@ impl Connection {
             drafts: JoinSet::new(),
             draft_requests: std::collections::HashMap::new(),
             reads: JoinSet::new(),
+            terminal_counts: shared.terminals.counts(),
             terminals: shared.terminals,
             following_terminals: None,
             shutdown: shared.shutdown,
@@ -405,6 +408,10 @@ impl Connection {
             machine: wire::machine(),
         })
         .await?;
+
+        if !self.terminal_counts.borrow().is_empty() {
+            self.send_terminal_counts().await?;
+        }
 
         let mut shutdown = self.shutdown.clone();
         loop {
@@ -466,6 +473,7 @@ impl Connection {
                         None => return Ok(()),
                     }
                 }
+                Ok(()) = self.terminal_counts.changed() => self.send_terminal_counts().await?,
                 changes = terminals::changed(&mut self.following_terminals) => {
                     self.terminals_changed(changes).await?;
                 }
@@ -691,8 +699,21 @@ impl Connection {
                 cols,
                 rows,
             }) => {
-                self.resize_terminal(terminal_id, oneiric_pty::Size::new(cols, rows));
-                Ok(())
+                self.resize_terminal(terminal_id, oneiric_pty::Size::new(cols, rows))
+                    .await
+            }
+            Ok(ClientMessage::ClearTerminal { terminal_id }) => {
+                self.clear_terminal(terminal_id).await
+            }
+            Ok(ClientMessage::LocateFile {
+                request_id,
+                thread_id,
+                terminal_id,
+                written,
+            }) => {
+                let thread_id = wire::thread_from_wire(thread_id);
+                self.locate_file(request_id, thread_id, terminal_id, written)
+                    .await
             }
             Ok(ClientMessage::RestartTerminal { terminal_id }) => {
                 self.restart_terminal(terminal_id).await

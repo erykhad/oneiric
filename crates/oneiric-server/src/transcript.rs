@@ -75,6 +75,7 @@ pub(crate) fn item(piece: TranscriptPiece, thinking_ms: Option<u64>) -> Transcri
                 lines_removed: change.lines_removed,
                 lines_added: change.lines_added,
             }),
+            started_at: None,
         }),
         PieceKind::ToolResult { id, status, output } => ItemKind::ToolResult {
             id,

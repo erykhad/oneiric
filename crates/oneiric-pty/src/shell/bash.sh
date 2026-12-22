@@ -9,7 +9,7 @@ if [ -n "$ONEIRIC_SHELL_LOGIN" ]; then
   elif [ -r ~/.profile ]; then . ~/.profile
   fi
 else
-  [ -r /etc/bash.bashrc ] && . /etc/bash.bashrc
+  # Where bash has a file for every user, it read that by itself.
   [ -r ~/.bashrc ] && . ~/.bashrc
 fi
 
@@ -18,11 +18,17 @@ if [ -z "$__oneiric_marked" ]; then
   __oneiric_ran=
 
   # What was typed, a backslash, semicolon or control character spelled so
-  # it cannot end the mark.
+  # it cannot end the mark. The history may leave it out (one that starts
+  # with a space, or repeats the last): then its last entry is another, and
+  # nothing is said, so what was typed is read off the screen.
   __oneiric_started() {
     local line
     line=$(HISTTIMEFORMAT='' builtin history 1)
     line="${line#"${line%%[![:space:]]*}"}"
+    if [ "${line%%[[:space:]]*}" = "$__oneiric_entry" ]; then
+      builtin printf '\e]133;C\a'
+      return
+    fi
     line="${line#*[[:space:]]}"
     line="${line//\\/\\\\}"
     line="${line//;/\\x3b}"
@@ -35,6 +41,9 @@ if [ -z "$__oneiric_marked" ]; then
     local code=$?
     [ -n "$__oneiric_ran" ] && builtin printf '\e]133;D;%s\a' "$code"
     __oneiric_ran=
+    __oneiric_entry=$(HISTTIMEFORMAT='' builtin history 1)
+    __oneiric_entry="${__oneiric_entry#"${__oneiric_entry%%[![:space:]]*}"}"
+    __oneiric_entry="${__oneiric_entry%%[[:space:]]*}"
     local folder=$PWD
     # Git Bash's paths are its own.
     command -v cygpath >/dev/null 2>&1 && folder=$(cygpath -w "$PWD")

@@ -46,13 +46,24 @@ draws anything.
 - **Output never splits a sequence or a character.** What a read cut off
   is held until the rest comes, so a screen taken between two outputs is
   never mid-sequence, and output is plain JSON text.
+- **What a program prints is not trusted.** It can be a file from
+  anywhere. Sequences, titles, commands and link addresses past a length
+  are cut or left out, so no output makes a screen too large to send.
+  A folder or a file on another machine is never looked at, which would
+  sign in to it. The clipboard is written only for the terminal the user
+  works in. A link opens `http`, `https` and `mailto` addresses, and files
+  of kinds known to be shown rather than run; any other is shown in its
+  folder. The daemon finds the file (`locate_file`), as it knows the
+  folder the shell is in.
 - **Commands by their marks, carried by the prompt's cells.** Shells
   oneiric knows are started with a script that writes `OSC 133` and `633`
   around each prompt: PowerShell (on its command line, so no execution
   policy is in the way), bash (as its init file, which then reads the
-  user's), cmd (its `PROMPT`, which cannot say how a command went). Any
-  other shell works without its commands told apart; zsh and fish wait
-  for a machine to test them on. A mark becomes a hyperlink
+  user's), cmd (its `PROMPT`, which cannot say how a command went, or
+  that one started: that is taken from what is typed). A command the shell
+  does not name is read off the screen. Any other shell works without its
+  commands told apart, so its terminal closes without asking whatever
+  runs in it; zsh and fish wait for a machine to test them on. A mark becomes a hyperlink
   (`oneiric-prompt:<n>`) on the prompt's cells, so where a command
   starts scrolls, wraps and is cleared with its text, in the daemon and in
   every client, with no line numbers to keep in step.
@@ -84,7 +95,12 @@ draws anything.
   `ONEIRIC_ROOT` and `ONEIRIC_PORT`: the first of ten ports from 20,000
   up, picked by the thread's id so a restart keeps them, or the next ten
   that are free. The variables the Claude adapter's protocol needs cannot
-  be changed there.
+  be changed there. Opening a terminal in a cloned repository must not run
+  what is in it, so a `.env` cannot set what decides which programs or
+  code run (`PATH`, `PROMPT_COMMAND`, `NODE_OPTIONS`, `GIT_*`, …), and a
+  virtual environment that git tracks is not activated. The user is not
+  asked whether they trust a project; one that did not come through git
+  could still bring an environment along.
 - **Scripts are in `oneiric.json`** at the project's root (JSONC, a
   `scripts` object of names and commands, as `package.json` has), so a
   repository can share them. A thread in a worktree uses its branch's
@@ -97,7 +113,9 @@ draws anything.
   and sent as a terminal's are. Claude runs them without a terminal, so
   there is none to attach to: Re-run runs the command in a new one, in
   the shell Claude uses (Git Bash on Windows); "Open as my terminal"
-  opens the user's shell with it typed, not run.
+  opens the user's shell with it typed, not run: a command of several
+  lines as a paste, or line by line with Shift+Enter in PowerShell. cmd
+  can hold only one line, so there it is refused.
 - **A CLI agent as a thread** (`create_terminal_thread`,
   `TerminalThreadStarted`): a thread that keeps a command instead of a
   provider session. Its terminal takes the conversation's place, and it
@@ -117,10 +135,7 @@ draws anything.
 - On Windows the default shell is PowerShell, links open with Ctrl, and
   Option as Meta is not offered (Alt always is Meta there).
 - A link to a file the thread changed opens Changes; any other opens
-  with its own app, since the app has no file viewer yet. One that would
-  run instead (a program, a script Windows runs) is shown in its folder,
-  and only `http`, `https` and `mailto` addresses open: what a program
-  prints can name anything.
+  with its own app, since the app has no file viewer yet.
 - Values like the worktree's path are said in words in the settings: they
   differ for each thread.
 - The composer's draft has a picker (Claude or Terminal) that starts a
@@ -141,9 +156,14 @@ draws anything.
 
 - Schema 17 (`terminal_thread_started`). Protocol 1 gains the terminal
   messages (`oneiric_protocol::terminal`), `create_terminal_thread` and a
-  thread's `terminal`, additively.
+  thread's `terminal`, additively. A tool call gains the time it started
+  (`started_at`), for "Run by Claude at …"; one recorded before shows its
+  turn's.
 - A client that falls behind gets the screens again rather than what it
   missed.
+- Every client is told how many terminals each thread has open
+  (`terminal_counts`), whether or not it follows one, for the count on the
+  button.
 - A terminal has one size, the last client's to say.
 - Next: zsh and fish, searching a terminal, notifications when one rings
   the bell, and a thread's setup script.

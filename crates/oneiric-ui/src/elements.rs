@@ -393,7 +393,7 @@ pub mod selector {
         format!("settings-switch-{key}")
     }
 
-    /// A section in the settings window's sidebar.
+    /// The heading of a group of rows in a settings section.
     pub fn settings_group(name: &str) -> String {
         format!("settings-group-{}", name.to_lowercase().replace(' ', "-"))
     }
@@ -416,6 +416,7 @@ pub mod selector {
         format!("settings-remove-{key}")
     }
 
+    /// A section in the settings window's sidebar.
     pub fn settings_section(id: &str) -> String {
         format!("settings-section-{id}")
     }

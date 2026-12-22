@@ -13,6 +13,12 @@ pub(super) struct Kept {
     pub id: u64,
     pub tab: u64,
     pub kind: WireTerminalKind,
+    /// The program it ran, and whether that is the agent's shell. Files
+    /// from before these were kept have neither.
+    #[serde(default)]
+    pub shell: Option<String>,
+    #[serde(default)]
+    pub agents_shell: bool,
     pub folder: String,
     pub cols: u16,
     pub rows: u16,
@@ -100,6 +106,8 @@ mod tests {
             id: 3,
             tab: 3,
             kind: WireTerminalKind::Shell,
+            shell: Some("/bin/bash".into()),
+            agents_shell: true,
             folder: "/work".into(),
             cols: 80,
             rows: 24,

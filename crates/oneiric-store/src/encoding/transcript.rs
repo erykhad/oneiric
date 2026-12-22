@@ -40,6 +40,9 @@ enum StoredKind {
         target: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         change: Option<StoredChange>,
+        /// Milliseconds since the Unix epoch.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        started_at: Option<u64>,
     },
     ToolResult {
         id: String,
@@ -135,6 +138,7 @@ impl From<&TranscriptItem> for StoredItem {
                     lines_removed: change.lines_removed,
                     lines_added: change.lines_added,
                 }),
+                started_at: call.started_at.map(Timestamp::as_millis),
             },
             ItemKind::ToolResult { id, status, output } => StoredKind::ToolResult {
                 id: id.clone(),
@@ -178,6 +182,7 @@ impl From<StoredItem> for TranscriptItem {
                 tool_kind,
                 target,
                 change,
+                started_at,
             } => ItemKind::ToolCall(ToolCall {
                 id,
                 tool,
@@ -189,6 +194,7 @@ impl From<StoredItem> for TranscriptItem {
                     lines_removed: change.lines_removed,
                     lines_added: change.lines_added,
                 }),
+                started_at: started_at.map(Timestamp::from_millis),
             }),
             StoredKind::ToolResult { id, status, output } => ItemKind::ToolResult {
                 id,

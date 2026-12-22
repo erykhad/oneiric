@@ -250,6 +250,7 @@ fn entry(entry: &Entry) -> WireEntry {
                 lines_removed: change.lines_removed,
                 lines_added: change.lines_added,
             }),
+            started_at_ms: call.started_at.map(oneiric_core::Timestamp::as_millis),
             status: status.map(|status| match status {
                 ToolStatus::Succeeded => WireToolStatus::Succeeded,
                 ToolStatus::Failed => WireToolStatus::Failed,

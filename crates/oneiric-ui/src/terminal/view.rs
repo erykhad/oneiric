@@ -19,10 +19,10 @@ use gpui::{
 use gpui_component::Icon;
 use gpui_component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
 use gpui_component::scroll::{Scrollbar, ScrollbarHandle, ScrollbarMode};
-use oneiric_protocol::terminal::WireBlock;
+use oneiric_protocol::terminal::{WireBlock, WireBlockState};
 
 use super::element::{Layout, TerminalElement};
-use super::emulator::{Asked, Emulator, GridSize};
+use super::emulator::{Asked, Emulator, GridSize, MOST_SCROLLBACK};
 use super::links::Target;
 use super::mouse::{self, Report};
 use super::{
@@ -63,6 +63,8 @@ pub enum TerminalEvent {
     Input(String),
     /// Gave it another size.
     Resized(GridSize),
+    /// Wants its screen and scrollback cleared.
+    Clear,
     /// Opened a link.
     Open(Target),
     /// Wants this to go along with the next message to the agent.
@@ -78,6 +80,8 @@ type Hovered = (RangeInclusive<GridPoint>, Target);
 
 pub struct TerminalView {
     emulator: Emulator,
+    /// What [`TerminalView::show_text`] last showed.
+    text: String,
     focus: FocusHandle,
     /// It shows text that is no terminal's: nothing is typed into it.
     read_only: bool,
@@ -141,7 +145,8 @@ impl TerminalView {
             }),
         ];
         Self {
-            emulator: Emulator::new(FIRST_SIZE),
+            emulator: Emulator::new(FIRST_SIZE, MOST_SCROLLBACK),
+            text: String::new(),
             focus,
             read_only,
             quotes,
@@ -178,15 +183,17 @@ impl TerminalView {
 
     // What the daemon sends.
 
-    /// Show `text`, drawn for a grid of `size`, in place of everything.
+    /// Show `text`, drawn for a grid of `size` that keeps `scrollback`
+    /// lines, in place of everything.
     pub fn show(
         &mut self,
         size: GridSize,
+        scrollback: usize,
         text: &str,
         blocks: Vec<WireBlock>,
         cx: &mut Context<Self>,
     ) {
-        self.emulator.show(size, text, blocks);
+        self.emulator.show(size, scrollback, text, blocks);
         self.selected_block = None;
         self.hovered = None;
         // Wrapped to the size it has here, which the daemon is told again:
@@ -200,10 +207,21 @@ impl TerminalView {
     }
 
     /// Draw `text` on.
-    pub fn write(&mut self, text: &str, blocks: Vec<WireBlock>, cx: &mut Context<Self>) {
+    pub fn write(
+        &mut self,
+        text: &str,
+        blocks: Vec<WireBlock>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Only what the user works in may change what they paste.
+        let copies = self.is_focused(window) && window.is_window_active();
         for asked in self.emulator.write(text, blocks) {
             match asked {
-                Asked::Copy(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
+                Asked::Copy(text) if copies => {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                }
+                Asked::Copy(_) => {}
                 Asked::Color { index, reply } => {
                     let palette = colors::Palette::of(cx.colors());
                     let color = palette.numbered(index, |index| self.emulator.color(index));
@@ -225,7 +243,8 @@ impl TerminalView {
     }
 
     /// Show `text`, of no terminal, wrapped to the size this has, with
-    /// command `select` selected.
+    /// command `select` selected. What the user looks at and selected stays
+    /// where `text` only goes on from what it was.
     pub fn show_text(
         &mut self,
         text: &str,
@@ -233,8 +252,22 @@ impl TerminalView {
         select: Option<u64>,
         cx: &mut Context<Self>,
     ) {
-        let size = self.layout.map_or(FIRST_SIZE, |layout| layout.grid);
-        self.emulator.show(size, text, blocks);
+        if let Some(more) = text
+            .strip_prefix(self.text.as_str())
+            .filter(|_| !self.text.is_empty())
+        {
+            self.emulator.write(more, blocks);
+        } else {
+            let from_end = self.emulator.offset();
+            let from_start = self.emulator.history() - from_end;
+            let size = self.layout.map_or(FIRST_SIZE, |layout| layout.grid);
+            self.emulator.show(size, MOST_SCROLLBACK, text, blocks);
+            if from_end > 0 {
+                let history = self.emulator.history();
+                self.emulator.scroll_to(history.saturating_sub(from_start));
+            }
+        }
+        text.clone_into(&mut self.text);
         self.selected_block = select;
         cx.notify();
     }
@@ -308,7 +341,7 @@ impl TerminalView {
             && match preferences(cx).cursor_blinking {
                 CursorBlinking::Off => false,
                 CursorBlinking::On => true,
-                CursorBlinking::TerminalControlled => self.emulator.cursor_style().blinking,
+                CursorBlinking::TerminalControlled => self.emulator.cursor_blinks(),
             }
     }
 
@@ -399,12 +432,11 @@ impl TerminalView {
     }
 
     fn clear(&mut self, _: &Clear, _: &mut Window, cx: &mut Context<Self>) {
-        if self.read_only {
-            return;
+        // The daemon's screen is the one a later look shows, so it clears
+        // that and tells of it.
+        if !self.read_only {
+            cx.emit(TerminalEvent::Clear);
         }
-        self.emulator.clear_history();
-        // Every shell clears its screen and draws its prompt again.
-        self.input("\x0c".to_owned(), cx);
     }
 
     /// Select command `id`, or none.
@@ -557,7 +589,7 @@ impl TerminalView {
             cx.notify();
             return;
         }
-        if event.modifiers.shift && self.emulator.selected_text().is_some() {
+        if event.modifiers.shift && self.emulator.has_selection() {
             self.emulator.select_to(point, side);
         } else {
             self.emulator.select(point, side, event.click_count);
@@ -647,7 +679,7 @@ impl TerminalView {
     }
 
     fn menu(&self, menu: PopupMenu, focus: &FocusHandle) -> PopupMenu {
-        let copies = self.emulator.selected_text().is_some() || self.selected_block.is_some();
+        let copies = self.emulator.has_selection() || self.selected_block.is_some();
         let menu = menu
             .action_context(focus.clone())
             .item(
@@ -669,7 +701,11 @@ impl TerminalView {
         let layout = self.layout?;
         let id = self.selected_block?;
         let rows = self.emulator.rows_of(id)?;
-        let excerpt = self.emulator.excerpt(id)?;
+        let state = self.emulator.block(id)?.state;
+        let failed = matches!(
+            state,
+            WireBlockState::Finished { exit_code: Some(code) } if code != 0
+        );
         let top = layout.row_top(*rows.start()) - layout.bounds.top();
         let colors = cx.colors();
         let button = |selector: &'static str, icon: &'static str, label: &'static str| {
@@ -688,7 +724,7 @@ impl TerminalView {
                 .child(Icon::empty().path(icon).size(IconSize::XSmall.px()))
                 .child(label)
         };
-        let fix = (self.quotes && excerpt.failed()).then(|| {
+        let fix = (self.quotes && failed).then(|| {
             button(selector::TERMINAL_FIX, "icons/sparkles.svg", FIX_LABEL)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if let Some(excerpt) = this.emulator.excerpt(id) {
@@ -754,11 +790,18 @@ impl TerminalView {
 }
 
 /// `text` as a paste types it: marked as one where the program tells
-/// pastes from typing, and with nothing in it that could end the mark.
+/// pastes from typing. Only text and line breaks: any other key hidden in
+/// it could end the mark, or stop what reads it (Ctrl+C) with the rest
+/// still to come.
 fn pasted(text: &str, mode: TermMode) -> String {
-    let text = text.replace("\r\n", "\r").replace('\n', "\r");
+    let text: String = text
+        .replace("\r\n", "\r")
+        .chars()
+        .map(|c| if c == '\n' { '\r' } else { c })
+        .filter(|c| !c.is_control() || matches!(c, '\r' | '\t'))
+        .collect();
     if mode.contains(TermMode::BRACKETED_PASTE) {
-        format!("\x1b[200~{}\x1b[201~", text.replace('\x1b', ""))
+        format!("\x1b[200~{text}\x1b[201~")
     } else {
         text
     }
@@ -771,7 +814,7 @@ impl Render for TerminalView {
         }
         let mut context = KeyContext::default();
         context.add(KEY_CONTEXT);
-        if self.emulator.selected_text().is_some() {
+        if self.emulator.has_selection() {
             context.add("selection");
         }
         let view = cx.entity();
@@ -995,8 +1038,8 @@ mod tests {
     fn a_paste_is_marked_as_one_and_cannot_end_its_mark() {
         assert_eq!(pasted("a\r\nb\nc", TermMode::empty()), "a\rb\rc");
         assert_eq!(
-            pasted("rm\x1b[201~\n", TermMode::BRACKETED_PASTE),
-            "\x1b[200~rm[201~\r\x1b[201~"
+            pasted("rm\x1b[201~\x03\n\tx", TermMode::BRACKETED_PASTE),
+            "\x1b[200~rm[201~\r\tx\x1b[201~"
         );
     }
 }

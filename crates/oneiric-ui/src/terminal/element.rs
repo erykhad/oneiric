@@ -20,7 +20,8 @@ use crate::view_model::terminal_preferences::{CursorShape, TerminalPreferences};
 
 /// Left of the grid, where commands are marked.
 const GUTTER: Pixels = px(14.);
-const RIGHT: Pixels = px(8.);
+/// Right of it, room for the scrollbar.
+const RIGHT: Pixels = px(16.);
 const TOP: Pixels = px(4.);
 const BOTTOM: Pixels = px(4.);
 /// The dot at a command.
@@ -459,15 +460,14 @@ impl Painter<'_> {
         }
         let emulator = self.view.emulator();
         let (row, column, under) = emulator.cursor()?;
-        let style = emulator.cursor_style();
         // The program's choice, or the user's where it made none.
-        let shape = match style.shape {
-            _ if style == Default::default() => self.preferences.cursor_shape,
-            ProgramCursor::Block => CursorShape::Block,
-            ProgramCursor::Underline => CursorShape::Underline,
-            ProgramCursor::Beam => CursorShape::Bar,
-            ProgramCursor::HollowBlock => CursorShape::Hollow,
-            ProgramCursor::Hidden => return None,
+        let shape = match emulator.cursor_shape() {
+            None => self.preferences.cursor_shape,
+            Some(ProgramCursor::Block) => CursorShape::Block,
+            Some(ProgramCursor::Underline) => CursorShape::Underline,
+            Some(ProgramCursor::Beam) => CursorShape::Bar,
+            Some(ProgramCursor::HollowBlock) => CursorShape::Hollow,
+            Some(ProgramCursor::Hidden) => return None,
         };
         if self.focused && !self.view.cursor_shown() {
             return None;

@@ -1,12 +1,22 @@
 //! Telling a terminal's output apart: text, the sequences this crate acts
 //! on, and the ones it passes on whole.
 
-/// The longest sequence held back until it is complete. A longer one (an
-/// image, a huge clipboard write) is passed on as it comes.
-const LONGEST_HELD: usize = 64 * 1024;
+/// The longest sequence taken in. A longer one (an image, or nothing any
+/// terminal means) is left out, whatever it is: held whole, passed on or
+/// kept on every cell it links, it would cost each client as much.
+const LONGEST: usize = 64 * 1024;
+/// The longest that writes the clipboard: people copy whole files.
+const LONGEST_COPY: usize = 1024 * 1024;
+/// The longest that starts a link; what it links to is kept with every cell
+/// of its text.
+const LONGEST_LINK: usize = 4 * 1024;
+const NO_LINK: &str = "\x1b]8;;\x1b\\";
 
 const ESC: u8 = 0x1b;
 const BEL: u8 = 0x07;
+/// SO and SI choose which character set is written with.
+const SHIFT_OUT: u8 = 0x0e;
+const SHIFT_IN: u8 = 0x0f;
 /// CAN and SUB end a sequence that never finished.
 const CANCEL: [u8; 2] = [0x18, 0x1a];
 
@@ -24,12 +34,35 @@ pub(crate) enum Piece {
 /// Splits output into [`Piece`]s. What a read cut off (a character, a
 /// sequence) is held until the rest comes, so every piece can be drawn on
 /// its own, and a screen taken between two pieces is never mid-sequence.
+///
+/// It also notes the two things a program sets that `alacritty_terminal`
+/// keeps to itself, for a screen to be drawn again with them.
 #[derive(Debug, Default)]
 pub(crate) struct Scanner {
     held: Vec<u8>,
+    /// Inside a sequence that is left out, until it ends.
+    dropping: bool,
+    /// The rows that scroll, from 1, both included; all of them if none.
+    region: Option<(usize, Option<usize>)>,
+    /// Characters are written with the second character set.
+    shifted: bool,
 }
 
 impl Scanner {
+    /// What scrolls, as the program set it ([`Scanner::region`]).
+    pub(crate) fn region(&self) -> Option<(usize, Option<usize>)> {
+        self.region
+    }
+
+    pub(crate) fn is_shifted(&self) -> bool {
+        self.shifted
+    }
+
+    /// The terminal has another size: everything scrolls again.
+    pub(crate) fn resized(&mut self) {
+        self.region = None;
+    }
+
     /// The pieces `bytes` complete, and their text without any sequence.
     pub(crate) fn feed(&mut self, bytes: &[u8]) -> (Vec<Piece>, String) {
         let mut buffer = std::mem::take(&mut self.held);
@@ -37,8 +70,23 @@ impl Scanner {
         let mut pieces = Vec::new();
         let mut plain = String::new();
         let mut at = 0;
+        if self.dropping {
+            match dropped_until(&buffer) {
+                Some(end) => {
+                    self.dropping = false;
+                    at = end;
+                }
+                None => {
+                    // An escape may be the first half of its end.
+                    if buffer.last() == Some(&ESC) {
+                        self.held = vec![ESC];
+                    }
+                    return (pieces, plain);
+                }
+            }
+        }
         // Where the text not yet pushed starts.
-        let mut from = 0;
+        let mut from = at;
         while at < buffer.len() {
             if buffer[at] != ESC {
                 let next = buffer[at..]
@@ -51,6 +99,10 @@ impl Scanner {
                     next
                 };
                 plain.push_str(&String::from_utf8_lossy(&buffer[at..end]));
+                let shift = |byte: &&u8| matches!(**byte, SHIFT_OUT | SHIFT_IN);
+                if let Some(shift) = buffer[at..end].iter().rfind(shift) {
+                    self.shifted = *shift == SHIFT_OUT;
+                }
                 at = end;
                 if end < next {
                     break;
@@ -59,20 +111,95 @@ impl Scanner {
             }
             match sequence(&buffer[at..]) {
                 Some(length) => {
-                    if let Some(body) = acted_on(&buffer[at..at + length]) {
+                    let sequence = &buffer[at..at + length];
+                    let instead = if let Some(body) = acted_on(sequence) {
+                        Some(Piece::Command(body))
+                    } else if length > longest(sequence) {
+                        let link = sequence.starts_with(b"\x1b]8;");
+                        Some(Piece::Text(if link { NO_LINK } else { "" }.into()))
+                    } else {
+                        self.note(sequence);
+                        None
+                    };
+                    if let Some(piece) = instead {
                         push_text(&mut pieces, &buffer[from..at]);
-                        pieces.push(Piece::Command(body));
+                        pieces.push(piece);
                         from = at + length;
                     }
                     at += length;
                 }
-                None if buffer.len() - at > LONGEST_HELD => at = buffer.len(),
+                None if buffer.len() - at > longest(&buffer[at..]) => {
+                    push_text(&mut pieces, &buffer[from..at]);
+                    self.dropping = true;
+                    if buffer.last() == Some(&ESC) {
+                        self.held = vec![ESC];
+                    }
+                    return (pieces, plain);
+                }
                 None => break,
             }
         }
         push_text(&mut pieces, &buffer[from..at]);
         self.held = buffer.split_off(at);
         (pieces, plain)
+    }
+
+    /// Note what `sequence` sets of what is noted.
+    fn note(&mut self, sequence: &[u8]) {
+        match sequence {
+            // A full reset.
+            b"\x1bc" => {
+                self.region = None;
+                self.shifted = false;
+            }
+            // 80 or 132 columns: everything scrolls again.
+            b"\x1b[?3h" | b"\x1b[?3l" => self.region = None,
+            [ESC, b'[', rows @ .., b'r'] => {
+                let Ok(rows) = std::str::from_utf8(rows) else {
+                    return;
+                };
+                let mut rows = rows.split(';').map(|row| match row {
+                    "" => Some(0),
+                    row => row.parse::<usize>().ok(),
+                });
+                // `?…r` and the like are something else.
+                let (Some(top), Some(bottom)) =
+                    (rows.next().flatten(), rows.next().unwrap_or(Some(0)))
+                else {
+                    return;
+                };
+                let (top, bottom) = (top.max(1), Some(bottom).filter(|bottom| *bottom > 0));
+                if bottom.is_none_or(|bottom| top < bottom) {
+                    self.region = Some((top, bottom)).filter(|region| *region != (1, None));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The most of a sequence that starts as `start` does that is taken in.
+fn longest(start: &[u8]) -> usize {
+    if start.starts_with(b"\x1b]52;") {
+        LONGEST_COPY
+    } else if start.starts_with(b"\x1b]8;") {
+        LONGEST_LINK
+    } else {
+        LONGEST
+    }
+}
+
+/// Where in `bytes` the sequence they are inside of ends.
+fn dropped_until(bytes: &[u8]) -> Option<usize> {
+    let ends = |byte: &u8| *byte == BEL || CANCEL.contains(byte) || *byte == ESC;
+    let at = bytes.iter().position(ends)?;
+    if bytes[at] != ESC {
+        return Some(at + 1);
+    }
+    // `ESC \` ends it; any other sequence cuts it short.
+    match bytes.get(at + 1)? {
+        b'\\' => Some(at + 2),
+        _ => Some(at),
     }
 }
 
@@ -217,10 +344,23 @@ mod tests {
 
     #[test]
     fn a_sequence_that_never_ends_is_not_held_for_ever() {
+        // It is left out up to its end, however that is cut.
         let mut scanner = Scanner::default();
-        assert!(scanner.feed(b"\x1b]52;c;").0.is_empty());
-        let (pieces, _) = scanner.feed(&vec![b'A'; LONGEST_HELD + 1]);
-        assert_eq!(pieces.len(), 1);
+        assert_eq!(scanner.feed(b"a\x1bPq").0, [text("a")]);
+        assert!(scanner.feed(&vec![b'A'; LONGEST + 1]).0.is_empty());
+        assert!(scanner.held.is_empty());
+        assert!(scanner.feed(b"AAAA\x1b").0.is_empty());
+        assert_eq!(scanner.feed(b"\\b").0, [text("b")]);
+        // A clipboard's text may be longer, a link's address may not: its
+        // text then links nowhere.
+        let long = "A".repeat(LONGEST + 1);
+        let copy = format!("\x1b]52;c;{long}\x07");
+        assert_eq!(Scanner::default().feed(copy.as_bytes()).0, [text(&copy)]);
+        let link = format!("\x1b]8;;https://{long}\x07here");
+        assert_eq!(
+            Scanner::default().feed(link.as_bytes()).0,
+            [text(NO_LINK), text("here")]
+        );
         // And one cut short by a new one, or cancelled, holds nothing.
         assert_eq!(
             Scanner::default().feed(b"\x1b[12\x1b[1mok\x1b]0;t\x18z").0,

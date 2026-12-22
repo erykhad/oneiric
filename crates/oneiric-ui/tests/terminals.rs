@@ -9,6 +9,7 @@ use gpui::{
     size,
 };
 use oneiric_protocol::terminal::{TerminalId, WireBlockState, WireOpenTerminal, WireTerminalState};
+use oneiric_protocol::transcript::WireEntry;
 use oneiric_protocol::{ThreadId, WireCommand};
 use oneiric_ui::elements::selector;
 use oneiric_ui::terminal::{TerminalView, set_preferences};
@@ -216,10 +217,16 @@ fn closing_what_runs_asks_first(cx: &mut TestAppContext) {
     click(cx, "terminal-tab-2");
     recorder.take_terminal();
     click(cx, "terminal-tab-close-2");
-    assert_eq!(recorder.take_terminal(), []);
-    // The dialog has the keyboard, on Close.
+    cx.run_until_parked();
+    assert!(cx.debug_bounds(selector::TERMINAL_CLOSE_CONFIRM).is_some());
     cx.simulate_keystrokes("escape");
     cx.run_until_parked();
+    assert!(cx.debug_bounds(selector::TERMINAL_CLOSE_CONFIRM).is_none());
+    assert_eq!(recorder.take_terminal(), []);
+    let close = TerminalRequest::Close(TerminalId::new(2));
+    click(cx, "terminal-tab-close-2");
+    click(cx, selector::TERMINAL_CLOSE_CONFIRM);
+    assert!(recorder.take_terminal().contains(&close));
     cx.update(|_, cx| {
         set_preferences(
             TerminalPreferences {
@@ -231,11 +238,120 @@ fn closing_what_runs_asks_first(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
     click(cx, "terminal-tab-close-2");
+    assert!(recorder.take_terminal().contains(&close));
+}
+
+/// Opened again, the panel is typed into, though the daemon lists its
+/// terminals only then.
+#[gpui::test]
+fn a_panel_opened_again_has_the_keyboard(cx: &mut TestAppContext) {
+    let (view, recorder, thread, cx) = showing(cx, "terminal-panel");
+    let listed = cx.update(|_, cx| view.read(cx).model().terminals().terminals().to_vec());
+    // As the app does whenever the window changes.
+    let follow = |cx: &mut VisualTestContext| view.update(cx, |view, cx| view.follow_terminals(cx));
+    click(cx, "terminal-tab-1");
+    cx.simulate_keystrokes("ctrl-`");
+    assert_eq!(follow(cx), Some(None));
+    cx.simulate_keystrokes("ctrl-`");
+    assert_eq!(follow(cx), Some(Some(thread)));
+    view.update_in(cx, |view, window, cx| {
+        view.terminals(thread, listed, window, cx);
+    });
+    cx.run_until_parked();
+    recorder.take_terminal();
+    cx.simulate_input("x");
+    let requests = recorder.take_terminal();
     assert!(
-        recorder
-            .take_terminal()
-            .contains(&TerminalRequest::Close(TerminalId::new(2)))
+        matches!(&requests[..], [TerminalRequest::Input { terminal_id, .. }] if terminal_id.get() == 1),
+        "{requests:?}"
     );
+}
+
+/// Clearing is the daemon's to do, whose screen a later look shows.
+#[gpui::test]
+fn clearing_is_asked_of_the_daemon(cx: &mut TestAppContext) {
+    let (_view, recorder, _, cx) = showing(cx, "terminal-panel");
+    click(cx, "terminal-tab-1");
+    recorder.take_terminal();
+    cx.dispatch_action(oneiric_ui::terminal::Clear);
+    assert_eq!(
+        recorder.take_terminal(),
+        [TerminalRequest::Clear(TerminalId::new(1))]
+    );
+}
+
+/// Only the terminal the user works in may change what they paste.
+#[gpui::test]
+fn a_program_nobody_works_in_leaves_the_clipboard_alone(cx: &mut TestAppContext) {
+    let (view, _, _, cx) = showing(cx, "terminal-panel");
+    let copy = |cx: &mut VisualTestContext| {
+        view.update_in(cx, |view, window, cx| {
+            window.activate_window();
+            let id = TerminalId::new(1);
+            view.terminal_output(id, "\x1b]52;c;bmV3\x07", Vec::new(), false, window, cx);
+        });
+        cx.read_from_clipboard().and_then(|item| item.text())
+    };
+    cx.write_to_clipboard(gpui::ClipboardItem::new_string("mine".into()));
+    click(cx, selector::MESSAGE_INPUT);
+    assert_eq!(copy(cx).as_deref(), Some("mine"));
+    click(cx, "terminal-tab-1");
+    assert_eq!(copy(cx).as_deref(), Some("new"));
+}
+
+/// The command the user selected stays selected as the agent runs others:
+/// Re-run runs what they see, not what came meanwhile.
+#[gpui::test]
+fn an_older_command_stays_selected(cx: &mut TestAppContext) {
+    let (view, recorder, thread, cx) = showing(cx, "terminal-agent-commands");
+    let run_again = |cx: &mut VisualTestContext| {
+        click(cx, selector::TERMINAL_RUN_AGAIN);
+        match &recorder.take_terminal()[..] {
+            [
+                TerminalRequest::Open {
+                    what: WireOpenTerminal::AgentCommand { command },
+                    ..
+                },
+            ] => command.clone(),
+            requests => panic!("expected a command, got {requests:?}"),
+        }
+    };
+    let latest = run_again(cx);
+    let panel = cx.debug_bounds(selector::TERMINAL_PANEL).unwrap();
+    let mut y = panel.top() + px(70.);
+    let older = loop {
+        assert!(y < panel.bottom(), "no other command was selected");
+        cx.simulate_click(point(panel.left() + px(200.), y), Modifiers::none());
+        cx.run_until_parked();
+        let selected = run_again(cx);
+        if selected != latest {
+            break selected;
+        }
+        y += px(17.);
+    };
+    let mut turns = cx.update(|_, cx| view.read(cx).model().transcript().turns().to_vec());
+    let entries = turns.iter().flat_map(|turn| &turn.entries);
+    let mut newer = entries
+        .filter_map(|entry| match entry {
+            WireEntry::Tool(call) if call.target == older => Some(call.clone()),
+            _ => None,
+        })
+        .next_back()
+        .unwrap();
+    newer.id = "newer".into();
+    newer.target = "echo newer".into();
+    turns
+        .last_mut()
+        .unwrap()
+        .entries
+        .push(WireEntry::Tool(newer));
+    view.update(cx, |view, cx| {
+        view.transcript_page(thread, None, 1_000, turns, None, cx);
+    });
+    cx.run_until_parked();
+    let tabs = cx.update(|_, cx| view.read(cx).model().terminals().agent_commands().len());
+    assert!(tabs > 2, "the newer command never came");
+    assert_eq!(run_again(cx), older);
 }
 
 /// A drag selects, and Ctrl+C then copies instead of interrupting.

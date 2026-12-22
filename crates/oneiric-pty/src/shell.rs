@@ -18,7 +18,13 @@ const POWERSHELL: &str = include_str!("shell/powershell.ps1");
 const BASH: &str = include_str!("shell/bash.sh");
 const BASH_FILE: &str = "bash.sh";
 /// cmd's prompt, its own (`$P$G`) between the marks.
+/// It does not say when a command starts either ([`crate::Screen::entered`]).
 const CMD_PROMPT: &str = "$e]133;D$e\\$e]133;A$e\\$e]9;9;$P$e\\$P$G$e]133;B$e\\";
+/// Holds what cmd is to run ([`ShellKind::running`]).
+const CMD_LINE: &str = "ONEIRIC_COMMAND";
+/// Shift+Enter, pressed and released, as Windows' consoles read keys in
+/// full (`win32-input-mode`): it adds a line in PowerShell.
+const SHIFT_ENTER: &str = "\x1b[13;28;13;1;16;1_\x1b[13;28;13;0;16;1_";
 /// Tells [`BASH`] to read the profile a login shell does.
 const BASH_LOGIN: &str = "ONEIRIC_SHELL_LOGIN";
 
@@ -119,14 +125,75 @@ impl ShellKind {
                 ),
             ],
             Self::Bash => vec!["--login".into(), "-c".into(), command.into()],
-            Self::Cmd => vec!["/d".into(), "/c".into(), command.into()],
+            Self::Cmd => vec!["/d".into(), "/c".into(), format!("%{CMD_LINE}%")],
             Self::Other => vec!["-l".into(), "-c".into(), command.into()],
+        };
+        let env = match self {
+            Self::Cmd => vec![(CMD_LINE.into(), cmd_line(command))],
+            _ => Vec::new(),
         };
         Start {
             args,
-            ..Start::default()
+            env,
+            marks: false,
         }
     }
+
+    /// Whether a command of several lines can be typed at its prompt
+    /// without running the first ones.
+    pub fn takes_lines(self) -> bool {
+        self != Self::Cmd
+    }
+
+    /// Whether, of a shell that marks its prompts, it says when a command
+    /// starts too, not only that it waits for one.
+    pub fn says_when_it_starts(self) -> bool {
+        self != Self::Cmd
+    }
+
+    /// What to send the shell to have `text` typed at its prompt, not run.
+    /// `takes_pastes`: it asked for pastes to be marked
+    /// ([`crate::Screen::takes_pastes`]). Nothing in it but text and line
+    /// breaks is typed: any other key does something.
+    pub fn typing(self, text: &str, takes_pastes: bool) -> String {
+        let text = text.trim_end().replace("\r\n", "\n");
+        let is_text = |c: &char| !c.is_control() || matches!(c, '\n' | '\t');
+        let text: String = text.chars().filter(is_text).collect();
+        if !text.contains(['\n', '\t']) {
+            return text;
+        }
+        match self {
+            Self::PowerShell => text.replace('\t', "    ").replace('\n', SHIFT_ENTER),
+            _ if takes_pastes => format!("\x1b[200~{}\x1b[201~", text.replace('\n', "\r")),
+            // Ctrl+V has the next key taken as text, in every line editor
+            // of old.
+            _ => text.replace('\t', "\x16\t").replace('\n', "\x16\n"),
+        }
+    }
+}
+
+/// A command line for cmd that has another cmd run `command`, its exit code
+/// passed on. It reaches the first as a variable, since a program started
+/// with it as an argument gets its quotes spelled as cmd does not read them;
+/// and it goes to a second, since a variable's own `%NAME%` are not
+/// replaced.
+fn cmd_line(command: &str) -> String {
+    let shell = std::env::var("ComSpec").unwrap_or_else(|_| "cmd.exe".into());
+    // A line break ends what cmd reads.
+    let lines: Vec<&str> = command
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let mut out = format!("\"{shell}\" /d /s /c ^\"");
+    // The first cmd is to act on none of it.
+    for c in lines.join(" & ").chars() {
+        if "()%!^\"<>&|".contains(c) {
+            out.push('^');
+        }
+        out.push(c);
+    }
+    out + "^\""
 }
 
 /// What a shell is called, for people: `PowerShell`, `bash`, `zsh`.
@@ -230,6 +297,18 @@ mod tests {
             start.args[..4],
             args(&["-NoProfile", "-NoLogo", "-NoExit", "-Command"])
         );
+    }
+
+    #[test]
+    fn a_command_is_typed_without_running_a_line_of_it() {
+        let text = "cat <<E\r\n\ta\x03\nE\n";
+        let bash = ShellKind::Bash;
+        assert_eq!(bash.typing("ls -l\n", true), "ls -l");
+        assert_eq!(bash.typing(text, true), "\x1b[200~cat <<E\r\ta\rE\x1b[201~");
+        assert_eq!(bash.typing(text, false), "cat <<E\x16\n\x16\ta\x16\nE");
+        let typed = ShellKind::PowerShell.typing("a\nb", true);
+        assert_eq!(typed, format!("a{SHIFT_ENTER}b"));
+        assert!(!ShellKind::Cmd.takes_lines());
     }
 
     /// Double quotes would need care on a Windows command line.

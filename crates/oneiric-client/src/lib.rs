@@ -13,7 +13,7 @@
 //! those commands were committed shows in what the daemon sends on resume.
 
 use futures_util::{SinkExt, StreamExt};
-use oneiric_protocol::terminal::{TerminalId, WireOpenTerminal};
+use oneiric_protocol::terminal::{TerminalId, WireLocatedFile, WireOpenTerminal};
 use oneiric_protocol::{
     ClientMessage, PROTOCOL_VERSION, ServerMessage, ThreadId, WireCommand, WireMachine,
 };
@@ -92,6 +92,8 @@ pub enum Reply {
     TerminalOpened(TerminalId),
     /// The file an `edit_scripts` made sure of, on the daemon's machine.
     ScriptsFile(String),
+    /// The file a `locate_file` found, if there is one.
+    FileLocated(Option<WireLocatedFile>),
 }
 
 /// What arrives on a connection.
@@ -420,6 +422,32 @@ impl<K> Client<K> {
         .await
     }
 
+    /// Forget a terminal's scrollback, and clear its screen.
+    pub async fn clear_terminal(&mut self, terminal_id: TerminalId) -> Result<(), ClientError> {
+        self.send(&ClientMessage::ClearTerminal { terminal_id })
+            .await
+    }
+
+    /// Find the file `written` names in terminal `terminal_id` of thread
+    /// `thread_id`, or in the thread's folder. Its reply arrives as
+    /// [`Incoming::Reply`] with `key`: [`Reply::FileLocated`], or why it
+    /// was not looked for.
+    pub async fn locate_file(
+        &mut self,
+        thread_id: ThreadId,
+        terminal_id: Option<TerminalId>,
+        written: String,
+        key: K,
+    ) -> Result<(), ClientError> {
+        self.request(key, |request_id| ClientMessage::LocateFile {
+            request_id,
+            thread_id,
+            terminal_id,
+            written,
+        })
+        .await
+    }
+
     /// Run what an ended terminal ran again.
     pub async fn restart_terminal(&mut self, terminal_id: TerminalId) -> Result<(), ClientError> {
         self.send(&ClientMessage::RestartTerminal { terminal_id })
@@ -524,6 +552,10 @@ impl<K> Client<K> {
                 request_id,
                 ref path,
             } => (request_id, Reply::ScriptsFile(path.clone())),
+            ServerMessage::FileLocated {
+                request_id,
+                ref file,
+            } => (request_id, Reply::FileLocated(file.clone())),
             other => return Incoming::Message(other),
         };
         match self.awaiting.iter().position(|(id, _)| *id == request_id) {

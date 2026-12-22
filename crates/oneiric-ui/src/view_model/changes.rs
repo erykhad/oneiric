@@ -445,7 +445,6 @@ impl ChangesModel {
         self.thread_id
     }
 
-    /// The status last read for the thread shown.
     /// Whether the status lists the file at `path`, relative to the
     /// thread's folder (which may be a folder of its repository).
     pub fn lists(&self, path: &str) -> bool {
@@ -459,6 +458,7 @@ impl ChangesModel {
         })
     }
 
+    /// The status last read for the thread shown.
     pub fn status(&self) -> Option<&WireGitStatus> {
         self.status.as_ref()
     }

@@ -18,14 +18,21 @@ use alacritty_terminal::index::{Column, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::cell::{Cell, Flags};
 use alacritty_terminal::term::{ClipboardType, Config, TermMode};
-use alacritty_terminal::vte::ansi::{Color, CursorStyle, NamedColor, Processor, Rgb};
+use alacritty_terminal::vte::ansi::{Color, CursorShape, CursorStyle, NamedColor, Processor, Rgb};
 use oneiric_protocol::terminal::{PROMPT_LINK, WireBlock, WireBlockState};
 
 use super::links::{self, Target};
 use crate::view_model::terminals::Excerpt;
 
-/// The scrollback a client keeps: no less than the daemon can.
-const SCROLLBACK: usize = 100_000;
+/// The most scrollback a terminal can have.
+pub(super) const MOST_SCROLLBACK: usize = 100_000;
+/// The cursor of a program that chose none: a shape no program can ask for.
+const UNSET_CURSOR: CursorStyle = CursorStyle {
+    shape: CursorShape::HollowBlock,
+    blinking: false,
+};
+/// How what starts a prompt's cells starts ([`PROMPT_LINK`]).
+const PROMPT_START: &str = "\x1b]8;id=prompt-";
 
 /// A grid's size, in cells.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,13 +111,27 @@ pub struct Emulator {
     parser: Processor,
     reports: Reports,
     blocks: Vec<WireBlock>,
+    /// A prompt started after something else on its line: output that did
+    /// not end its last one.
+    indented: bool,
+}
+
+/// Where a command is in the grid.
+struct Lines {
+    /// The first line of its prompt, and the last.
+    start: Line,
+    prompt_end: Line,
+    /// Its output's last cell.
+    end: Point,
 }
 
 impl Emulator {
-    pub fn new(size: GridSize) -> Self {
+    /// An empty terminal that keeps `scrollback` lines that scrolled away.
+    pub fn new(size: GridSize, scrollback: usize) -> Self {
         let reports = Reports::default();
         let config = Config {
-            scrolling_history: SCROLLBACK,
+            scrolling_history: scrollback.min(MOST_SCROLLBACK),
+            default_cursor_style: UNSET_CURSOR,
             ..Config::default()
         };
         Self {
@@ -118,22 +139,37 @@ impl Emulator {
             parser: Processor::new(),
             reports,
             blocks: Vec::new(),
+            indented: false,
         }
     }
 
-    /// Show `text` in place of everything, on a grid of `size`, with
-    /// `blocks` the commands in it.
-    pub fn show(&mut self, size: GridSize, text: &str, blocks: Vec<WireBlock>) {
-        *self = Self::new(size);
-        self.parser.advance(&mut self.term, text.as_bytes());
+    /// Show `text` in place of everything, on a grid of `size` that keeps
+    /// `scrollback` lines, with `blocks` the commands in it.
+    pub fn show(&mut self, size: GridSize, scrollback: usize, text: &str, blocks: Vec<WireBlock>) {
+        *self = Self::new(size, scrollback);
+        self.draw(text);
         self.blocks = blocks;
         // What was asked for while it ran was answered then.
         self.reports.0.borrow_mut().clear();
     }
 
+    fn draw(&mut self, text: &str) {
+        let mut rest = text;
+        while !self.indented
+            && let Some(at) = rest.find(PROMPT_START)
+        {
+            self.parser.advance(&mut self.term, &rest.as_bytes()[..at]);
+            self.indented = self.term.grid().cursor.point.column > Column(0);
+            let (prompt, after) = rest[at..].split_at(PROMPT_START.len());
+            self.parser.advance(&mut self.term, prompt.as_bytes());
+            rest = after;
+        }
+        self.parser.advance(&mut self.term, rest.as_bytes());
+    }
+
     /// Draw `text` on; `blocks` are the commands that changed with it.
     pub(super) fn write(&mut self, text: &str, blocks: Vec<WireBlock>) -> Vec<Asked> {
-        self.parser.advance(&mut self.term, text.as_bytes());
+        self.draw(text);
         for block in blocks {
             match self.blocks.iter_mut().find(|old| old.id == block.id) {
                 Some(old) => *old = block,
@@ -188,8 +224,15 @@ impl Emulator {
         self.term.colors()[index]
     }
 
-    pub(super) fn cursor_style(&self) -> CursorStyle {
-        self.term.cursor_style()
+    /// The cursor's shape, if the program chose one.
+    pub(super) fn cursor_shape(&self) -> Option<CursorShape> {
+        let shape = self.term.cursor_style().shape;
+        (shape != UNSET_CURSOR.shape).then_some(shape)
+    }
+
+    /// Whether the program has its cursor blink.
+    pub(super) fn cursor_blinks(&self) -> bool {
+        self.term.cursor_style().blinking
     }
 
     /// Where the cursor is in view (its row and column), if it is and the
@@ -231,11 +274,6 @@ impl Emulator {
         self.scroll(Scroll::Delta(delta));
     }
 
-    /// Forget the scrollback.
-    pub(super) fn clear_history(&mut self) {
-        self.term.grid_mut().clear_history();
-    }
-
     // Selecting.
 
     /// The place in the grid that shows at `row` and `column` in view.
@@ -273,6 +311,12 @@ impl Emulator {
 
     pub(super) fn clear_selection(&mut self) {
         self.term.selection = None;
+    }
+
+    /// Whether anything is selected, without gathering it.
+    pub(super) fn has_selection(&self) -> bool {
+        let selection = self.term.selection.as_ref();
+        selection.is_some_and(|selection| !selection.is_empty())
     }
 
     pub fn selected_text(&self) -> Option<String> {
@@ -323,17 +367,25 @@ impl Emulator {
         self.blocks.iter().find(|block| block.id == id)
     }
 
-    /// The command whose prompt is on `line`.
-    fn prompt_on(&self, line: Line) -> Option<u64> {
-        let link = self.term.grid()[line][Column(0)].hyperlink()?;
-        link.uri().strip_prefix(PROMPT_LINK)?.parse().ok()
+    /// The command whose prompt is on `line`, and the column that starts
+    /// at.
+    fn prompt_on(&self, line: Line) -> Option<(u64, usize)> {
+        let row = &self.term.grid()[line];
+        // One nearly always starts its line, and there may be very many
+        // lines to look at.
+        let columns = if self.indented { row.len() } else { 1 };
+        (0..columns).find_map(|column| {
+            let link = row[Column(column)].hyperlink()?;
+            let id = link.uri().strip_prefix(PROMPT_LINK)?.parse().ok()?;
+            Some((id, column))
+        })
     }
 
     /// The command that `line` is part of: its prompt, or its output.
     pub(super) fn block_at(&self, line: Line) -> Option<u64> {
         let mut at = line;
         while at >= self.term.topmost_line() {
-            if let Some(id) = self.prompt_on(at) {
+            if let Some((id, _)) = self.prompt_on(at) {
                 return Some(id);
             }
             at -= 1;
@@ -341,22 +393,28 @@ impl Emulator {
         None
     }
 
-    /// The lines of command `id`: the first of its prompt, the last of its
-    /// prompt, and the last of its output.
-    fn lines_of(&self, id: u64) -> Option<(Line, Line, Line)> {
+    fn lines_of(&self, id: u64) -> Option<Lines> {
+        let first = self.term.topmost_line();
+        let last_column = self.term.last_column();
         // From the end: what is asked about is usually near it.
         let mut at = self.term.bottommost_line();
-        let mut last = at;
-        while at >= self.term.topmost_line() {
+        let mut end = Point::new(at, last_column);
+        while at >= first {
             match self.prompt_on(at) {
-                Some(found) if found == id => {
-                    let end = at;
-                    while at > self.term.topmost_line() && self.prompt_on(at - 1) == Some(id) {
+                Some((found, _)) if found == id => {
+                    let prompt_end = at;
+                    while at > first && self.prompt_on(at - 1).is_some_and(|(id, _)| id == found) {
                         at -= 1;
                     }
-                    return Some((at, end, last));
+                    return Some(Lines {
+                        start: at,
+                        prompt_end,
+                        end,
+                    });
                 }
-                Some(_) => last = at - 1,
+                // The next one's prompt, or what is on its line before it.
+                Some((_, 0)) => end = Point::new(at - 1, last_column),
+                Some((_, column)) => end = Point::new(at, Column(column - 1)),
                 None => {}
             }
             at -= 1;
@@ -367,13 +425,14 @@ impl Emulator {
     /// The rows in view that command `id` takes, trailing blank ones left
     /// out.
     pub(super) fn rows_of(&self, id: u64) -> Option<RangeInclusive<usize>> {
-        let (start, prompt_end, mut end) = self.lines_of(id)?;
-        while end > prompt_end && self.is_blank(end) {
+        let lines = self.lines_of(id)?;
+        let mut end = lines.end.line;
+        while end > lines.prompt_end && self.is_blank(end) {
             end -= 1;
         }
         let row = |line: Line| line.0 + self.offset_i32();
         let last = i32::try_from(self.term.screen_lines()).ok()? - 1;
-        let (start, end) = (row(start).max(0), row(end).min(last));
+        let (start, end) = (row(lines.start).max(0), row(end).min(last));
         if start > end {
             return None;
         }
@@ -388,7 +447,9 @@ impl Emulator {
     /// Command `id` and what it printed, as far as it is still there.
     pub fn excerpt(&self, id: u64) -> Option<Excerpt> {
         let block = self.block(id)?;
-        let (_, prompt_end, end) = self.lines_of(id)?;
+        let Lines {
+            prompt_end, end, ..
+        } = self.lines_of(id)?;
         // The command follows the prompt: on that line, wrapped, and on
         // one more for each line break in it.
         let mut output_from = prompt_end;
@@ -397,18 +458,16 @@ impl Emulator {
             .as_deref()
             .map_or(0, |command| command.matches('\n').count());
         for _ in 0..=breaks {
-            while output_from < end && self.wraps(output_from) {
+            while output_from < end.line && self.wraps(output_from) {
                 output_from += 1;
             }
             output_from += 1;
         }
-        let output = if output_from > end {
+        let output = if output_from > end.line {
             String::new()
         } else {
-            self.term.bounds_to_string(
-                Point::new(output_from, Column(0)),
-                Point::new(end, self.term.last_column()),
-            )
+            let start = Point::new(output_from, Column(0));
+            self.term.bounds_to_string(start, end)
         };
         Some(Excerpt {
             command: block.command.clone(),
@@ -491,8 +550,9 @@ impl Emulator {
     }
 
     fn start_on(&self, line: Line) -> Option<(u64, WireBlockState)> {
-        let id = self.prompt_on(line)?;
-        if line > self.term.topmost_line() && self.prompt_on(line - 1) == Some(id) {
+        let (id, _) = self.prompt_on(line)?;
+        let goes_on = |line| self.prompt_on(line).is_some_and(|(above, _)| above == id);
+        if line > self.term.topmost_line() && goes_on(line - 1) {
             return None;
         }
         let state = self.block(id)?.state;
@@ -602,8 +662,8 @@ mod tests {
             columns: 20,
             lines: 8,
         };
-        let mut emulator = Emulator::new(size);
-        emulator.show(size, text, blocks);
+        let mut emulator = Emulator::new(size, 0);
+        emulator.show(size, 1000, text, blocks);
         emulator
     }
 
@@ -671,6 +731,49 @@ mod tests {
         emulator.scroll(Scroll::Top);
         assert_eq!(emulator.rows_of(1), Some(0..=2));
         assert_eq!(emulator.excerpt(1).unwrap().output, "one\ntwo");
+    }
+
+    /// Output that does not end its last line has the next prompt follow it
+    /// there: it is still its own command's, and the next is told apart.
+    #[test]
+    fn a_prompt_may_follow_output_on_its_line() {
+        let text = format!(
+            "{}printf abc\r\nabc{}ls\r\nx\r\n{}",
+            prompt(1),
+            prompt(2),
+            prompt(3)
+        );
+        let blocks = vec![block(1, "printf abc", DONE), block(2, "ls", FAILED)];
+        let emulator = emulator(&text, blocks);
+        assert_eq!(emulator.excerpt(1).unwrap().output, "abc");
+        assert_eq!(emulator.excerpt(2).unwrap().output, "x");
+        let starts: Vec<_> = emulator.rows().iter().map(|row| row.starts).collect();
+        assert_eq!(starts[..2], [Some((1, DONE)), Some((2, FAILED))]);
+        assert_eq!(emulator.rows_of(1), Some(0..=1));
+    }
+
+    #[test]
+    fn scrollback_is_as_long_as_the_daemons() {
+        let size = GridSize {
+            columns: 20,
+            lines: 2,
+        };
+        let mut emulator = Emulator::new(size, MOST_SCROLLBACK);
+        emulator.show(size, 3, &"x\r\n".repeat(20), Vec::new());
+        assert_eq!(emulator.history(), 3);
+        emulator.show(size, 0, &"x\r\n".repeat(20), Vec::new());
+        assert_eq!(emulator.history(), 0);
+    }
+
+    #[test]
+    fn a_program_that_asks_for_a_steady_block_gets_it() {
+        let mut emulator = emulator("", Vec::new());
+        assert_eq!(emulator.cursor_shape(), None);
+        emulator.write("\x1b[2 q", Vec::new());
+        assert_eq!(emulator.cursor_shape(), Some(CursorShape::Block));
+        assert!(!emulator.cursor_blinks());
+        emulator.write("\x1b[0 q", Vec::new());
+        assert_eq!(emulator.cursor_shape(), None);
     }
 
     #[test]

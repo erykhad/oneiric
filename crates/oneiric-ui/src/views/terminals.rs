@@ -7,7 +7,7 @@
 //! What shows is [`TerminalsModel`]'s; each terminal is drawn by a
 //! [`TerminalView`] kept here while the daemon lists it.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use gpui::{
     AnyElement, AppContext as _, Context, Entity, Focusable as _, InteractiveElement as _,
@@ -23,7 +23,8 @@ use gpui_component::resizable::{h_resizable, resizable_panel, v_resizable};
 use gpui_component::{Sizable as _, WindowExt as _};
 use oneiric_protocol::ThreadId;
 use oneiric_protocol::terminal::{
-    TerminalId, WireBlock, WireOpenTerminal, WireScript, WireTerminal,
+    TerminalId, WireBlock, WireLocatedFile, WireOpenTerminal, WireScript, WireTerminal,
+    WireTerminalCount,
 };
 
 use super::{WorkspaceEvent, WorkspaceView};
@@ -31,7 +32,7 @@ use crate::components::{
     ActionButton, AgentMark, Dot, EmptyState, IconButton, MenuTrigger, TriggerFace,
 };
 use crate::elements::{Accessible as _, Tag, selector};
-use crate::terminal::{self, GridSize, Target, TerminalEvent, TerminalView, resolve};
+use crate::terminal::{self, GridSize, Target, TerminalEvent, TerminalView};
 use crate::theme::{
     ActiveColors as _, BarHeight, Color, ControlSize, HEADING_WEIGHT, IconSize, Radius,
     StyledTypography as _, TextSize,
@@ -127,6 +128,9 @@ pub(super) struct TerminalViews {
     agent: Option<(Entity<TerminalView>, Subscription)>,
     /// The terminal to give the keyboard to once it is listed.
     focus: Option<TerminalId>,
+    /// The panel of this thread was opened by the user, who types into what
+    /// it shows once that is listed.
+    opened: Option<ThreadId>,
     /// Where the tabs are scrolled to, and the one last brought into view.
     tabs: ScrollHandle,
     tab_shown: Option<TabId>,
@@ -146,6 +150,10 @@ impl WorkspaceView {
         let followed = self.model.follow_terminals()?;
         self.terminal_views = TerminalViews {
             thread: followed,
+            opened: self
+                .terminal_views
+                .opened
+                .filter(|id| Some(*id) == followed),
             ..TerminalViews::default()
         };
         self.model.sync_agent_commands();
@@ -196,21 +204,33 @@ impl WorkspaceView {
             self.terminal_views.focus = agent.map(|terminal| terminal.terminal_id);
         }
         self.focus_terminal(window, cx);
+        // The first one gets the keyboard as it opens, if there was none.
+        if self.terminal_views.opened.take().is_some() && first.is_none() {
+            self.focus_panel(window, cx);
+        }
         self.request_terminal(first, cx);
         cx.notify();
     }
 
-    /// Terminal `id` shows `text`, drawn for a grid of `size`.
+    /// Threads have these many terminals.
+    pub fn terminal_counts(&mut self, counts: Vec<WireTerminalCount>, cx: &mut Context<Self>) {
+        self.model.terminals_mut().count(counts);
+        cx.notify();
+    }
+
+    /// Terminal `id` shows `text`, drawn for a grid of `size` that keeps
+    /// `scrollback` lines.
     pub fn terminal_screen(
         &mut self,
         id: TerminalId,
         size: GridSize,
+        scrollback: usize,
         text: &str,
         blocks: Vec<WireBlock>,
         cx: &mut Context<Self>,
     ) {
         if let Some(view) = self.terminal_views.view(id) {
-            view.update(cx, |view, cx| view.show(size, text, blocks, cx));
+            view.update(cx, |view, cx| view.show(size, scrollback, text, blocks, cx));
         }
     }
 
@@ -225,7 +245,7 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         if let Some(view) = self.terminal_views.view(id) {
-            view.update(cx, |view, cx| view.write(text, blocks, cx));
+            view.update(cx, |view, cx| view.write(text, blocks, window, cx));
         }
         if bell && terminal::preferences(cx).bell == Bell::System {
             window.play_system_bell();
@@ -248,6 +268,9 @@ impl WorkspaceView {
             }
             // With its own app: an editor for JSON, usually.
             Ok(TerminalReply::ScriptsFile(path)) => cx.open_with_system(&PathBuf::from(path)),
+            // One that is not there was only text that looked like it.
+            Ok(TerminalReply::Located(None)) => {}
+            Ok(TerminalReply::Located(Some(file))) => self.show_file(thread_id, &file, cx),
             Err(why) => self.model.terminals_mut().refused(thread_id, why),
         }
         cx.notify();
@@ -268,9 +291,28 @@ impl WorkspaceView {
 
     /// The conversation changed: so may the commands in it.
     pub(super) fn sync_agent_terminal(&mut self, cx: &mut Context<Self>) {
-        if self.model.sync_agent_commands() {
-            self.show_agent_commands(None, cx);
+        let selected = self.selected_agent_command(cx);
+        let terminals = self.model.terminals();
+        let latest = terminals.agent_commands().last().map(|last| &last.id);
+        // The latest one stays selected as others come, as long as the user
+        // selects no other.
+        let follows = selected.is_none() || selected.as_ref() == latest;
+        if !self.model.sync_agent_commands() {
+            return;
         }
+        let terminals = self.model.terminals();
+        let kept = selected
+            .filter(|_| !follows)
+            .and_then(|id| terminals.agent_block(&id));
+        self.show_agent_commands(kept, cx);
+    }
+
+    /// The agent's id for the command of its that is selected.
+    fn selected_agent_command(&self, cx: &gpui::App) -> Option<String> {
+        let (view, _) = self.terminal_views.agent.as_ref()?;
+        let block = view.read(cx).selected_block()?;
+        let command = self.model.terminals().agent_command(block)?;
+        Some(command.id.clone())
     }
 
     /// Show `fixture`, as if the daemon had sent it (for the gallery and
@@ -291,7 +333,7 @@ impl WorkspaceView {
             lines: 24,
         };
         for (id, text, blocks) in fixture.screens {
-            self.terminal_screen(id, size, &text, blocks, cx);
+            self.terminal_screen(id, size, 10_000, &text, blocks, cx);
         }
         self.scripts(thread_id, fixture.scripts, None, cx);
     }
@@ -354,11 +396,14 @@ impl WorkspaceView {
             cx.emit(WorkspaceEvent::Terminal(TerminalRequest::ReadScripts(
                 thread_id,
             )));
-            self.focus_panel(window, cx);
-            // One that is not there yet gets the keyboard when it is.
-            let last = self.model.terminals().focused(&terminal::preferences(cx));
-            self.terminal_views.focus = last;
+            if self.model.terminals().listed() {
+                self.focus_panel(window, cx);
+            } else {
+                // What it shows gets the keyboard when it is there.
+                self.terminal_views.opened = Some(thread_id);
+            }
         } else {
+            self.terminal_views.opened = None;
             // Its terminal is gone from the window: back to the workspace,
             // so the app's keys work.
             window.focus(&self.focus, cx);
@@ -536,14 +581,8 @@ impl WorkspaceView {
                 }
                 return;
             }
-            TerminalEvent::Open(target) => {
-                let folder = self
-                    .model
-                    .terminals()
-                    .terminal(id)
-                    .map(|terminal| PathBuf::from(&terminal.folder));
-                return self.open_target(target, folder, cx);
-            }
+            TerminalEvent::Clear => TerminalRequest::Clear(id),
+            TerminalEvent::Open(target) => return self.open_target(target, Some(id), cx),
             TerminalEvent::Quote(_) | TerminalEvent::Fix(_) => {
                 return self.send_excerpt(event, window, cx);
             }
@@ -578,47 +617,46 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    /// Open what a link in a terminal in `folder` names: a file the thread
-    /// changed in the Changes tab, any other with its own app. One that
-    /// would run is only shown in its folder: anything a program prints can
-    /// name it.
-    fn open_target(&mut self, target: &Target, folder: Option<PathBuf>, cx: &mut Context<Self>) {
-        let written = match target {
-            Target::Url(url) => return cx.open_url(url),
-            Target::File(written) => written.clone(),
-        };
-        let Some(folder) = folder.or_else(|| self.model.working_folder()) else {
-            return;
-        };
-        let root = self.model.working_folder();
-        // Off this thread: the folder may be on a slow disk.
-        let found = cx.background_spawn(async move {
-            let path = resolve(&written, &folder)?;
-            let changed = root.and_then(|root| {
-                let inside = path.strip_prefix(root).ok()?;
-                // As git writes it.
-                Some(inside.to_string_lossy().replace('\\', "/"))
-            });
-            let runs = terminal::runs(&path);
-            Some((path, changed, runs))
-        });
-        cx.spawn(async move |this, cx| {
-            let Some((path, changed, runs)) = found.await else {
-                return;
-            };
-            let _ = this.update(cx, |this, cx| {
-                let listed = changed.is_some_and(|changed| this.model.changes().lists(&changed));
-                if listed {
-                    this.model.show_right_tab(RightTab::Changes);
-                    cx.notify();
-                } else if runs {
-                    cx.reveal_path(&path);
-                } else {
-                    cx.open_with_system(&path);
+    /// Open what a link in `terminal`, or in the agent's commands, names. A
+    /// file is the daemon's to find first ([`Self::show_file`]).
+    fn open_target(
+        &mut self,
+        target: &Target,
+        terminal: Option<TerminalId>,
+        cx: &mut Context<Self>,
+    ) {
+        match target {
+            Target::Url(url) => cx.open_url(url),
+            Target::File(written) => {
+                if let Some(thread_id) = self.model.selected_thread() {
+                    let request = TerminalRequest::Locate {
+                        thread_id,
+                        terminal_id: terminal,
+                        written: written.clone(),
+                    };
+                    cx.emit(WorkspaceEvent::Terminal(request));
                 }
-            });
-        })
-        .detach();
+            }
+        }
+    }
+
+    /// Show `file`: one that `thread_id` changed in the Changes tab, any
+    /// other with its own app, or where it is if that could run it.
+    fn show_file(&mut self, thread_id: ThreadId, file: &WireLocatedFile, cx: &mut Context<Self>) {
+        let changes = self.model.changes();
+        let changed = changes.thread_id() == Some(thread_id)
+            && file
+                .in_folder
+                .as_ref()
+                .is_some_and(|path| changes.lists(path));
+        let path = Path::new(&file.path);
+        if changed {
+            self.model.show_right_tab(RightTab::Changes);
+        } else if file.shows {
+            cx.open_with_system(path);
+        } else {
+            cx.reveal_path(path);
+        }
     }
 
     // Drawing.
@@ -632,7 +670,7 @@ impl WorkspaceView {
                 Tag::new(selector::TERMINAL_TOGGLE, Role::Button, TOGGLE_LABEL),
                 Icon::empty().path(super::TERMINAL_ICON),
             )
-            .badge(terminals.badge(&terminal::preferences(cx)))
+            .badge(terminals.badge(thread_id, &terminal::preferences(cx)))
             .tooltip_with_action(TOGGLE_LABEL, &ToggleTerminal, super::KEY_CONTEXT)
             .toggle_state(terminals.is_open(thread_id))
             .on_click(cx.listener(|this, _, window, cx| {
@@ -1152,9 +1190,10 @@ impl WorkspaceView {
                 TerminalEvent::Quote(_) | TerminalEvent::Fix(_) => {
                     this.send_excerpt(event, window, cx);
                 }
-                TerminalEvent::Input(_) | TerminalEvent::Resized(_) | TerminalEvent::Focused => {
-                    cx.notify()
-                }
+                TerminalEvent::Input(_)
+                | TerminalEvent::Clear
+                | TerminalEvent::Resized(_)
+                | TerminalEvent::Focused => cx.notify(),
             });
             self.terminal_views.agent = Some((view, events));
             self.show_agent_commands(None, cx);

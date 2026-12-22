@@ -18,6 +18,7 @@ use oneiric_pty::{
 const PATIENCE: Duration = Duration::from_secs(60);
 
 struct Terminal {
+    kind: ShellKind,
     pty: Pty,
     screen: Screen,
     events: mpsc::Receiver<PtyEvent>,
@@ -44,6 +45,7 @@ impl Terminal {
         })
         .unwrap();
         Self {
+            kind: ShellKind::of(program),
             pty,
             screen: Screen::new(size, 1000),
             events,
@@ -88,6 +90,10 @@ impl Terminal {
     fn run(&mut self, command: &str) -> Block {
         self.until("a prompt", Self::at_a_prompt);
         let id = self.screen.blocks().last().unwrap().id;
+        // As the daemon does for a shell that does not say it.
+        if !self.kind.says_when_it_starts() {
+            self.screen.entered();
+        }
         self.pty.write(format!("{command}\r"));
         self.until(command, |terminal| {
             terminal.at_a_prompt() && terminal.screen.blocks().last().unwrap().id > id
@@ -97,7 +103,12 @@ impl Terminal {
     }
 }
 
-/// The shells of this machine that mark their commands.
+fn cmd() -> Option<PathBuf> {
+    let windows = std::env::var("SystemRoot").ok()?;
+    Some(Path::new(&windows).join("System32/cmd.exe")).filter(|cmd| cmd.exists())
+}
+
+/// The shells of this machine that mark their commands and how they went.
 fn shells() -> Vec<PathBuf> {
     let mut found = Vec::new();
     if cfg!(windows) {
@@ -167,10 +178,11 @@ fn a_shells_commands_are_told_apart_with_how_they_went() {
 #[test]
 fn a_command_ends_with_its_own_exit_code() {
     let folder = tempfile::tempdir().unwrap();
-    for program in shells() {
+    for program in shells().into_iter().chain(cmd()) {
         let kind = ShellKind::of(&program);
         let command = match kind {
             ShellKind::PowerShell => "echo out; cmd /c exit 7",
+            ShellKind::Cmd => "echo out& exit 7",
             _ => "echo out; exit 7",
         };
         let mut terminal = Terminal::start(&program, kind.running(command), folder.path());
@@ -182,6 +194,105 @@ fn a_command_ends_with_its_own_exit_code() {
         terminal.until("the end", |terminal| terminal.exited.is_some());
         assert_eq!(terminal.exited, Some(Some(0)), "{program:?}");
     }
+}
+
+/// What a shell runs reaches it as it was written: quotes, and the signs
+/// each reads.
+#[test]
+fn a_commands_quotes_reach_its_shell() {
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::create_dir(folder.path().join("a b")).unwrap();
+    std::fs::write(folder.path().join("a b").join("inside.txt"), "").unwrap();
+    for program in shells().into_iter().chain(cmd()) {
+        let kind = ShellKind::of(&program);
+        let (command, printed) = match kind {
+            ShellKind::Cmd => (
+                "dir /b \"a b\" | findstr in && echo \"c  d\" ^& (%OS%)",
+                "\"c  d\" & (Windows_NT)",
+            ),
+            ShellKind::PowerShell => ("(dir \"a b\").Name; echo \"c  d\"", "c  d"),
+            _ => ("ls \"a b\" && echo \"c  d\"", "c  d"),
+        };
+        let mut terminal = Terminal::start(&program, kind.running(command), folder.path());
+        terminal.until("the end", |terminal| terminal.exited.is_some());
+        let drawn = &terminal.drawn;
+        assert_eq!(terminal.exited, Some(Some(0)), "{program:?}: {drawn:?}");
+        assert!(drawn.contains("inside.txt"), "{program:?}: {drawn:?}");
+        assert!(drawn.contains(printed), "{program:?}: {drawn:?}");
+    }
+}
+
+/// A command of several lines typed at a prompt waits there whole; Enter
+/// then runs it as one.
+#[test]
+fn several_lines_are_typed_and_not_run() {
+    let scripts = tempfile::tempdir().unwrap();
+    shell::write_scripts(scripts.path()).unwrap();
+    for program in shells() {
+        let kind = ShellKind::of(&program);
+        let start = kind.interactive(&[], scripts.path());
+        let mut terminal = Terminal::start(&program, start, scripts.path());
+        terminal.until("a prompt", Terminal::at_a_prompt);
+        let pastes = terminal.screen.takes_pastes();
+        let quoted = |start: &str, end: &str| match kind {
+            ShellKind::PowerShell => format!("echo ('{start}' + '{end}')"),
+            _ => format!("echo {start}''{end}"),
+        };
+        let lines = [
+            quoted("fir", "st"),
+            quoted("sec", "ond"),
+            quoted("thi", "rd"),
+        ];
+        terminal.pty.write(kind.typing(&lines.join("\n"), pastes));
+        terminal.until("what was typed", |terminal| terminal.drawn.contains("thi"));
+        // Long enough for a line that was run to show what it printed.
+        std::thread::sleep(Duration::from_secs(1));
+        while let Ok(PtyEvent::Output(bytes)) = terminal.events.try_recv() {
+            let fed = terminal.screen.feed(&bytes);
+            terminal.drawn.push_str(&fed.text);
+        }
+        assert!(terminal.at_a_prompt(), "{program:?}: {:?}", terminal.drawn);
+        assert!(!terminal.drawn.contains("first"), "{program:?}");
+        terminal.pty.write("\r");
+        terminal.until("the last line's output", |terminal| {
+            terminal.drawn.contains("third")
+        });
+        let at = |text: &str| terminal.drawn.find(text).unwrap();
+        assert!(at("first") < at("second") && at("second") < at("third"));
+    }
+}
+
+/// The history may leave a command out; it is still told by its own name.
+#[test]
+fn a_command_the_history_leaves_out_has_its_name() {
+    let scripts = tempfile::tempdir().unwrap();
+    shell::write_scripts(scripts.path()).unwrap();
+    for program in shells() {
+        if ShellKind::of(&program) != ShellKind::Bash {
+            continue;
+        }
+        let start = ShellKind::Bash.interactive(&[], scripts.path());
+        let mut terminal = Terminal::start(&program, start, scripts.path());
+        terminal.run("HISTCONTROL=ignoreboth");
+        for command in ["echo first", " echo second", "echo first", "echo first"] {
+            let ran = terminal.run(command);
+            assert_eq!(ran.command.as_deref(), Some(command.trim()));
+        }
+    }
+}
+
+/// cmd says only that it waits: what runs is known by what was entered.
+#[test]
+fn cmds_commands_are_known_by_what_was_typed() {
+    let Some(program) = cmd() else {
+        return;
+    };
+    let folder = tempfile::tempdir().unwrap();
+    let start = ShellKind::Cmd.interactive(&[], folder.path());
+    let mut terminal = Terminal::start(&program, start, folder.path());
+    let ran = terminal.run("echo out");
+    assert_eq!(ran.command.as_deref(), Some("echo out"));
+    assert_eq!(ran.state, BlockState::Finished { exit_code: None });
 }
 
 /// Closing a terminal ends what its shell started, not only the shell: the

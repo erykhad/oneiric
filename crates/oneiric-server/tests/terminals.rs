@@ -15,7 +15,7 @@ use std::time::Duration;
 use oneiric_client::{Client, Incoming, Reply, Resume};
 use oneiric_protocol::terminal::{
     TerminalId, WireBlock, WireBlockState, WireOpenTerminal, WireScript, WireTerminal,
-    WireTerminalKind, WireTerminalState,
+    WireTerminalCount, WireTerminalKind, WireTerminalState,
 };
 use oneiric_protocol::{ProjectId, ServerMessage, ThreadId, WireCommand};
 use oneiric_server::test_support::TestDaemon;
@@ -33,6 +33,7 @@ struct Viewer {
     drawn: HashMap<TerminalId, String>,
     blocks: HashMap<TerminalId, Vec<WireBlock>>,
     scripts: Option<(Vec<WireScript>, Option<String>)>,
+    counts: Vec<WireTerminalCount>,
 }
 
 impl Viewer {
@@ -46,6 +47,7 @@ impl Viewer {
             drawn: HashMap::new(),
             blocks: HashMap::new(),
             scripts: None,
+            counts: Vec::new(),
         }
     }
 
@@ -81,6 +83,7 @@ impl Viewer {
             Incoming::Message(ServerMessage::Scripts {
                 scripts, problem, ..
             }) => self.scripts = Some((scripts, problem)),
+            Incoming::Message(ServerMessage::TerminalCounts { counts }) => self.counts = counts,
             Incoming::Message(_) => {}
         }
         None
@@ -536,6 +539,167 @@ async fn a_terminal_thread_runs_its_command_in_its_shell() {
         text: "hi".into(),
     };
     assert!(matches!(viewer.send(message).await, Reply::Rejected(_)));
+}
+
+/// A command of several lines waits at the prompt, none of it run.
+#[tokio::test]
+async fn several_lines_are_typed_for_the_user_to_run() {
+    let daemon = daemon().await;
+    let root = tempfile::tempdir().unwrap();
+    let mut viewer = Viewer::connect(&daemon).await;
+    viewer.project(root.path()).await;
+    let thread = viewer.thread().await;
+    viewer.watch(thread).await;
+    let made = |name: &str| root.path().join(name).exists();
+    let typed = WireOpenTerminal::Shell {
+        typed: Some("mkdir first\nmkdir second".into()),
+    };
+    let id = viewer.opened(thread, typed).await;
+    let shown = |viewer: &Viewer, text: &str| {
+        let drawn = viewer.drawn.get(&id);
+        drawn.is_some_and(|drawn| drawn.contains(text))
+    };
+    viewer
+        .until("the last line", |viewer| shown(viewer, "second"))
+        .await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(!made("first") && !made("second"));
+    viewer.client.terminal_input(id, "\r".into()).await.unwrap();
+    viewer
+        .until("both to run", |viewer| {
+            let ran = viewer.blocks[&id]
+                .iter()
+                .any(|block| block.state == WireBlockState::Finished { exit_code: Some(0) });
+            ran && made("first") && made("second")
+        })
+        .await;
+}
+
+/// What was cleared stays cleared, for whoever looks next too; so does what
+/// is counted for a client that follows no thread.
+#[tokio::test]
+async fn a_cleared_terminal_shows_nothing_of_before() {
+    let daemon = daemon().await;
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("notes.md"), "").unwrap();
+    let mut viewer = Viewer::connect(&daemon).await;
+    viewer.project(root.path()).await;
+    let thread = viewer.thread().await;
+    viewer.watch(thread).await;
+    let id = viewer.opened(thread, SHELL).await;
+    let many = if cfg!(windows) {
+        "1..60 | % { \"old-$_\" }"
+    } else {
+        "for i in {1..60}; do echo old-$i; done"
+    };
+    viewer.run(id, many).await;
+    viewer
+        .until("a prompt", |viewer| viewer.at_a_prompt(id))
+        .await;
+    viewer.client.clear_terminal(id).await.unwrap();
+    // The shell draws its prompt again.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    viewer.run(id, "echo new").await;
+    let mut late = Viewer::connect(&daemon).await;
+    late.until("the count", |late| {
+        late.counts
+            == [WireTerminalCount {
+                thread_id: thread,
+                count: 1,
+            }]
+    })
+    .await;
+    late.watch(thread).await;
+    late.until("the screen", |late| late.drawn.contains_key(&id))
+        .await;
+    let drawn = &late.drawn[&id];
+    assert!(
+        drawn.contains("new") && !drawn.contains("old-"),
+        "{drawn:?}"
+    );
+
+    // A file its text names is found where the shell is.
+    viewer
+        .client
+        .locate_file(thread, Some(id), "notes.md".into(), ())
+        .await
+        .unwrap();
+    let Reply::FileLocated(Some(file)) = viewer.reply().await else {
+        panic!("expected the file");
+    };
+    assert!(file.shows && file.in_folder.as_deref() == Some("notes.md"));
+    viewer
+        .client
+        .locate_file(thread, None, "none.md".into(), ())
+        .await
+        .unwrap();
+    assert_eq!(viewer.reply().await, Reply::FileLocated(None));
+
+    viewer.client.close_terminal(id).await.unwrap();
+    late.until("no count", |late| late.counts.is_empty()).await;
+}
+
+/// A shell that cannot start after a restart takes nothing with it: what
+/// was there still shows, says why, and runs again once that is put right.
+/// A command of the agent's runs again in the agent's shell.
+#[tokio::test]
+async fn a_terminal_outlives_a_shell_that_does_not_start() {
+    let mut daemon = daemon().await;
+    let root = tempfile::tempdir().unwrap();
+    let mut viewer = Viewer::connect(&daemon).await;
+    viewer.project(root.path()).await;
+    let thread = viewer.thread().await;
+    viewer.watch(thread).await;
+    let shell = viewer.opened(thread, SHELL).await;
+    viewer.run(shell, "echo before").await;
+    // Only bash runs this.
+    let command = "[[ -n $BASH_VERSION ]] && echo in-bash".to_owned();
+    let agents = viewer
+        .opened(thread, WireOpenTerminal::AgentCommand { command })
+        .await;
+    let went_well = |viewer: &Viewer| {
+        let done = WireTerminalState::Exited { exit_code: Some(0) };
+        viewer.terminal(agents).is_some_and(|row| row.state == done)
+            && viewer.drawn[&agents].contains("in-bash")
+    };
+    viewer.until("the agent's command", went_well).await;
+    settings(
+        &daemon,
+        serde_json::json!({ "shell": "oneiric-no-such-shell" }),
+    )
+    .await;
+    daemon.restart().await;
+
+    let mut viewer = Viewer::connect(&daemon).await;
+    viewer.watch(thread).await;
+    let says = |viewer: &Viewer, text: &str| {
+        let drawn = viewer.drawn.get(&shell);
+        drawn.is_some_and(|drawn| drawn.contains(text))
+    };
+    viewer
+        .until("why", |viewer| says(viewer, "oneiric-no-such-shell"))
+        .await;
+    assert!(says(&viewer, "before"));
+    let ended = WireTerminalState::Exited { exit_code: None };
+    assert_eq!(viewer.terminal(shell).unwrap().state, ended);
+
+    viewer
+        .until("the agent's screen", |viewer| {
+            viewer.drawn.contains_key(&agents)
+        })
+        .await;
+    viewer.drawn.insert(agents, String::new());
+    viewer.client.restart_terminal(agents).await.unwrap();
+    viewer.until("the agent's command again", went_well).await;
+
+    let (program, arguments) = self::shell();
+    settings(
+        &daemon,
+        serde_json::json!({ "shell": program, "arguments": arguments }),
+    )
+    .await;
+    viewer.client.restart_terminal(shell).await.unwrap();
+    viewer.run(shell, "echo after").await;
 }
 
 #[tokio::test]

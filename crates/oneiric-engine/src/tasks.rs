@@ -392,6 +392,7 @@ mod tests {
                 kind: ToolKind::Search,
                 target: "**/*".into(),
                 change: None,
+                started_at: None,
             }),
         )
     }

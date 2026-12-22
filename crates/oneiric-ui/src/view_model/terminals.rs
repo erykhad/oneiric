@@ -15,10 +15,12 @@ use std::collections::HashMap;
 
 use oneiric_protocol::ThreadId;
 use oneiric_protocol::terminal::{
-    PROMPT_LINK, TerminalId, WireBlock, WireBlockState, WireOpenTerminal, WireScript, WireTerminal,
-    WireTerminalKind, WireTerminalState,
+    PROMPT_LINK, TerminalId, WireBlock, WireBlockState, WireLocatedFile, WireOpenTerminal,
+    WireScript, WireTerminal, WireTerminalCount, WireTerminalKind, WireTerminalState,
 };
-use oneiric_protocol::transcript::{WireEntry, WireToolKind, WireToolStatus, WireTurn};
+use oneiric_protocol::transcript::{
+    WireEntry, WireToolCall, WireToolKind, WireToolStatus, WireTurn,
+};
 
 use super::Tone;
 use super::terminal_preferences::TerminalPreferences;
@@ -45,6 +47,14 @@ pub enum TerminalRequest {
         columns: u16,
         lines: u16,
     },
+    /// Forget its scrollback, and clear its screen.
+    Clear(TerminalId),
+    /// Find the file its text names, or that of a command the agent ran.
+    Locate {
+        thread_id: ThreadId,
+        terminal_id: Option<TerminalId>,
+        written: String,
+    },
     /// Run what an ended one ran again.
     Restart(TerminalId),
     Close(TerminalId),
@@ -59,6 +69,8 @@ pub enum TerminalReply {
     Opened(TerminalId),
     /// The scripts' file, to open for the user.
     ScriptsFile(String),
+    /// The file a terminal's text names, to show the user, if there is one.
+    Located(Option<WireLocatedFile>),
 }
 
 /// A tab of the panel.
@@ -121,11 +133,16 @@ pub struct ScriptRow {
 /// A command the thread's agent ran.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentCommand {
+    /// The agent's id for the call.
+    pub id: String,
     pub command: String,
     pub output: String,
     pub state: WireBlockState,
-    /// When its turn started.
+    /// When it started, or its turn for one from before that was kept.
     pub started_at_ms: u64,
+    /// How the call stood when this was read of it: its status, and how
+    /// much it had printed.
+    read: (Option<WireToolStatus>, usize),
 }
 
 /// The line over the agent's commands (board 2), for the one selected.
@@ -252,6 +269,8 @@ pub struct TerminalsModel {
     problem: Option<String>,
     /// The followed thread's agent's commands, oldest first.
     agent: Vec<AgentCommand>,
+    /// How many terminals each thread has, whether or not it is followed.
+    counts: HashMap<ThreadId, u32>,
     /// A terminal to open as soon as the list says there is none.
     open_first: bool,
     /// One that opened and is to be shown once it is listed, which tells
@@ -286,6 +305,13 @@ impl TerminalsModel {
     /// back.
     pub fn disconnected(&mut self) {
         self.terminals = None;
+        self.counts.clear();
+    }
+
+    /// Threads have these many terminals, and every other none.
+    pub fn count(&mut self, counts: Vec<WireTerminalCount>) {
+        let counts = counts.into_iter().map(|row| (row.thread_id, row.count));
+        self.counts = counts.collect();
     }
 
     pub fn followed(&self) -> Option<ThreadId> {
@@ -398,10 +424,17 @@ impl TerminalsModel {
     /// The followed thread's turns changed: list the commands its agent
     /// ran. Whether that changed anything.
     pub fn agent_ran(&mut self, turns: &[WireTurn]) -> bool {
-        let agent = agent_commands(turns);
-        let changed = agent != self.agent;
-        self.agent = agent;
-        changed
+        // Asked for with every word the agent says, so what it printed is
+        // only copied when some of it is new.
+        let same = commands_in(turns).count() == self.agent.len()
+            && commands_in(turns)
+                .zip(&self.agent)
+                .all(|((_, call), known)| call.id == known.id && read_of(call) == known.read);
+        if same {
+            return false;
+        }
+        self.agent = commands_in(turns).map(agent_command).collect();
+        true
     }
 
     // Terminals.
@@ -441,9 +474,9 @@ impl TerminalsModel {
             .collect()
     }
 
-    /// How many terminals run, for the button's badge.
-    pub fn badge(&self, preferences: &TerminalPreferences) -> Option<String> {
-        let count = self.panel_terminals().count();
+    /// How many terminals `thread_id` has, for the button's badge.
+    pub fn badge(&self, thread_id: ThreadId, preferences: &TerminalPreferences) -> Option<String> {
+        let count = self.counts.get(&thread_id).copied().unwrap_or(0);
         (preferences.count_badge && count > 0).then(|| count.to_string())
     }
 
@@ -660,6 +693,12 @@ impl TerminalsModel {
         &self.agent
     }
 
+    /// The number the agent's emulator has for the command of call `id`.
+    pub fn agent_block(&self, id: &str) -> Option<u64> {
+        let at = self.agent.iter().position(|command| command.id == id)?;
+        u64::try_from(at + 1).ok()
+    }
+
     /// The command that the agent's emulator numbers `block`.
     pub fn agent_command(&self, block: u64) -> Option<&AgentCommand> {
         self.agent.get(usize::try_from(block.checked_sub(1)?).ok()?)
@@ -687,15 +726,17 @@ impl TerminalsModel {
     /// after a prompt of its own, marked as a shell's prompts are, so they
     /// can be told apart and selected.
     pub fn agent_screen(&self) -> (String, Vec<WireBlock>) {
-        let mut text = String::new();
+        // Nothing is typed here, so there is no cursor.
+        let mut text = "\x1b[?25l".to_owned();
         let mut blocks = Vec::new();
         for (id, command) in (1..).zip(&self.agent) {
-            let typed = command.command.replace('\n', "\r\n");
+            let typed = drawable(&command.command, false).replace('\n', "\r\n");
             text.push_str(&format!(
                 "\x1b]8;id=prompt-{id};{PROMPT_LINK}{id}\x1b\\\x1b[35mclaude \x1b[90m❯\x1b[0m \
                  \x1b]8;;\x1b\\\x1b[97m{typed}\x1b[0m\r\n"
             ));
-            let output = command.output.trim_end();
+            let output = drawable(&command.output, true);
+            let output = output.trim_end();
             if !output.is_empty() {
                 text.push_str(&output.replace("\r\n", "\n").replace('\n', "\r\n"));
                 text.push_str("\x1b[0m\r\n");
@@ -706,8 +747,6 @@ impl TerminalsModel {
                 state: command.state,
             });
         }
-        // Nothing is typed here.
-        text.push_str("\x1b[?25l");
         (text, blocks)
     }
 
@@ -823,47 +862,109 @@ fn ending(state: WireTerminalState) -> Option<(String, Tone)> {
     }
 }
 
-/// The commands the agent ran in `turns`, oldest first. One the user did
-/// not allow never ran.
-fn agent_commands(turns: &[WireTurn]) -> Vec<AgentCommand> {
-    turns
-        .iter()
-        .flat_map(|turn| {
-            turn.entries.iter().filter_map(|entry| {
-                let WireEntry::Tool(call) = entry else {
-                    return None;
-                };
-                if call.tool_kind != WireToolKind::Command
-                    || call.status == Some(WireToolStatus::Denied)
-                {
-                    return None;
-                }
-                let output = call.output.clone().unwrap_or_default();
-                let (said, rest) = exit_code_in(&output);
-                let state = match call.status {
-                    None => WireBlockState::Running,
-                    Some(WireToolStatus::Succeeded) => {
-                        WireBlockState::Finished { exit_code: Some(0) }
-                    }
-                    Some(WireToolStatus::Failed) => WireBlockState::Finished {
-                        exit_code: said.or(Some(1)),
-                    },
-                    Some(WireToolStatus::Stopped | WireToolStatus::Denied) => {
-                        WireBlockState::Finished { exit_code: None }
-                    }
-                };
-                Some(AgentCommand {
-                    command: call.target.clone(),
-                    output: match call.status {
-                        Some(WireToolStatus::Failed) => rest.to_owned(),
-                        _ => output,
-                    },
-                    state,
-                    started_at_ms: turn.header.started_at_ms,
-                })
-            })
+/// The calls that ran a command in `turns`, oldest first, each with when
+/// its turn started. One the user did not allow never ran.
+fn commands_in(turns: &[WireTurn]) -> impl Iterator<Item = (u64, &WireToolCall)> {
+    turns.iter().flat_map(|turn| {
+        turn.entries.iter().filter_map(|entry| match entry {
+            WireEntry::Tool(call)
+                if call.tool_kind == WireToolKind::Command
+                    && call.status != Some(WireToolStatus::Denied) =>
+            {
+                Some((turn.header.started_at_ms, call))
+            }
+            _ => None,
         })
-        .collect()
+    })
+}
+
+fn read_of(call: &WireToolCall) -> (Option<WireToolStatus>, usize) {
+    (call.status, call.output.as_ref().map_or(0, String::len))
+}
+
+fn agent_command((turn_started_at_ms, call): (u64, &WireToolCall)) -> AgentCommand {
+    let output = call.output.clone().unwrap_or_default();
+    let (said, rest) = exit_code_in(&output);
+    let state = match call.status {
+        None => WireBlockState::Running,
+        Some(WireToolStatus::Succeeded) => WireBlockState::Finished { exit_code: Some(0) },
+        Some(WireToolStatus::Failed) => WireBlockState::Finished {
+            exit_code: said.or(Some(1)),
+        },
+        Some(WireToolStatus::Stopped | WireToolStatus::Denied) => {
+            WireBlockState::Finished { exit_code: None }
+        }
+    };
+    AgentCommand {
+        id: call.id.clone(),
+        command: call.target.clone(),
+        output: match call.status {
+            Some(WireToolStatus::Failed) => rest.to_owned(),
+            _ => output,
+        },
+        state,
+        started_at_ms: call.started_at_ms.unwrap_or(turn_started_at_ms),
+        read: read_of(call),
+    }
+}
+
+/// `text` without what would do anything to a terminal but write on it, or
+/// colour what is written (if `colours`): it was not printed on one, and
+/// others share the screen it is drawn on.
+fn drawable(text: &str, colours: bool) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(|c: char| c.is_control() && !matches!(c, '\n' | '\r' | '\t')) {
+        out.push_str(&rest[..at]);
+        let sequence = &rest[at..];
+        let length = sequence_length(sequence);
+        let (sequence, after) = sequence.split_at(length);
+        let is_colour = sequence
+            .strip_prefix("\x1b[")
+            .and_then(|rest| rest.strip_suffix('m'))
+            .is_some_and(|numbers| {
+                numbers
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || matches!(c, ';' | ':'))
+            });
+        if colours && is_colour {
+            out.push_str(sequence);
+        }
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+/// How much of `text`, which starts with a control character, is the
+/// sequence it starts. One that never ends takes no more than its line.
+fn sequence_length(text: &str) -> usize {
+    let mut chars = text.char_indices();
+    let first = chars.next().map_or(0, |(_, c)| c.len_utf8());
+    if !text.starts_with('\x1b') {
+        return first;
+    }
+    let line = text.find('\n').unwrap_or(text.len());
+    let ends = |is_end: fn(char) -> bool| {
+        text[..line]
+            .char_indices()
+            .skip(2)
+            .find(|(_, c)| is_end(*c))
+            .map_or(line, |(at, c)| at + c.len_utf8())
+    };
+    match chars.next() {
+        Some((_, '[')) => ends(|c| ('\x40'..='\x7e').contains(&c)),
+        // To its bell, or the `ESC` of the `ESC \\` that ends it.
+        Some((_, ']' | 'P' | 'X' | '^' | '_')) => {
+            let end = ends(|c| matches!(c, '\x07' | '\x1b'));
+            let closed = text[..end].ends_with('\x1b') && text[end..].starts_with('\\');
+            end + usize::from(closed)
+        }
+        // A character set, and the like.
+        Some((_, '(' | ')' | '*' | '+' | '#' | '%' | ' ')) => ends(|c| !matches!(c, ' '..='/')),
+        Some((at, c)) if !c.is_control() => at + c.len_utf8(),
+        _ => first,
+    }
 }
 
 /// The exit code Claude puts before what a failed command printed ("Exit
@@ -951,6 +1052,7 @@ mod tests {
             status,
             output: Some(output.into()),
             background: false,
+            started_at_ms: None,
         })
     }
 
@@ -1137,6 +1239,16 @@ mod tests {
         assert_eq!(lint.state, WireBlockState::Finished { exit_code: Some(2) });
         let header = model.agent_header(2, |ms| format!("<{ms}>")).unwrap();
         assert_eq!(header.text, "Run by Claude at <60000> · read-only");
+        // At its own time, where that was kept.
+        let mut timed = turns.clone();
+        if let WireEntry::Tool(call) = &mut timed[0].entries[2] {
+            call.started_at_ms = Some(65_000);
+            call.id = "again".into();
+        }
+        assert!(model.agent_ran(&timed));
+        let header = model.agent_header(2, |ms| format!("<{ms}>")).unwrap();
+        assert_eq!(header.text, "Run by Claude at <65000> · read-only");
+        assert_eq!(model.agent_block("again"), Some(2));
         assert_eq!(header.ended, Some(("exit 2".into(), Tone::Error)));
         let (text, blocks) = model.agent_screen();
         assert_eq!(blocks.len(), 2);
@@ -1146,6 +1258,45 @@ mod tests {
             ..preferences()
         };
         assert_eq!(model.tabs(&hidden).len(), 1);
+    }
+
+    #[test]
+    fn what_the_agent_printed_only_writes_and_colours() {
+        for (text, drawn) in [
+            (
+                "a\x1b[1;31mred\x1b[0m\r\n\tb",
+                "a\x1b[1;31mred\x1b[0m\r\n\tb",
+            ),
+            // A reset, the alternate screen, a cursor that moves.
+            ("a\x1bcb\x1b[?1049hc\x1b[2Jd\x1b[?25me\x1b(0f", "abcdef"),
+            // A title, a link, and one that never ends.
+            ("a\x1b]0;t\x07b\x1b]8;;http://x\x1b\\c\x1b\\", "abc"),
+            ("a\x1b]0;never\nb", "a\nb"),
+            ("a\x1b[12", "a"),
+            ("a\x07\u{9b}2J\x1b", "a2J"),
+        ] {
+            assert_eq!(drawable(text, true), drawn, "{text:?}");
+        }
+        assert_eq!(drawable("a\x1b[1mb", false), "ab");
+    }
+
+    /// The button says how many there are though the panel is closed.
+    #[test]
+    fn a_threads_terminals_are_counted_when_nobody_looks() {
+        let shown = TerminalPreferences {
+            count_badge: true,
+            ..preferences()
+        };
+        let mut model = TerminalsModel::default();
+        assert_eq!(model.badge(THREAD, &shown), None);
+        model.count(vec![WireTerminalCount {
+            thread_id: THREAD,
+            count: 2,
+        }]);
+        assert_eq!(model.badge(THREAD, &shown).as_deref(), Some("2"));
+        assert_eq!(model.badge(THREAD, &preferences()), None);
+        model.disconnected();
+        assert_eq!(model.badge(THREAD, &shown), None);
     }
 
     #[test]

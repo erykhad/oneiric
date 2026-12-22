@@ -600,7 +600,12 @@ impl WorkspaceModel {
     /// The conversation changed: list the commands in it for the terminal
     /// panel. Whether that changed anything.
     pub fn sync_agent_commands(&mut self) -> bool {
-        self.terminals.agent_ran(self.transcript.turns())
+        // Only the panel shows them.
+        let shown = self
+            .selected_thread()
+            .is_some_and(|id| self.terminals.is_open(id));
+        let turns = if shown { self.transcript.turns() } else { &[] };
+        self.terminals.agent_ran(turns)
     }
 
     /// Whether thread `id` takes messages: its agent is no program in a

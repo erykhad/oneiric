@@ -121,6 +121,29 @@ pub enum WireBlockState {
     },
 }
 
+/// How many terminals a thread has open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WireTerminalCount {
+    pub thread_id: crate::ThreadId,
+    pub count: u32,
+}
+
+/// A file or folder a terminal's text names, found on the daemon's
+/// machine.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WireLocatedFile {
+    /// An absolute path.
+    pub path: String,
+    /// Where it is in the thread's folder, with `/`; left out for one
+    /// outside of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_folder: Option<String>,
+    /// Opening it with the system only shows it. Any other may be a program
+    /// or a script, which text a program printed must not start: show it in
+    /// its folder instead.
+    pub shows: bool,
+}
+
 /// What to open a terminal for.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "open", rename_all = "snake_case")]

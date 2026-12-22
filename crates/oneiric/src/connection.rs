@@ -33,7 +33,9 @@ use oneiric_protocol::git::{
 };
 use oneiric_protocol::providers::WireProviderStatus;
 use oneiric_protocol::settings::{SettingStatus, Settings};
-use oneiric_protocol::terminal::{TerminalId, WireBlock, WireScript, WireTerminal};
+use oneiric_protocol::terminal::{
+    TerminalId, WireBlock, WireScript, WireTerminal, WireTerminalCount,
+};
 use oneiric_protocol::transcript::{
     TranscriptChange, WireEntry, WireEntryAt, WireStreaming, WireTask, WireTurn,
 };
@@ -180,9 +182,13 @@ pub enum Update {
         terminal_id: TerminalId,
         columns: u16,
         lines: u16,
+        /// How many lines that scrolled away it keeps.
+        scrollback: usize,
         text: String,
         blocks: Vec<WireBlock>,
     },
+    /// How many terminals each thread has open, for those that have any.
+    TerminalCounts(Vec<WireTerminalCount>),
     /// What a terminal wrote since.
     TerminalOutput {
         terminal_id: TerminalId,
@@ -265,7 +271,9 @@ impl Submission {
             Submission::Setting(id, _) => Some(Origin::Setting(*id)),
             Submission::DraftCommitMessage(thread_id) => Some(Origin::Draft(*thread_id)),
             Submission::Terminal(
-                TerminalRequest::Open { thread_id, .. } | TerminalRequest::EditScripts(thread_id),
+                TerminalRequest::Open { thread_id, .. }
+                | TerminalRequest::Locate { thread_id, .. }
+                | TerminalRequest::EditScripts(thread_id),
             ) => Some(Origin::Terminal(*thread_id)),
             Submission::Terminal(_)
             | Submission::FollowTerminals(_)
@@ -313,6 +321,10 @@ impl Origin {
             (Origin::Terminal(thread_id), Reply::ScriptsFile(path)) => Update::TerminalReply {
                 thread_id,
                 reply: Ok(TerminalReply::ScriptsFile(path)),
+            },
+            (Origin::Terminal(thread_id), Reply::FileLocated(file)) => Update::TerminalReply {
+                thread_id,
+                reply: Ok(TerminalReply::Located(file)),
             },
             (origin, reply) => origin.outcome(outcome(reply)),
         }
@@ -648,15 +660,20 @@ async fn serve(
                         terminal_id,
                         cols,
                         rows,
+                        scrollback,
                         text,
                         blocks,
                     })) => Update::TerminalScreen {
                         terminal_id,
                         columns: cols,
                         lines: rows,
+                        scrollback: usize::try_from(scrollback).unwrap_or(usize::MAX),
                         text,
                         blocks,
                     },
+                    Ok(Incoming::Message(ServerMessage::TerminalCounts { counts })) => {
+                        Update::TerminalCounts(counts)
+                    }
                     Ok(Incoming::Message(ServerMessage::TerminalOutput {
                         terminal_id,
                         text,
@@ -805,6 +822,17 @@ async fn terminal(
             columns,
             lines,
         } => client.resize_terminal(terminal_id, (columns, lines)).await,
+        TerminalRequest::Clear(terminal_id) => client.clear_terminal(terminal_id).await,
+        TerminalRequest::Locate {
+            thread_id,
+            terminal_id,
+            written,
+        } => {
+            let origin = Origin::Terminal(thread_id);
+            client
+                .locate_file(thread_id, terminal_id, written, origin)
+                .await
+        }
         TerminalRequest::Restart(terminal_id) => client.restart_terminal(terminal_id).await,
         TerminalRequest::Close(terminal_id) => client.close_terminal(terminal_id).await,
         TerminalRequest::ReadScripts(thread_id) => client.read_scripts(thread_id).await,
@@ -840,7 +868,9 @@ fn outcome(reply: Reply) -> CommandOutcome {
         // ([`Origin::reply`]) before it gets here.
         Reply::CommitMessageDraft { .. } => CommandOutcome::Accepted,
         // Nor these but a terminal request, which reads them the same way.
-        Reply::TerminalOpened(_) | Reply::ScriptsFile(_) => CommandOutcome::Accepted,
+        Reply::TerminalOpened(_) | Reply::ScriptsFile(_) | Reply::FileLocated(_) => {
+            CommandOutcome::Accepted
+        }
     }
 }
 

@@ -1716,10 +1716,26 @@ mod tests {
                                 lines_removed: 1,
                                 lines_added: 2,
                             }),
+                            started_at: None,
                         }),
                     },
                 },
                 r#"{"type":"transcript_recorded","thread_id":3,"turn":1,"item":{"kind":"tool_call","id":"toolu_1","tool":"Edit","tool_kind":"edit","target":"src/lib.rs","change":{"removed":"a","added":"b\nc","lines_removed":1,"lines_added":2}}}"#,
+            ),
+            (
+                Event::TranscriptRecorded {
+                    thread_id: ThreadId::new(3),
+                    turn: 1,
+                    item: TranscriptItem::main(ItemKind::ToolCall(ToolCall {
+                        id: "toolu_2".into(),
+                        tool: "Bash".into(),
+                        kind: ToolKind::Command,
+                        target: "ls".into(),
+                        change: None,
+                        started_at: Some(Timestamp::from_millis(2_000)),
+                    })),
+                },
+                r#"{"type":"transcript_recorded","thread_id":3,"turn":1,"item":{"kind":"tool_call","id":"toolu_2","tool":"Bash","tool_kind":"command","target":"ls","started_at":2000}}"#,
             ),
             (
                 Event::TranscriptRecorded {
@@ -2036,7 +2052,7 @@ mod tests {
                 | Event::TurnEnded { .. } => {}
             }
         }
-        assert_eq!(pinned().len(), 71);
+        assert_eq!(pinned().len(), 72);
     }
 
     /// Every effect variant and exactly the JSON it is stored as, as

@@ -1,7 +1,6 @@
 //! Finding addresses and file paths in a terminal's text.
 
 use std::ops::Range;
-use std::path::{Path, PathBuf};
 
 /// What a link opens.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -10,8 +9,7 @@ pub enum Target {
     /// `mailto`, never one that could start anything else.
     Url(String),
     /// What may be a file: its path as written, without the line and
-    /// column that may follow it. Whether there is one is for the caller to
-    /// see ([`resolve`]).
+    /// column that may follow it. Whether there is one, the daemon says.
     File(String),
 }
 
@@ -133,85 +131,6 @@ fn without_position(path: &str) -> &str {
     path
 }
 
-/// The file `written` names in a terminal in `folder`, if there is one.
-/// Reads the disk, which is the daemon's while it serves this machine
-/// alone.
-pub fn resolve(written: &str, folder: &Path) -> Option<PathBuf> {
-    let written = match written.strip_prefix("~/") {
-        Some(rest) => home()?.join(rest),
-        None => PathBuf::from(written),
-    };
-    let path = folder.join(&written);
-    if path.exists() {
-        return Some(path);
-    }
-    // `a/` and `b/`, as git writes a change's two sides.
-    let in_a_change = written
-        .strip_prefix("a")
-        .or_else(|_| written.strip_prefix("b"))
-        .ok()?;
-    Some(folder.join(in_a_change)).filter(|path| path.is_file())
-}
-
-/// Whether opening `path` would run it rather than show it: a click on
-/// what some program printed must not.
-pub fn runs(path: &Path) -> bool {
-    if path.is_dir() {
-        // A Mac's programs are folders.
-        return path.extension().is_some_and(|extension| extension == "app");
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let executable = |meta: std::fs::Metadata| meta.permissions().mode() & 0o111 != 0;
-        if path.metadata().is_ok_and(executable) {
-            return true;
-        }
-    }
-    // Windows goes by the name: what it runs, and what runs something for
-    // it.
-    const RUN: [&str; 29] = [
-        "appref-ms",
-        "application",
-        "bat",
-        "chm",
-        "cmd",
-        "com",
-        "command",
-        "cpl",
-        "desktop",
-        "exe",
-        "hta",
-        "inf",
-        "jar",
-        "js",
-        "jse",
-        "lnk",
-        "msc",
-        "msi",
-        "msp",
-        "pif",
-        "ps1",
-        "py",
-        "reg",
-        "scr",
-        "url",
-        "vbe",
-        "vbs",
-        "wsf",
-        "wsh",
-    ];
-    path.extension().is_some_and(|extension| {
-        let extension = extension.to_string_lossy().to_lowercase();
-        RUN.contains(&extension.as_str())
-    })
-}
-
-fn home() -> Option<PathBuf> {
-    let name = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
-    std::env::var_os(name).map(PathBuf::from)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -272,23 +191,6 @@ mod tests {
     }
 
     #[test]
-    fn what_would_run_is_told_from_what_would_show() {
-        let dir = tempfile::tempdir().unwrap();
-        for (name, expected) in [
-            ("setup.EXE", true),
-            ("run.bat", true),
-            ("link.lnk", true),
-            ("main.rs", false),
-            ("page.html", false),
-        ] {
-            let path = dir.path().join(name);
-            std::fs::write(&path, "").unwrap();
-            assert_eq!(runs(&path), expected, "{name}");
-        }
-        assert!(!runs(dir.path()));
-    }
-
-    #[test]
     fn paths_are_told_from_words_and_from_the_line_they_name() {
         assert_eq!(
             at("  --> src/main.rs:12:3", "main"),
@@ -312,21 +214,5 @@ mod tests {
         ] {
             assert_eq!(at(line, word), None, "{line}");
         }
-    }
-
-    #[test]
-    fn a_path_is_a_file_that_is_there() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir(dir.path().join("src")).unwrap();
-        let file = dir.path().join("src").join("x.rs");
-        std::fs::write(&file, "").unwrap();
-        let found = |written: &str, folder: &Path| {
-            resolve(written, folder).map(|path| path.canonicalize().unwrap())
-        };
-        let there = Some(file.canonicalize().unwrap());
-        assert_eq!(found("src/x.rs", dir.path()), there);
-        assert_eq!(found("b/src/x.rs", dir.path()), there);
-        assert_eq!(found(file.to_str().unwrap(), Path::new("/")), there);
-        assert_eq!(found("src/y.rs", dir.path()), None);
     }
 }

@@ -1272,7 +1272,61 @@ expression: json_schema()
         "type": "object"
       },
       {
-        "description": "Run what an ended terminal ran again, in its place. Nothing\nreplies but its new screen.",
+        "description": "Forget a terminal's scrollback, and have its shell clear the screen\nif it waits for a command. Nothing replies but its output.",
+        "properties": {
+          "terminal_id": {
+            "$ref": "#/$defs/TerminalId"
+          },
+          "type": {
+            "const": "clear_terminal",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "terminal_id"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "Find the file or folder `written` names, as terminal `terminal_id`\nprinted it (or, without one, a command run in the thread's folder).\nThe reply is `file_located`, or `rejected` (no such thread, or it is\narchived).",
+        "properties": {
+          "request_id": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "terminal_id": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/TerminalId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "thread_id": {
+            "$ref": "#/$defs/ThreadId"
+          },
+          "type": {
+            "const": "locate_file",
+            "type": "string"
+          },
+          "written": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "request_id",
+          "thread_id",
+          "written"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "Run what an ended terminal ran again, in its place. Nothing\nreplies but its new screen, which says so if it did not start.",
         "properties": {
           "terminal_id": {
             "$ref": "#/$defs/TerminalId"
@@ -2831,6 +2885,31 @@ expression: json_schema()
         ],
         "type": "object"
       },
+      "WireLocatedFile": {
+        "description": "A file or folder a terminal's text names, found on the daemon's\nmachine.",
+        "properties": {
+          "in_folder": {
+            "description": "Where it is in the thread's folder, with `/`; left out for one\noutside of it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "path": {
+            "description": "An absolute path.",
+            "type": "string"
+          },
+          "shows": {
+            "description": "Opening it with the system only shows it. Any other may be a program\nor a script, which text a program printed must not start: show it in\nits folder instead.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "path",
+          "shows"
+        ],
+        "type": "object"
+      },
       "WireMachine": {
         "description": "The machine a daemon runs on and the user it runs as. Not an account:\nit names the daemon, for people.",
         "properties": {
@@ -3672,6 +3751,24 @@ expression: json_schema()
         ],
         "type": "object"
       },
+      "WireTerminalCount": {
+        "description": "How many terminals a thread has open.",
+        "properties": {
+          "count": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "thread_id": {
+            "$ref": "#/$defs/ThreadId"
+          }
+        },
+        "required": [
+          "thread_id",
+          "count"
+        ],
+        "type": "object"
+      },
       "WireTerminalKind": {
         "description": "What a terminal is for.",
         "oneOf": [
@@ -4026,6 +4123,15 @@ expression: json_schema()
             "description": "What it printed or returned, shortened by the daemon.",
             "type": [
               "string",
+              "null"
+            ]
+          },
+          "started_at_ms": {
+            "description": "When it started; left out for one from before that was kept.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
               "null"
             ]
           },
@@ -5333,7 +5439,7 @@ expression: json_schema()
         "type": "object"
       },
       {
-        "description": "What a terminal shows, scrollback included, as text to draw on an\nempty emulator of `cols` by `rows` cells, with every command it\nremembers: it replaces what the client drew for it.",
+        "description": "What a terminal shows, scrollback included, as text to draw on an\nempty emulator of `cols` by `rows` cells, with every command it\nremembers: it replaces what the client drew for it. It keeps\n`scrollback` lines that scrolled away, and so should the emulator.",
         "properties": {
           "blocks": {
             "items": {
@@ -5353,6 +5459,11 @@ expression: json_schema()
             "minimum": 0,
             "type": "integer"
           },
+          "scrollback": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
           "terminal_id": {
             "$ref": "#/$defs/TerminalId"
           },
@@ -5369,6 +5480,7 @@ expression: json_schema()
           "terminal_id",
           "cols",
           "rows",
+          "scrollback",
           "text"
         ],
         "type": "object"
@@ -5401,6 +5513,55 @@ expression: json_schema()
           "type",
           "terminal_id",
           "text"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "How many terminals each thread has open, for the threads that have\nany (a terminal thread's own is not counted): once connected, if\nthere are any, and whenever that changes. It replaces the last one.",
+        "properties": {
+          "counts": {
+            "items": {
+              "$ref": "#/$defs/WireTerminalCount"
+            },
+            "type": "array"
+          },
+          "type": {
+            "const": "terminal_counts",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "counts"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "The file a `locate_file` asked for; left out if there is none.",
+        "properties": {
+          "file": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WireLocatedFile"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "request_id": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": {
+            "const": "file_located",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "request_id"
         ],
         "type": "object"
       },

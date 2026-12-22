@@ -446,12 +446,16 @@ impl AppView {
                 terminal_id,
                 columns,
                 lines,
+                scrollback,
                 text,
                 blocks,
             } => self.workspace.update(cx, |view, cx| {
                 let size = GridSize { columns, lines };
-                view.terminal_screen(terminal_id, size, &text, blocks, cx);
+                view.terminal_screen(terminal_id, size, scrollback, &text, blocks, cx);
             }),
+            Update::TerminalCounts(counts) => self
+                .workspace
+                .update(cx, |view, cx| view.terminal_counts(counts, cx)),
             Update::TerminalOutput {
                 terminal_id,
                 text,
