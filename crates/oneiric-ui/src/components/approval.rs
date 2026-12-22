@@ -4,13 +4,15 @@
 
 use gpui::{
     AnyElement, App, ClickEvent, IntoElement, ParentElement, Pixels, RenderOnce, Role, Styled,
-    Window, div, prelude::FluentBuilder as _, px,
+    Window, div, prelude::*, px, svg,
 };
+use std::rc::Rc;
 
 use super::{ActionButton, Asker, ClickHandler};
 use crate::elements::{Accessible as _, Tag, selector};
 use crate::theme::{
-    ActiveColors as _, Color, ControlSize, HEADING_WEIGHT, Radius, StyledTypography as _, TextSize,
+    ActiveColors as _, Color, ControlSize, HEADING_WEIGHT, IconSize, Radius, StyledTypography as _,
+    TextSize,
 };
 use crate::view_model::asker::AskerLine;
 use crate::view_model::{AlwaysButton, ApprovalCard, Tone};
@@ -31,9 +33,18 @@ const INSET: Pixels = px(12.);
 const BUTTONS_INSET: Pixels = px(6.);
 /// Over the line that says which subagent asks.
 const ASKER_TOP: Pixels = px(8.);
-/// A title of a thread it asks to create, and under the last one.
-const TITLE_HEIGHT: Pixels = px(24.);
-const TITLES_BOTTOM: Pixels = px(8.);
+/// A line of a thread it asks to create, and under the last one; how tall
+/// they get before they scroll, and how far in a task is, under its title.
+const THREAD_HEIGHT: Pixels = px(26.);
+const THREADS_BOTTOM: Pixels = px(8.);
+const THREADS_MAX_HEIGHT: Pixels = px(320.);
+const TASK_INSET: Pixels = px(20.);
+const CHEVRON_RIGHT_ICON: &str = "icons/chevron-right.svg";
+const CHEVRON_DOWN_ICON: &str = "icons/chevron-down.svg";
+
+/// What a click on a thread's line does, given its place; `None` for the
+/// line that lists them all.
+type ThreadHandler = Rc<dyn Fn(Option<usize>, &mut Window, &mut App)>;
 
 /// One tool call waiting for the user: the tool and what it acts on, in
 /// monospace, with "Needs approval" in the warning tone; under a rule,
@@ -41,7 +52,7 @@ const TITLES_BOTTOM: Pixels = px(8.);
 /// allows it always when the agent offers that (its rule named, its
 /// tooltip saying what it does), and Allow. A subagent's says so over what
 /// it asks, which opens the subagent. One that asks to create threads says
-/// how many and lists their titles. While an answer is on its way, the
+/// how many and lists them, each opening to its task. While an answer is on its way, the
 /// buttons wait.
 #[derive(IntoElement)]
 pub struct Approval {
@@ -50,6 +61,7 @@ pub struct Approval {
     on_allow: Option<ClickHandler>,
     on_always: Option<ClickHandler>,
     on_deny: Option<ClickHandler>,
+    on_thread: Option<ThreadHandler>,
 }
 
 impl Approval {
@@ -60,7 +72,18 @@ impl Approval {
             on_allow: None,
             on_always: None,
             on_deny: None,
+            on_thread: None,
         }
+    }
+
+    /// What a click on a thread it asks to create does, given its place,
+    /// or (`None`) on the line that lists them all.
+    pub fn on_thread(
+        mut self,
+        handler: impl Fn(Option<usize>, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_thread = Some(Rc::new(handler));
+        self
     }
 
     /// What a click on the line that says who asks does.
@@ -148,22 +171,91 @@ impl RenderOnce for Approval {
         )
         .when(card.keys, |button| button.keys(ALLOW_KEY));
         let creates = !card.threads.is_empty();
-        let titles = creates.then(|| {
+        let threads = creates.then(|| {
+            let line = |place: Option<usize>, label: &str, content: Vec<AnyElement>| {
+                let handler = self.on_thread.clone();
+                let selector = selector::asked_thread(&card.request_id, place);
+                div()
+                    .id(selector.clone())
+                    .h(THREAD_HEIGHT)
+                    .flex_none()
+                    .px(INSET)
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(colors.ghost_element_hover))
+                    .when_some(handler, |line, handler| {
+                        line.on_click(move |_, window, cx| handler(place, window, cx))
+                    })
+                    .children(content)
+                    .tagged(Tag::new(selector, Role::Button, label))
+                    .into_any_element()
+            };
+            let mut lines: Vec<AnyElement> = Vec::new();
+            for (index, thread) in card.threads.iter().enumerate() {
+                let chevron = if thread.open {
+                    CHEVRON_DOWN_ICON
+                } else {
+                    CHEVRON_RIGHT_ICON
+                };
+                let chevron = svg()
+                    .flex_none()
+                    .path(chevron)
+                    .size(IconSize::XSmall.px())
+                    .text_color(colors.color(Color::Placeholder));
+                let title = div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .typography(TextSize::Ui, cx)
+                    .text_color(colors.color(Color::Secondary))
+                    .child(thread.title.clone());
+                let meta = thread.meta.clone().map(|meta| {
+                    div()
+                        .flex_none()
+                        .typography(TextSize::Meta, cx)
+                        .text_color(colors.color(Color::Placeholder))
+                        .child(meta)
+                        .into_any_element()
+                });
+                let content = [chevron.into_any_element(), title.into_any_element()]
+                    .into_iter()
+                    .chain(meta)
+                    .collect();
+                lines.push(line(Some(index), &thread.title, content));
+                if thread.open {
+                    lines.push(
+                        div()
+                            .flex_none()
+                            .pl(INSET + TASK_INSET)
+                            .pr(INSET)
+                            .pb_1()
+                            .typography(TextSize::Meta, cx)
+                            .text_color(colors.color(Color::Muted))
+                            .child(thread.task.clone())
+                            .into_any_element(),
+                    );
+                }
+            }
+            lines.extend(card.more.map(|more| {
+                let label = format!("Show {more} more");
+                let text = div()
+                    .pl(TASK_INSET)
+                    .typography(TextSize::Meta, cx)
+                    .text_color(colors.color(Color::Muted))
+                    .child(label.clone())
+                    .into_any_element();
+                line(None, &label, vec![text])
+            }));
             div()
-                .px(INSET)
-                .pb(TITLES_BOTTOM)
+                .id(format!("asked-threads-{}", card.request_id))
+                .max_h(THREADS_MAX_HEIGHT)
+                .overflow_y_scroll()
+                .pb(THREADS_BOTTOM)
                 .flex()
                 .flex_col()
-                .children(card.threads.iter().map(|title| {
-                    div().h(TITLE_HEIGHT).flex().items_center().child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .typography(TextSize::Ui, cx)
-                            .text_color(colors.color(Color::Secondary))
-                            .child(title.clone()),
-                    )
-                }))
+                .children(lines)
         });
         let ask = div()
             .h(ASK_HEIGHT)
@@ -224,7 +316,16 @@ impl RenderOnce for Approval {
             .children(always)
             .child(allow);
         let label = match &card.asker {
-            None if creates => format!("Claude wants to: {}", card.subject),
+            _ if creates => {
+                let titles: Vec<&str> = card.threads.iter().map(|t| t.title.as_str()).collect();
+                let more = card.more.map(|n| format!(", and {n} more"));
+                format!(
+                    "Claude wants to: {}: {}{}",
+                    card.subject,
+                    titles.join(", "),
+                    more.unwrap_or_default()
+                )
+            }
             Some(asker) => format!(
                 "{} wants to run {}. {}",
                 card.tool,
@@ -253,7 +354,7 @@ impl RenderOnce for Approval {
             .border_color(colors.border_variant)
             .children(asker)
             .child(ask)
-            .children(titles)
+            .children(threads)
             .child(div().h(px(1.)).bg(colors.border_variant))
             .child(answer)
             .tagged(Tag::new(
@@ -273,6 +374,7 @@ pub fn preview(_window: &mut Window, cx: &mut App) -> AnyElement {
             tool: tool.into(),
             subject: subject.into(),
             threads: Vec::new(),
+            more: None,
             detail: detail.map(Into::into),
             always: None,
             answering,

@@ -985,6 +985,14 @@ impl TranscriptModel {
                 && let Some(Row::Tool(row)) = rows.get_mut(first)
             {
                 row.meta = Some(("by you".to_owned(), None));
+                // `claude` reports the answer to a call for threads as an
+                // error of the tool's; the user's no is what it was.
+                if call.tool_kind == WireToolKind::Threads {
+                    row.state = ToolState::Denied;
+                    row.verb = "Denied".to_owned();
+                    (row.opens, row.open) = (false, false);
+                    rows.truncate(first + 1);
+                }
             }
             if let WireEntry::Tool(call) = entry
                 && allowed_always.contains(&call.id.as_str())
@@ -1337,6 +1345,8 @@ impl Layout<'_> {
             ToolState::Denied => "Denied".to_owned(),
             ToolState::Stopped => "Stopped".to_owned(),
             ToolState::Running | ToolState::RunningInBackground => running_verb(call),
+            // None were: what it was told says why.
+            ToolState::Failed if call.tool_kind == WireToolKind::Threads => running_verb(call),
             ToolState::Done | ToolState::Failed => done_verb(call),
         };
         let change = call.change.as_ref().filter(|_| state != ToolState::Denied);
@@ -2227,6 +2237,7 @@ mod tests {
             keys: true,
             asker: None,
             threads: Vec::new(),
+            more: None,
         };
         let rows = model.rows(
             0,
@@ -2240,6 +2251,44 @@ mod tests {
         // Answered, but the thread's row is not here yet: a plain row.
         let rows = model.rows(0, None, &Actions::NONE);
         assert!(matches!(&rows[2..], [Row::Tool(_)]));
+    }
+
+    /// Threads the user did not allow were not created, whatever `claude`
+    /// makes of the answer it got.
+    #[test]
+    fn a_call_for_threads_the_user_denied_says_so() {
+        let mut call = tool("a", WireToolKind::Threads, Some(WireToolStatus::Failed));
+        if let WireEntry::Tool(call) = &mut call {
+            call.target = "Greeting, Farewell".into();
+            call.output = Some("The user did not allow it".into());
+        }
+        let denied = WireEntry::Approval {
+            asked_by: None,
+            request_id: "r".into(),
+            tool: "create_threads".into(),
+            subject: "Greeting, Farewell".into(),
+            tool_call: Some("a".into()),
+            request: WireRequestKind::Threads {
+                threads: Vec::new(),
+            },
+            outcome: Some(WireApprovalOutcome::Denied),
+        };
+        let model = shown(
+            vec![turn(header(1, Some("x"), None), vec![call, denied])],
+            None,
+        );
+        let rows = model.rows(0, None, &Actions::NONE).split_off(2);
+        let [Row::Tool(row)] = &rows[..] else {
+            panic!("{rows:?}")
+        };
+        assert_eq!(
+            (row.state, row.verb.as_str(), row.meta.clone()),
+            (
+                ToolState::Denied,
+                "Denied",
+                Some(("by you".to_owned(), None))
+            )
+        );
     }
 
     /// The threads a call created are linked under it as they are called
@@ -2287,7 +2336,7 @@ mod tests {
             "the threads, then the call that failed"
         );
         assert!(matches!(&all[3], Row::Tool(row)
-            if row.target == "Greeting, Farewell" && row.opens && row.open));
+            if row.verb == "Creating" && row.target == "Greeting, Farewell" && row.opens && row.open));
         assert!(matches!(&all[4], Row::Output { text, .. } if text == "what claude was told"));
 
         let one = rows(&created[1..]);

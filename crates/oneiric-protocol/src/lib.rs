@@ -874,6 +874,13 @@ pub struct WireNewThread {
     pub title: String,
     /// Its first message.
     pub task: String,
+    /// Whether it works in a worktree of its own; left out when the agent
+    /// did not say: as the user's last new thread in the project does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<bool>,
+    /// The model the agent named for it; left out: its creator's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 /// The agent that created a thread.

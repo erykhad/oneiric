@@ -103,6 +103,24 @@ fn the_line_that_says_who_asks_opens_the_subagent(cx: &mut TestAppContext) {
     assert_eq!(shown, Some((ThreadId::new(THREAD), "reports".into())));
 }
 
+/// What a thread asked for would do is read by opening it on the card.
+#[gpui::test]
+fn a_thread_asked_for_opens_to_its_task(cx: &mut TestAppContext) {
+    const SECOND: &str = "asked-thread-r1-1";
+    let model = WorkspaceModel::fixture_conversation("conversation-many-threads").unwrap();
+    let (view, recorder, cx) = open(cx, model);
+    assert_eq!(selector::asked_thread("r1", Some(1)), SECOND);
+    let open = |cx: &mut gpui::VisualTestContext| {
+        cx.update(|_, cx| view.read(cx).model().approvals()[0].threads[1].open)
+    };
+    assert!(open(cx), "the fixture has it open");
+    click(cx, SECOND);
+    assert!(!open(cx));
+    click(cx, SECOND);
+    assert!(open(cx));
+    assert!(recorder.sent().is_empty(), "reading answers nothing");
+}
+
 /// Asked to create many threads, one answer is for all of them.
 #[gpui::test]
 fn one_answer_is_for_all_the_threads_asked_for(cx: &mut TestAppContext) {

@@ -60,8 +60,12 @@ fn served() -> Value {
 }
 
 /// The answer to MCP message `message`, as a control response's payload,
-/// unless it is a call the host has to answer.
+/// unless it is a call the host has to answer, or gives one up
+/// ([`cancelled`]).
 pub(crate) fn handshake(message: &Value) -> Option<Value> {
+    if cancelled(message).is_some() {
+        return None;
+    }
     let result = match message["method"].as_str() {
         Some("initialize") => json!({
             "protocolVersion": message["params"]["protocolVersion"],
@@ -71,11 +75,7 @@ pub(crate) fn handshake(message: &Value) -> Option<Value> {
         }),
         Some("tools/list") => json!({"tools": served()["tools"]}),
         Some("tools/call") if message["params"]["name"] == "create_threads" => return None,
-        // A notification has no answer in JSON-RPC, but its request on the
-        // pipe wants one: an empty result, as the Agent SDKs send.
-        _ if message["id"].is_null() => {
-            return Some(json!({"mcp_response": {"jsonrpc": "2.0", "result": {}}}));
-        }
+        _ if message["id"].is_null() => return Some(noted()),
         _ => {
             return Some(json!({"mcp_response": {
                 "jsonrpc": "2.0", "id": message["id"],
@@ -84,6 +84,35 @@ pub(crate) fn handshake(message: &Value) -> Option<Value> {
         }
     };
     Some(response(&message["id"], result))
+}
+
+/// The JSON-RPC id of the call `message` gives up, if it does: its turn was
+/// interrupted, its subagent stopped, or it took too long (recorded).
+pub(crate) fn cancelled(message: &Value) -> Option<&Value> {
+    (message["method"] == "notifications/cancelled").then(|| &message["params"]["requestId"])
+}
+
+/// The payload that answers a notification: it has no answer in JSON-RPC,
+/// but its request on the pipe wants one, an empty result, as the Agent
+/// SDKs send.
+pub(crate) fn noted() -> Value {
+    json!({"mcp_response": {"jsonrpc": "2.0", "result": {}}})
+}
+
+/// How many threads one call may ask for (as `host_tools.json` says).
+const MOST_THREADS: usize = 20;
+
+/// The longest title kept, in characters.
+const TITLE_CHARS: usize = 80;
+
+/// `title` on one line, and no longer than a sidebar has use for.
+fn one_line(title: &str) -> String {
+    let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+    if title.chars().count() <= TITLE_CHARS {
+        return title;
+    }
+    let cut: String = title.chars().take(TITLE_CHARS - 1).collect();
+    format!("{}…", cut.trim_end())
 }
 
 /// The threads a `create_threads` call asks for, or the payload that says
@@ -98,6 +127,9 @@ pub(crate) fn threads_asked(
     let Some(asked) = params["arguments"]["threads"].as_array() else {
         return wrong("threads is missing: pass a list of threads, each with a title and a task.");
     };
+    if asked.len() > MOST_THREADS {
+        return wrong("Too many: ask for at most 20 threads in one call.");
+    }
     let mut threads = Vec::with_capacity(asked.len());
     for thread in asked {
         let words = |name: &str| {
@@ -108,7 +140,7 @@ pub(crate) fn threads_asked(
             return wrong("Every thread needs a task: its first message.");
         };
         threads.push(NewThread {
-            title: words("title").unwrap_or_default(),
+            title: words("title").map_or_else(String::new, |title| one_line(&title)),
             task,
             worktree: thread["worktree"].as_bool(),
             model: words("model"),
@@ -129,6 +161,11 @@ pub(crate) fn threads_asked(
 }
 
 impl HeldCall {
+    /// Whether it is the call with JSON-RPC id `id`.
+    pub(crate) fn is(&self, id: &Value) -> bool {
+        self.id == *id
+    }
+
     /// The payload that says the threads were created.
     pub(crate) fn created(&self) -> Value {
         let titles: Vec<String> = self
@@ -271,14 +308,37 @@ mod tests {
             let said = result["content"][0]["text"].as_str().unwrap();
             assert!(said.contains(wrong), "{said}");
         }
+        let many = json!({"id": 4, "params": {"name": "create_threads", "arguments":
+            {"threads": vec![json!({"title": "x", "task": "y"}); 21]}}});
+        assert!(threads_asked("r1", &many).is_err());
         let unknown = json!({"id": 5, "method": "tools/call", "params": {"name": "delete_all"}});
         let answer = handshake(&unknown).unwrap();
         assert_eq!(answer["mcp_response"]["error"]["code"], -32601);
     }
 
+    /// A title is a line of the sidebar, whatever the agent wrote.
+    #[test]
+    fn a_title_is_one_short_line() {
+        let title = |title: &str| {
+            let message = json!({"id": 4, "params": {"name": "create_threads", "arguments":
+                {"threads": [{"title": title, "task": "a\nb"}]}}});
+            let (asked, _) = threads_asked("r1", &message).unwrap();
+            assert_eq!(asked.threads[0].task, "a\nb");
+            asked.threads[0].title.clone()
+        };
+        assert_eq!(title(" Fix\n\tthe  export "), "Fix the export");
+        let long = title(&"ż".repeat(200));
+        assert_eq!(long.chars().count(), 80);
+        assert!(long.ends_with('…'));
+    }
+
     #[test]
     fn the_tool_is_the_one_allowed() {
         let served = served();
+        assert_eq!(
+            served["tools"][0]["inputSchema"]["properties"]["threads"]["maxItems"],
+            MOST_THREADS
+        );
         assert_eq!(served["tools"][0]["name"], "create_threads");
         assert_eq!(CREATE_THREADS, format!("mcp__{SERVER}__create_threads"));
     }

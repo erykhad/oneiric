@@ -73,6 +73,9 @@ pub const QUESTIONS_DECLINED: &str = "The user declined to answer these question
 /// got no answer").
 pub const NO_PREFERENCE: &str = "[No preference]";
 
+/// What a call for threads is answered when its turn ended first.
+const TURN_OVER: &str = "The turn ended before this was answered: no thread was created.";
+
 /// What Claude is told when the user sends its plan back without saying
 /// what to change; its turn stops (`interrupt`).
 pub const KEEP_PLANNING: &str = "The user chose to keep planning.";
@@ -503,7 +506,7 @@ impl Tracker {
                     }
                     Some(SessionState::Idle) => {
                         if self.in_turn {
-                            events.push(self.end_turn());
+                            events.push(self.end_turn(&mut replies));
                         }
                         if self.background == 0 {
                             events.push(RunEvent::Idle);
@@ -576,7 +579,7 @@ impl Tracker {
                     }
                 }
                 if !self.reports_state {
-                    events.push(self.end_turn());
+                    events.push(self.end_turn(&mut replies));
                     events.push(RunEvent::Idle);
                 }
             }
@@ -642,6 +645,19 @@ impl Tracker {
                     // The session answered the rest of what `claude` asks
                     // oneiric's MCP server.
                     Some("mcp_message") => {
+                        let message = &request.raw["request"]["message"];
+                        if let Some(id) = host::cancelled(message) {
+                            let call = self.calls.iter().find(|(_, call)| call.is(id));
+                            if let Some(held) = call.map(|(held, _)| held.clone()) {
+                                self.calls.remove(&held);
+                                events.push(RunEvent::ApprovalWithdrawn { request_id: held });
+                            }
+                            replies.push(Reply::Answer {
+                                request_id,
+                                answer: Ok(host::noted()),
+                            });
+                            return (events, replies);
+                        }
                         match host::threads_asked(&request_id, &request.raw["request"]["message"]) {
                             Ok((asked, held)) => {
                                 self.calls.insert(request_id, held);
@@ -790,13 +806,17 @@ impl Tracker {
     }
 
     /// End the current turn, from what it showed.
-    fn end_turn(&mut self) -> RunEvent {
+    fn end_turn(&mut self, replies: &mut Vec<Reply>) -> RunEvent {
         let turn = std::mem::take(&mut self.turn);
         let interrupted = std::mem::take(&mut self.interrupted);
         let stopped_waiting = std::mem::take(&mut self.stopped_waiting);
         // Nobody can answer them now: claude has gone on without them.
         self.pending.clear();
-        self.calls.clear();
+        // A call still held would leave whoever made it waiting for good.
+        replies.extend(self.calls.drain().map(|(request_id, call)| Reply::Answer {
+            request_id,
+            answer: Ok(call.refused(TURN_OVER)),
+        }));
         self.in_turn = false;
         let (is_error, reply, subtype) = turn.result.unwrap_or((true, None, None));
         let outcome = if stopped_waiting {
@@ -3163,6 +3183,69 @@ mod tests {
             call_answer(&written, &asked.request_id),
             (crate::THREADS_NOT_ALLOWED.to_owned(), true)
         );
+    }
+
+    /// A call `claude` gives up on, as its turn is interrupted or its
+    /// subagent stopped, waits for nobody any more.
+    #[tokio::test]
+    async fn a_call_claude_gives_up_on_is_withdrawn() {
+        for name in [
+            "create-threads-interrupted",
+            "create-threads-subagent-stopped",
+        ] {
+            let mut tracker = Tracker::default();
+            let mut asked = None;
+            let mut withdrawn = Vec::new();
+            for message in outs(VERSION, name, 0) {
+                if let Message::ControlRequest(request) = &message
+                    && host::handshake(&request.raw["request"]["message"]).is_some()
+                {
+                    continue;
+                }
+                let (events, replies) = tracker.observe(&message);
+                for event in events {
+                    match event {
+                        RunEvent::ThreadsAsked(call) => asked = Some(call.request_id),
+                        RunEvent::ApprovalWithdrawn { request_id } => {
+                            // The notice itself is answered.
+                            assert_eq!(replies.len(), 1, "{name}");
+                            withdrawn.push(request_id);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let asked = asked.unwrap();
+            assert_eq!(withdrawn, std::slice::from_ref(&asked), "{name}");
+            let late = tracker.answer(&asked, ApprovalAnswer::Allow);
+            assert_eq!(late, None, "{name}");
+        }
+    }
+
+    /// A call its turn leaves behind is answered, so nothing waits for it.
+    #[test]
+    fn a_call_its_turn_leaves_is_refused() {
+        let mut tracker = Tracker::default();
+        let mut replies = Vec::new();
+        for message in outs(VERSION, "create-threads", 0) {
+            if let Message::ControlRequest(request) = &message
+                && host::handshake(&request.raw["request"]["message"]).is_some()
+            {
+                continue;
+            }
+            replies.extend(tracker.observe(&message).1);
+        }
+        let [
+            Reply::Answer {
+                answer: Ok(answer), ..
+            },
+        ] = &replies[..]
+        else {
+            panic!("{replies:?}")
+        };
+        let result = &answer["mcp_response"]["result"];
+        assert_eq!(result["isError"], true);
+        assert_eq!(result["content"][0]["text"], TURN_OVER);
     }
 
     /// Only a run that may create threads is given the tool.

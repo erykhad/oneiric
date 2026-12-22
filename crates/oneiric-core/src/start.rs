@@ -14,6 +14,9 @@ pub enum StartFrom {
     /// The checkout's current commit, on a new branch: ADR 0014's, and
     /// what every worktree asked for before ADR 0022 started from.
     CurrentCommit,
+    /// The commit `id`, on a new branch: where the agent that asked for the
+    /// thread works (ADR 0026).
+    Commit { id: String },
     /// The default branch's latest commit, fetched from `origin` first, on
     /// a new branch.
     DefaultBranch,
@@ -61,9 +64,10 @@ impl StartFrom {
     /// one named after the issue).
     pub fn branch(&self, thread_id: ThreadId) -> String {
         match self {
-            Self::CurrentCommit | Self::DefaultBranch | Self::BaseBranch { .. } => {
-                crate::thread_branch(thread_id)
-            }
+            Self::CurrentCommit
+            | Self::Commit { .. }
+            | Self::DefaultBranch
+            | Self::BaseBranch { .. } => crate::thread_branch(thread_id),
             Self::Branch { name } => name.trim().to_owned(),
             Self::PullRequest { branch, .. } => branch.trim().to_owned(),
             Self::Issue { number, title, .. } => issue_branch(*number, title),
@@ -75,7 +79,8 @@ impl StartFrom {
     pub fn is_named(&self) -> bool {
         match self {
             Self::CurrentCommit | Self::DefaultBranch | Self::Issue { base: None, .. } => true,
-            Self::BaseBranch { name }
+            Self::Commit { id: name }
+            | Self::BaseBranch { name }
             | Self::Branch { name }
             | Self::PullRequest { branch: name, .. }
             | Self::Issue {

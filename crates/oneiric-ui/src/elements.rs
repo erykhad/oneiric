@@ -257,6 +257,15 @@ pub mod selector {
     pub const SUBAGENT_BACK: &str = "subagent-back";
     pub const SUBAGENT_CONVERSATION: &str = "subagent-conversation";
 
+    /// A thread the card of request `request_id` asks to create, by its
+    /// place, or (`None`) the line that lists them all.
+    pub fn asked_thread(request_id: &str, place: Option<usize>) -> String {
+        match place {
+            Some(index) => format!("asked-thread-{request_id}-{index}"),
+            None => format!("asked-threads-more-{request_id}"),
+        }
+    }
+
     /// A thread an agent created, under the call that did.
     pub fn created_thread(id: ThreadId) -> String {
         format!("created-thread-{}", id.get())

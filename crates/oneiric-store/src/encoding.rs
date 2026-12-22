@@ -1684,6 +1684,17 @@ mod tests {
                 r#"{"type":"thread_created","thread_id":5,"project_id":2,"title":"Add tests","created_at":1000,"created_by":{"thread_id":4,"tool_call":"toolu_1"}}"#,
             ),
             (
+                Event::WorktreeRequested {
+                    thread_id: ThreadId::new(5),
+                    branch: "oneiric/thread-5".into(),
+                    start: StartFrom::Commit {
+                        id: "abc123".into(),
+                    },
+                    setup_script: None,
+                },
+                r#"{"type":"worktree_requested","thread_id":5,"branch":"oneiric/thread-5","start":{"from":"commit","id":"abc123"}}"#,
+            ),
+            (
                 Event::ApprovalRequested {
                     thread_id: ThreadId::new(3),
                     turn: 1,
@@ -1710,12 +1721,14 @@ mod tests {
                                 },
                             ],
                             setup_script: Some("pnpm i".into()),
+                            commit: Some("abc123".into()),
+                            permission_mode: Some(PermissionMode::Default),
                         }),
                         always: None,
                     },
                     requested_at: Timestamp::from_millis(2_500),
                 },
-                r#"{"type":"approval_requested","thread_id":3,"turn":1,"request_id":"t-1","tool":"create_threads","subject":"a, b","tool_call":"toolu_1","kind":{"type":"threads","threads":[{"title":"a","task":"Do a"},{"title":"b","task":"Do b","worktree":true,"model":"haiku"}],"setup_script":"pnpm i"},"requested_at":2500}"#,
+                r#"{"type":"approval_requested","thread_id":3,"turn":1,"request_id":"t-1","tool":"create_threads","subject":"a, b","tool_call":"toolu_1","kind":{"type":"threads","threads":[{"title":"a","task":"Do a"},{"title":"b","task":"Do b","worktree":true,"model":"haiku"}],"setup_script":"pnpm i","commit":"abc123","permission_mode":"default"},"requested_at":2500}"#,
             ),
             (
                 Event::ThreadRenamed {
@@ -2908,7 +2921,7 @@ mod tests {
                 | Event::TurnEnded { .. } => {}
             }
         }
-        assert_eq!(pinned().len(), 105);
+        assert_eq!(pinned().len(), 106);
     }
 
     /// Every effect variant and exactly the JSON it is stored as, as

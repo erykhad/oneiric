@@ -717,6 +717,9 @@ pub(crate) fn decide_command(
             }
             // The threads the user allowed, in the commit that says so.
             let created = match (&pending.request.kind, &decision) {
+                (RequestKind::Threads(_), ApprovalDecision::Allow) if current.stopping => {
+                    return Err(DecideError::Stopping(*thread_id));
+                }
                 (RequestKind::Threads(asked), ApprovalDecision::Allow) => {
                     let tool_call = pending.request.tool_call.as_deref();
                     created::create(state, *thread_id, tool_call, asked, ctx)?
@@ -1683,9 +1686,18 @@ pub(crate) fn existing_thread(state: &State, id: ThreadId) -> Result<&Thread, De
 }
 
 /// Whether `thread` works, or will as soon as it can: a turn runs, or a
-/// message waits for its worktree, its issue or git, not for the user.
+/// message waits for its worktree, its issue or git, not for the user (who
+/// paused the queue, or has to retry a worktree that failed).
 pub(crate) fn at_work(thread: &Thread) -> bool {
-    thread.turn.is_some() || (!thread.queue.is_empty() && !thread.queue_paused)
+    let worktree_failed = matches!(
+        thread.worktree,
+        Some(Worktree {
+            state: WorktreeState::Failed { .. },
+            ..
+        })
+    );
+    let waits = !thread.queue.is_empty() && !thread.queue_paused && !worktree_failed;
+    thread.turn.is_some() || waits
 }
 
 /// `decision` as an answer to `request`, if it fits the request's kind:

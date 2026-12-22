@@ -8,14 +8,16 @@
 // Test helpers may panic on setup failure; clippy only exempts #[test] fns.
 #![allow(clippy::unwrap_used)]
 
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use oneiric_client::{Client, Incoming, Reply, Resume};
 use oneiric_core::Event;
+use oneiric_process::{Spawn, resolve_program};
 use oneiric_protocol::transcript::{WireEntry, WireToolKind, WireTurn};
 use oneiric_protocol::{
-    ServerMessage, ThreadId, WireApprovalDecision, WireCommand, WireCreatedBy, WireRequestKind,
-    WireThread, WireThreadStatus,
+    ProjectId, ServerMessage, ThreadId, WireApprovalDecision, WireCommand, WireCreatedBy,
+    WireRequestKind, WireThread, WireThreadStatus, WireWorktreeStatus,
 };
 use oneiric_server::test_support::{FakeClaude, PermissionMode, Recorded, TestDaemon};
 use serde_json::Value;
@@ -257,6 +259,81 @@ async fn in_plan_mode_the_plan_comes_first() {
         .map(|options| options.permission_mode)
         .collect();
     assert_eq!(modes[1..], [PermissionMode::AcceptEdits; 2]);
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let finished = Spawn::background(resolve_program("git").unwrap())
+        .current_dir(dir)
+        .args(args.iter().copied())
+        .run()
+        .unwrap();
+    assert!(finished.success(), "git {args:?}: {finished:?}");
+    String::from_utf8(finished.stdout)
+        .unwrap()
+        .trim()
+        .to_owned()
+}
+
+fn worktree(row: &WireThread) -> Option<PathBuf> {
+    match &row.worktree.as_ref()?.status {
+        WireWorktreeStatus::Ready { path } => Some(PathBuf::from(path)),
+        _ => None,
+    }
+}
+
+/// Its creator works in a worktree and has gone to a branch of its own
+/// there: a created thread's worktree starts at the commit it is at.
+#[tokio::test]
+async fn a_worktree_starts_from_the_commit_its_creator_is_at() {
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path().join("app");
+    std::fs::create_dir_all(&root).unwrap();
+    git(&root, &["init", "-q", "-b", "main"]);
+    git(&root, &["config", "user.email", "test@example.com"]);
+    git(&root, &["config", "user.name", "Test"]);
+    git(&root, &["commit", "-q", "--allow-empty", "-m", "first"]);
+
+    let claude = FakeClaude::playing([plays("create-threads"), plays("plain-turn")]);
+    let daemon = TestDaemon::start_on_disk_with_claude(claude).await;
+    let (mut client, _) = connect(&daemon).await;
+    let project = WireCommand::CreateProject {
+        root: root.to_str().unwrap().to_owned(),
+        name: None,
+    };
+    assert_eq!(send(&mut client, project).await, Reply::Accepted);
+    let create = WireCommand::CreateThreadInWorktree {
+        title: "Main".into(),
+        project_id: ProjectId::new(1),
+        start: None,
+        model: None,
+        setup: Default::default(),
+    };
+    assert_eq!(send(&mut client, create).await, Reply::Created(MAIN));
+    let rows = until(&daemon, |rows| worktree(&rows[0]).is_some()).await;
+    let here = worktree(&rows[0]).unwrap();
+    git(&here, &["switch", "-q", "-c", "feat/x"]);
+    git(&here, &["commit", "-q", "--allow-empty", "-m", "second"]);
+
+    let message = WireCommand::SendMessage {
+        attachments: Vec::new(),
+        thread_id: MAIN,
+        text: "create two threads".into(),
+    };
+    assert_eq!(send(&mut client, message).await, Reply::Accepted);
+    // Claude did not say where: as the user's last thread, in a worktree.
+    let rows = until(&daemon, |rows| {
+        idle(rows, 3) && rows.iter().all(|row| worktree(row).is_some())
+    })
+    .await;
+    let commit = git(&here, &["rev-parse", "HEAD"]);
+    for row in &rows[1..] {
+        let path = worktree(row).unwrap();
+        assert_eq!(git(&path, &["rev-parse", "HEAD"]), commit);
+        assert_eq!(
+            git(&path, &["rev-parse", "--abbrev-ref", "HEAD"]),
+            format!("oneiric/thread-{}", row.thread_id.get())
+        );
+    }
 }
 
 /// A subagent's call creates a thread of the thread it works for.

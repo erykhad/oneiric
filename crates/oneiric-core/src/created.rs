@@ -15,8 +15,8 @@
 
 use crate::decide::{at_work, current_turn, decide_command, existing_thread, waits};
 use crate::{
-    ApprovalRequest, Command, DecideContext, DecideError, Decision, Event, RequestKind, StartFrom,
-    State, Thread, ThreadId, ThreadSetup, UserMessage, Worktree, WorktreeState,
+    ApprovalRequest, Command, DecideContext, DecideError, Decision, Event, PermissionMode,
+    RequestKind, StartFrom, State, Thread, ThreadId, ThreadSetup, UserMessage,
 };
 
 /// How many created threads of a family may be at work at once without the
@@ -58,6 +58,14 @@ pub struct NewThreads {
     /// The setup script the settings gave then, for those with a worktree
     /// (ADR 0021).
     pub setup_script: Option<String>,
+    /// The commit the creator's folder is at then, where those with a
+    /// worktree start; `None`: not known, so the project's own checkout's.
+    pub commit: Option<String>,
+    /// The permission mode the creator's provider runs in, if known: what
+    /// they start in when the creator keeps none of its own, so they are
+    /// not let do more than it if the user's setting has changed since it
+    /// started.
+    pub permission_mode: Option<PermissionMode>,
 }
 
 /// What [`Command::CreateThreads`] decides: the threads, or a request for
@@ -127,7 +135,7 @@ pub(crate) fn create(
             next_thread_id: made.next_thread_id(),
             ..ctx
         };
-        let command = command_for(state, creator, new, asked.setup_script.as_deref())?;
+        let command = command_for(state, creator, new, asked)?;
         let mut one = decide_command(&made, &command, ctx)?;
         for event in &mut one.events {
             if let Event::ThreadCreated { created_by: by, .. } = event {
@@ -146,11 +154,11 @@ fn command_for(
     state: &State,
     creator: &Thread,
     new: &NewThread,
-    setup_script: Option<&str>,
+    asked: &NewThreads,
 ) -> Result<Command, DecideError> {
     let setup = ThreadSetup {
         message: Some(UserMessage::from(new.task.as_str())),
-        permission_mode: creator.permission_mode,
+        permission_mode: creator.permission_mode.or(asked.permission_mode),
         // How hard a model thinks is worded per model.
         effort: creator.effort.clone().filter(|_| new.model.is_none()),
     };
@@ -169,22 +177,16 @@ fn command_for(
             setup,
         });
     }
-    // From where the creator is: its own branch, if it has a worktree.
-    let start = match &creator.worktree {
-        Some(Worktree {
-            branch,
-            state: WorktreeState::Ready { .. },
-            ..
-        }) => StartFrom::BaseBranch {
-            name: branch.clone(),
-        },
-        _ => StartFrom::CurrentCommit,
+    // From where the creator is, whatever branch it has switched to.
+    let start = match &asked.commit {
+        Some(id) => StartFrom::Commit { id: id.clone() },
+        None => StartFrom::CurrentCommit,
     };
     Ok(Command::CreateThreadInWorktree {
         title,
         project_id: creator.project_id.ok_or(DecideError::WorktreeInNoProject)?,
         start,
-        setup_script: setup_script.map(str::to_owned),
+        setup_script: asked.setup_script.clone(),
         model,
         setup,
     })
@@ -210,8 +212,8 @@ mod tests {
     use super::*;
     use crate::root::abs;
     use crate::{
-        ApprovalDecision, ApprovalOutcome, Effect, GitAction, PermissionMode, ProjectId, Timestamp,
-        TurnOutcome, WorkingFolder, decide,
+        ApprovalDecision, ApprovalOutcome, Effect, GitAction, ProjectId, Timestamp, TurnOutcome,
+        WorkingFolder, decide,
     };
 
     const CREATOR: ThreadId = ThreadId::new(1);
@@ -295,6 +297,8 @@ mod tests {
             asked: NewThreads {
                 threads: threads.to_vec(),
                 setup_script: Some("pnpm i".into()),
+                commit: Some("abc123".into()),
+                permission_mode: Some(PermissionMode::Default),
             },
         }
     }
@@ -425,30 +429,49 @@ mod tests {
         assert_eq!(made.family, CREATOR);
     }
 
+    /// At the commit its creator's folder is at, or the checkout's when
+    /// that is not known.
     #[test]
     fn a_worktree_starts_where_its_creator_is() {
         let start = |log: &Log, id: u64| log.thread(id).worktree.clone().unwrap().start;
         let mut log = working();
         let decision = log.asks(1, &[own_worktree("a")]);
-        assert_eq!(start(&log, 2), StartFrom::CurrentCommit);
+        let commit = StartFrom::Commit {
+            id: "abc123".into(),
+        };
+        assert_eq!(start(&log, 2), commit);
+        assert_eq!(
+            log.thread(2).worktree.as_ref().unwrap().branch,
+            "oneiric/thread-2"
+        );
         assert!(matches!(
             &decision.effects[..],
             [Effect::CreateWorktree { setup_script: Some(script), .. }] if script == "pnpm i"
         ));
         assert_eq!(log.thread(2).queue[0].text, "Do a");
 
-        // Its worktree ready, its own agent's start from its branch.
-        log.run(&Command::RecordWorktree {
-            thread_id: ThreadId::new(2),
-            path: abs("trees/2"),
-        });
-        log.asks(2, &[own_worktree("b")]);
+        let mut unknown = create_threads(&log, 1, &[own_worktree("b")]);
+        if let Command::CreateThreads { asked, .. } = &mut unknown {
+            asked.commit = None;
+        }
+        log.run(&unknown);
+        assert_eq!(start(&log, 3), StartFrom::CurrentCommit);
+    }
+
+    /// Its creator's own mode; with none, the one its creator runs in, not
+    /// what the user's setting has become since.
+    #[test]
+    fn a_created_thread_may_do_no_more_than_its_creator() {
+        let mut log = working();
+        log.asks(1, &some(1));
         assert_eq!(
-            start(&log, 3),
-            StartFrom::BaseBranch {
-                name: log.thread(2).worktree.clone().unwrap().branch
-            }
+            log.thread(2).permission_mode,
+            Some(PermissionMode::AcceptEdits)
         );
+        log.run(&started(Some(ProjectId::new(1)), ThreadSetup::default()));
+        assert_eq!(log.thread(3).permission_mode, None);
+        log.asks(3, &some(1));
+        assert_eq!(log.thread(4).permission_mode, Some(PermissionMode::Default));
     }
 
     /// Where the user's next thread works is the user's choice, which a
@@ -661,5 +684,64 @@ mod tests {
         });
         quiet.asks(1, &some(4));
         assert!(!quiet.waits(1));
+    }
+
+    /// A worktree that failed waits for the user, not for its turn.
+    #[test]
+    fn failed_worktrees_do_not_take_the_places_of_working_threads() {
+        let mut log = working();
+        log.asks(1, &vec![own_worktree("a"); 4]);
+        for id in 2..=5 {
+            log.run(&Command::FailWorktree {
+                thread_id: ThreadId::new(id),
+                message: "not a git repository".into(),
+            });
+        }
+        log.asks(1, &some(1));
+        assert!(!log.waits(1));
+    }
+
+    /// A queued message counts as written once: when the user wrote it, not
+    /// when it goes by itself.
+    #[test]
+    fn a_queued_message_counts_as_written_once() {
+        let mut log = working();
+        log.user_writes(1);
+        for _ in 0..12 {
+            log.asks(1, &some(1));
+            log.ends(log.state.threads.len() as u64);
+        }
+        assert!(!log.waits(1));
+        log.ends(1);
+        assert_eq!(log.thread(1).turns, 2, "the queued message went");
+        let mut edited = log.clone();
+        log.asks(1, &some(1));
+        assert!(log.waits(1));
+
+        // One the user writes now, or changes in the queue, does count.
+        edited.user_writes(1);
+        edited.asks(1, &some(1));
+        assert!(!edited.waits(1));
+    }
+
+    /// Allowed while the user stops the turn, they are not created.
+    #[test]
+    fn a_turn_being_stopped_creates_none_when_allowed_late() {
+        let mut log = working();
+        log.asks(1, &some(6));
+        let turn = log.thread(1).turn.as_ref().unwrap();
+        let request_id = turn.approvals[0].request.request_id.clone();
+        log.run(&Command::StopTurn { thread_id: CREATOR });
+        let answer = |decision| Command::ResolveApproval {
+            thread_id: CREATOR,
+            request_id: request_id.clone(),
+            decision,
+        };
+        assert_eq!(
+            log.decide(&answer(ApprovalDecision::Allow)),
+            Err(DecideError::Stopping(CREATOR))
+        );
+        log.run(&answer(ApprovalDecision::Deny));
+        assert_eq!(log.state.threads.len(), 1);
     }
 }

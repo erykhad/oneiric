@@ -31,6 +31,10 @@ pub(super) enum StoredRequestKind {
         threads: Vec<StoredNewThread>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         setup_script: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        commit: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        permission_mode: Option<StoredPermissionMode>,
     },
 }
 
@@ -231,6 +235,8 @@ impl From<&RequestKind> for StoredRequestKind {
                     })
                     .collect(),
                 setup_script: asked.setup_script.clone(),
+                commit: asked.commit.clone(),
+                permission_mode: asked.permission_mode.map(Into::into),
             },
         }
     }
@@ -262,6 +268,8 @@ impl From<StoredRequestKind> for RequestKind {
             StoredRequestKind::Threads {
                 threads,
                 setup_script,
+                commit,
+                permission_mode,
             } => Self::Threads(NewThreads {
                 threads: threads
                     .into_iter()
@@ -273,6 +281,8 @@ impl From<StoredRequestKind> for RequestKind {
                     })
                     .collect(),
                 setup_script,
+                commit,
+                permission_mode: permission_mode.map(Into::into),
             }),
         }
     }

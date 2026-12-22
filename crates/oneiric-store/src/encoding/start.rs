@@ -10,6 +10,10 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "from", rename_all = "snake_case")]
 pub(super) enum StoredStart {
+    /// Schema 21.
+    Commit {
+        id: String,
+    },
     DefaultBranch,
     BaseBranch {
         name: String,
@@ -35,6 +39,7 @@ pub(super) enum StoredStart {
 pub(super) fn stored_start(start: &StartFrom) -> Option<StoredStart> {
     match start {
         StartFrom::CurrentCommit => None,
+        StartFrom::Commit { id } => Some(StoredStart::Commit { id: id.clone() }),
         StartFrom::DefaultBranch => Some(StoredStart::DefaultBranch),
         StartFrom::BaseBranch { name } => Some(StoredStart::BaseBranch { name: name.clone() }),
         StartFrom::Branch { name } => Some(StoredStart::Branch { name: name.clone() }),
@@ -60,6 +65,7 @@ pub(super) fn stored_start(start: &StartFrom) -> Option<StoredStart> {
 pub(super) fn start_of(stored: Option<StoredStart>) -> StartFrom {
     match stored {
         None => StartFrom::CurrentCommit,
+        Some(StoredStart::Commit { id }) => StartFrom::Commit { id },
         Some(StoredStart::DefaultBranch) => StartFrom::DefaultBranch,
         Some(StoredStart::BaseBranch { name }) => StartFrom::BaseBranch { name },
         Some(StoredStart::Branch { name }) => StartFrom::Branch { name },

@@ -4964,6 +4964,13 @@ expression: json_schema()
       "WireNewThread": {
         "description": "A thread an agent asks to create.",
         "properties": {
+          "model": {
+            "description": "The model the agent named for it; left out: its creator's.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "task": {
             "description": "Its first message.",
             "type": "string"
@@ -4971,6 +4978,13 @@ expression: json_schema()
           "title": {
             "description": "Blank: it is titled after its task.",
             "type": "string"
+          },
+          "worktree": {
+            "description": "Whether it works in a worktree of its own; left out when the agent\ndid not say: as the user's last new thread in the project does.",
+            "type": [
+              "boolean",
+              "null"
+            ]
           }
         },
         "required": [

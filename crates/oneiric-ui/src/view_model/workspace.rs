@@ -508,6 +508,8 @@ pub struct WorkspaceModel {
     /// How far local time is ahead of UTC, in milliseconds, as the view
     /// last said ([`Self::set_utc_offset`]).
     utc_offset_ms: i64,
+    /// What is open on the cards that ask to create threads.
+    asked_opened: approvals::Opened,
     /// The conversation of the thread the daemon is asked to follow.
     transcript: TranscriptModel,
     /// That thread's subagents and background commands.
@@ -573,6 +575,7 @@ impl Default for WorkspaceModel {
             commit_guard_setting: true,
             now_ms: 0,
             utc_offset_ms: 0,
+            asked_opened: approvals::Opened::default(),
             transcript: TranscriptModel::default(),
             subagents: SubagentsModel::default(),
             changes: ChangesModel::default(),
@@ -1948,8 +1951,15 @@ impl WorkspaceModel {
                 project,
                 |asker| tasks.asker(asker),
                 |request_id| self.submissions.answering(id, request_id),
+                &self.asked_opened,
             )
         })
+    }
+
+    /// Open or close the task of thread `index` on the card that asks, as
+    /// request `request_id`, to create threads; `None` lists them all.
+    pub fn toggle_asked_thread(&mut self, request_id: &str, index: Option<usize>) {
+        self.asked_opened.toggle(request_id, index);
     }
 
     /// The approval Enter allows and Esc denies while nothing is typed: the

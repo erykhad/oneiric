@@ -1141,7 +1141,11 @@ impl WorkspaceModel {
                         threads: titles
                             .map(|title| oneiric_protocol::WireNewThread {
                                 title: title.into(),
-                                task: title.into(),
+                                task: format!(
+                                    "{title}. Use the limiter in src/server/middleware/rateLimit.ts, 10 requests a minute per org, and add a test for the 11th."
+                                ),
+                                worktree: Some(true),
+                                model: None,
                             })
                             .to_vec(),
                     },
@@ -1768,6 +1772,9 @@ impl WorkspaceModel {
                 }),
                 ..WireThread::default()
             });
+        }
+        if name == "conversation-many-threads" {
+            model.toggle_asked_thread("r1", Some(1));
         }
         if let Some(description) = background {
             let task = crate::view_model::subagents::fixture_tasks(now)

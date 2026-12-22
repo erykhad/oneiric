@@ -70,6 +70,8 @@ first; the scenarios are in
 | `create-threads-held` | The same, the call answered after 150 s, as when the user is asked: `claude` waits, sending `tool_progress` every 30 s. |
 | `create-threads-plan-mode` | The same in plan mode: `claude` first writes a plan and asks to leave plan mode, and calls the tool once that is allowed. |
 | `create-threads-subagent` | A foreground subagent calls it: the request has nothing that says so but the call's id. |
+| `create-threads-interrupted` | The call is not answered and the turn interrupted: `claude` gives the call up with `notifications/cancelled`, whose `params.requestId` is the call's JSON-RPC id. |
+| `create-threads-subagent-stopped` | The same for a background subagent's call, `stop_task` ending the subagent. |
 
 ### Plan usage and usage limits
 
@@ -89,7 +91,7 @@ its file is still written, ending with a note.
 
 `2.1.352/` was recorded on Windows 11 with Claude Code 2.1.352 on a
 Claude Pro login, on 2026-12-18 and, from `subagent-approval` to
-`create-threads-subagent` above, on 2026-12-22. The model's text and some choices differ
+`create-threads-subagent-stopped` above, on 2026-12-22. The model's text and some choices differ
 from run to run (the Agent tool ran its subagent in the background in two of
 three unprompted runs, hence `subagent` asks for the foreground and
 `subagent-background` for the background).

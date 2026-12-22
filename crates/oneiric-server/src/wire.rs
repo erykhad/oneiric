@@ -497,6 +497,8 @@ pub(crate) fn request_kind(kind: &RequestKind) -> WireRequestKind {
                 .map(|new| WireNewThread {
                     title: new.title.clone(),
                     task: new.task.clone(),
+                    worktree: new.worktree,
+                    model: new.model.clone(),
                 })
                 .collect(),
         },
@@ -854,6 +856,7 @@ mod tests {
             created_by: None,
             family: ThreadId::new(1),
             unprompted: false,
+            sending_queued: false,
             context: None,
             effort: None,
             model: None,
@@ -915,6 +918,7 @@ mod tests {
             created_by: None,
             family: ThreadId::new(1),
             unprompted: false,
+            sending_queued: false,
             context: None,
             effort: None,
             model: None,

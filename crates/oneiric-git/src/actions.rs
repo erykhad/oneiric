@@ -185,7 +185,9 @@ impl Git {
             })
     }
 
-    fn head(&self, dir: &Path) -> Result<String, GitError> {
+    /// The id of the commit `dir` has checked out; an error outside a
+    /// repository, or in one with no commit.
+    pub fn head(&self, dir: &Path) -> Result<String, GitError> {
         let out = self.run(dir, ["rev-parse", "HEAD"])?;
         Ok(String::from_utf8_lossy(&out).trim().to_owned())
     }

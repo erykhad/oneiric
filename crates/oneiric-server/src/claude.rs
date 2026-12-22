@@ -62,6 +62,7 @@ use oneiric_core::{
     TurnUsage, UserMessage, WorkingFolder,
 };
 use oneiric_engine::{CommittedEvent, EffectContext, EffectFuture, Executor, NoExecutor};
+use oneiric_git::Git;
 use oneiric_github::Gh;
 use oneiric_provider_claude::{
     ApprovalAnswer, AskKind, ClaudeConfig, ConfigFeed, DEFAULT_MODEL, GivenAnswer, Launcher,
@@ -479,6 +480,7 @@ impl ClaudeExecutor {
             told_mode: Some(options.permission_mode),
             may_bypass: options.permission_mode == PermissionMode::BypassPermissions,
             session: options.resume.clone(),
+            folder: options.cwd.clone(),
             reopened: false,
         };
         Box::pin(owner.own(messages, previous, options))
@@ -586,6 +588,8 @@ struct Owner {
     may_bypass: bool,
     /// The provider session it runs, to start again in.
     session: Option<String>,
+    /// The folder it runs in; `None`: the home folder.
+    folder: Option<PathBuf>,
     /// The process was reopened to re-run an interrupted turn, which
     /// `claude` has not begun yet.
     reopened: bool,
@@ -1188,6 +1192,11 @@ impl Owner {
         let request_id = asked.request_id;
         let settings = self.inner.settings.get();
         let setup_script = settings.and_then(|settings| crate::setup::script(&settings.borrow()));
+        let worktrees = asked.threads.iter().any(|new| new.worktree != Some(false));
+        let commit = match self.folder.clone().filter(|_| worktrees) {
+            Some(folder) => commit_at(folder).await,
+            None => None,
+        };
         let created = match self.current {
             None => Err("no turn runs here".to_owned()),
             Some(turn) => {
@@ -1208,6 +1217,8 @@ impl Owner {
                             })
                             .collect(),
                         setup_script,
+                        commit,
+                        permission_mode: self.told_mode.map(mode_of),
                     },
                 };
                 self.ctx
@@ -1343,6 +1354,23 @@ fn running_model(model: Option<&str>) -> String {
     model.unwrap_or(DEFAULT_MODEL).to_owned()
 }
 
+/// The commit `folder` has checked out, if it is in a repository with one.
+async fn commit_at(folder: PathBuf) -> Option<String> {
+    let head = tokio::task::spawn_blocking(move || Git::find()?.head(&folder)).await;
+    match head {
+        Ok(Ok(commit)) => Some(commit),
+        // No repository, or an empty one: making a worktree says so.
+        Ok(Err(err)) => {
+            tracing::debug!(%err, "no commit to start a created thread's worktree from");
+            None
+        }
+        Err(err) => {
+            tracing::warn!(%err, "reading a folder's commit failed");
+            None
+        }
+    }
+}
+
 /// Where a thread's `claude` runs: its project's root or its worktree, or
 /// `None` for the home folder.
 fn cwd_of(folder: &WorkingFolder) -> Option<PathBuf> {
@@ -1449,6 +1477,18 @@ fn answer_for(decision: &ApprovalDecision) -> ApprovalAnswer {
         ApprovalDecision::KeepPlanning { feedback } => {
             ApprovalAnswer::KeepPlanning(feedback.clone())
         }
+    }
+}
+
+/// The permission mode Claude names `mode`.
+fn mode_of(mode: PermissionMode) -> oneiric_core::PermissionMode {
+    match mode {
+        PermissionMode::Default => oneiric_core::PermissionMode::Default,
+        PermissionMode::AcceptEdits => oneiric_core::PermissionMode::AcceptEdits,
+        PermissionMode::Plan => oneiric_core::PermissionMode::Plan,
+        PermissionMode::Auto => oneiric_core::PermissionMode::Auto,
+        PermissionMode::DontAsk => oneiric_core::PermissionMode::DontAsk,
+        PermissionMode::BypassPermissions => oneiric_core::PermissionMode::BypassPermissions,
     }
 }
 

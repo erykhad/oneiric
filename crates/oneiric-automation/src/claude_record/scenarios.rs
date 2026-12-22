@@ -29,7 +29,7 @@ pub struct Scenario {
 }
 
 /// Every scenario, in the order `record-claude` runs them.
-pub const ALL: [Scenario; 36] = [
+pub const ALL: [Scenario; 38] = [
     Scenario {
         name: "plain-turn",
         run: plain_turn,
@@ -138,6 +138,16 @@ pub const ALL: [Scenario; 36] = [
     Scenario {
         name: "create-threads-subagent",
         run: create_threads_subagent,
+        only_when_named: false,
+    },
+    Scenario {
+        name: "create-threads-interrupted",
+        run: create_threads_interrupted,
+        only_when_named: false,
+    },
+    Scenario {
+        name: "create-threads-subagent-stopped",
+        run: create_threads_subagent_stopped,
         only_when_named: false,
     },
     Scenario {
@@ -859,6 +869,70 @@ fn create_threads_subagent(run: &mut Run) -> Result<()> {
          word hello, then reply with only the word made. When it returns, reply with only the \
          word: done.",
         true,
+    )
+}
+
+/// The same as [`oneiric_server`], but a tool call gets no answer.
+fn oneiric_server_that_never_answers(message: &Value) -> Value {
+    if message["method"] == "tools/call" {
+        return Value::Null;
+    }
+    oneiric_server(message)
+}
+
+/// Send `prompt` and, once `claude` waits for an answer to its call for
+/// threads, do `then` with the subagent's task (null without one), and
+/// record up to the turn's end and what follows it for 5 s.
+fn while_it_waits(
+    run: &mut Run,
+    prompt: &str,
+    then: fn(&mut Process<'_>, &Value) -> Result<()>,
+) -> Result<()> {
+    let mut args = MODEL_ARGS.to_vec();
+    args.extend(ALLOW_CREATE_THREADS);
+    let mut p = run.spawn(&args, &[])?;
+    p.initialize_with_host(ONEIRIC, oneiric_server_that_never_answers)?;
+    p.user(prompt)?;
+    let mut task = Value::Null;
+    p.until(TURN_TIMEOUT, |p, line| {
+        if is_tool_request(line) {
+            allow_all(p, line)?;
+        }
+        if line["subtype"] == "task_started" {
+            task = line["task_id"].clone();
+        }
+        Ok(if line["request"]["message"]["method"] == "tools/call" {
+            Step::Done
+        } else {
+            Step::Continue
+        })
+    })?;
+    p.idle(Duration::from_secs(1), no_tools)?;
+    then(&mut p, &task)?;
+    p.turn(no_tools)?;
+    p.idle(Duration::from_secs(5), no_tools)?;
+    p.finish()
+}
+
+/// The turn is interrupted while its call for threads waits.
+fn create_threads_interrupted(run: &mut Run) -> Result<()> {
+    while_it_waits(run, TWO_THREADS, |p, _| {
+        p.call(json!({"subtype": "interrupt"})).map(drop)
+    })
+}
+
+/// A background subagent is stopped while its call for threads waits.
+fn create_threads_subagent_stopped(run: &mut Run) -> Result<()> {
+    while_it_waits(
+        run,
+        "Use the Agent tool once with run_in_background true, subagent_type general-purpose, \
+         with exactly this prompt: Call the create_threads tool of the oneiric MCP server once, \
+         for one thread titled Greeting whose task is to reply with only the word hello. Then \
+         reply with only the word: started.",
+        |p, task| {
+            p.call(json!({"subtype": "stop_task", "task_id": task}))
+                .map(drop)
+        },
     )
 }
 

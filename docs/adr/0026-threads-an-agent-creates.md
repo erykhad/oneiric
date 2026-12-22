@@ -20,7 +20,8 @@ subagent.
 (`sdkMcpServers`, then `mcp_message` requests). Recorded with the real
 program (`fixtures/claude-code/2.1.352/create-threads*.jsonl`): it finds the
 tool by itself, waits at least 150 s for an answer, shows its plan first in
-plan mode, and lets a subagent call it.
+plan mode, lets a subagent call it, and says so when it gives a call up
+(`notifications/cancelled`: its turn interrupted, its subagent stopped).
 
 ## Decision
 
@@ -33,8 +34,12 @@ plan mode, and lets a subagent call it.
   project, with its task as the first message, in the permission mode, model
   and effort its creator has then. It works in a worktree if the agent says
   so, else as the user's last new thread in that project. A worktree starts
-  from the creator's branch if it has one, else from the checkout's commit;
-  changes not committed are not in it.
+  from the commit the creator's folder is at when it asks
+  (`StartFrom::Commit`), whatever branch its agent has switched to; changes
+  not committed are not in it.
+- **It may do no more than its creator.** One that keeps no permission mode
+  of its own gives the mode its `claude` runs in, not what the user's setting
+  has become since. A model nobody chose follows the setting.
 - **The creator only creates.** It is answered at once that they were
   created, and nothing after that: not what they do, not that they ended. So
   stopping, archiving or deleting either leaves the other alone, and no
@@ -46,11 +51,15 @@ plan mode, and lets a subagent call it.
   thread and everything created from it, directly or not): per thread, 4 that
   each create 4 that each create 4 would be 84. The second limit is for a
   thread that creates one whose agent creates the next, which is never many
-  at work. One card asks for the whole list; allowed, they are created in the
-  commit that says so, and the next request is counted again.
+  at work. A message counts as written once, when the user writes it, not
+  when it leaves the queue; a worktree that failed is not at work. One card
+  asks for the whole list, each thread opening to its task, since a title can
+  say anything; allowed, they are created in the commit that says so, and the
+  next request is counted again.
 - **What cannot be created is refused as a whole, before anybody is asked**
-  (a task with nothing in it, a worktree in no project, a turn the user is
-  stopping), and the agent is told why.
+  (a task with nothing in it, more than 20 in one call, a worktree in no
+  project, a turn the user is stopping), and the agent is told why. A call
+  `claude` gives up takes its card with it.
 - **A thread keeps what created it** (`created_by`: the thread and the tool
   call), to count and so that the call's row in the conversation links the
   threads: "Created 2 threads", each opening one. The sidebar shows them as

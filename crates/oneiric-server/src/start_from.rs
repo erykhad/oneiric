@@ -77,7 +77,10 @@ pub(crate) fn check_out(
     match start {
         // The thread's own branch, named by its number: one there already
         // is what an earlier attempt left, wherever HEAD has gone since.
-        StartFrom::CurrentCommit | StartFrom::DefaultBranch | StartFrom::BaseBranch { .. }
+        StartFrom::CurrentCommit
+        | StartFrom::Commit { .. }
+        | StartFrom::DefaultBranch
+        | StartFrom::BaseBranch { .. }
             if git.has_branch(repo, branch)? =>
         {
             git.add_worktree(repo, path, Checkout::Existing { branch })
@@ -90,6 +93,9 @@ pub(crate) fn check_out(
                 from: "HEAD",
             },
         ),
+        StartFrom::Commit { id } => {
+            git.add_worktree(repo, path, Checkout::NewBranch { branch, from: id })
+        }
         StartFrom::DefaultBranch | StartFrom::BaseBranch { .. } | StartFrom::Issue { .. } => {
             let from = match start {
                 StartFrom::BaseBranch { name }

@@ -335,7 +335,7 @@ the threads, each with its first turn asked for, or why there are none. When
 they are many (`oneiric_core::created` counts the family) it commits an
 approval of the kind `Threads` instead; `claude` waits, and the threads are
 created by the `ResolveApproval` that allows it, whose `AnswerApproval` then
-answers `claude`. Nothing links a created thread to its creator but
+answers `claude`; a call it gives up is withdrawn as any approval. Nothing links a created thread to its creator but
 `created_by`, which clients use to link it under the call.
 
 **Stopping one task.** A client's `stop_task` commits `Effect::StopTask` and no
@@ -784,7 +784,8 @@ is not in view; one a subagent asks for starts with a line that says which
 (`view_model::asker`, `components::Asker`: "Explore subagent · Audit
 routes/reports", "blue · red-blue workflow", or "A subagent") and opens it
 in the subagents pane if it is one of the thread's tasks; one that asks to
-create many threads lists their titles (`ApprovalCard::threads`);
+create many threads lists them, each opening to its task
+(`ApprovalCard::threads`);
 `WorkspaceModel::approvals` words them from the row's `approvals` and
 `submit_approval` sends `resolve_approval`. A card's buttons wait while
 its answer is on its way, and the card goes when the row no longer lists

@@ -151,6 +151,9 @@ pub struct Thread {
     /// It was created by an agent, and the user has not written in its
     /// family since.
     pub unprompted: bool,
+    /// The turn about to start is a queued message's, which counted as
+    /// written when it was queued.
+    pub sending_queued: bool,
 }
 
 impl Thread {
@@ -284,6 +287,7 @@ impl State {
                         created_by: created_by.clone(),
                         family,
                         unprompted: created_by.is_some(),
+                        sending_queued: false,
                     },
                 );
                 // Where the next one works is the user's choice.
@@ -504,10 +508,15 @@ impl State {
                 started_at,
             } => {
                 let task = self.starts_with_a_task(*thread_id);
-                if text.is_some() && !task {
+                let queued = self
+                    .threads
+                    .get(thread_id)
+                    .is_some_and(|thread| thread.sending_queued);
+                if text.is_some() && !task && !queued {
                     self.user_wrote(*thread_id);
                 }
                 if let Some(thread) = self.threads.get_mut(thread_id) {
+                    thread.sending_queued = false;
                     thread.turns = thread.turns.max(*turn);
                     thread.last_outcome = None;
                     // The thread went on after its setup failed.
@@ -623,6 +632,7 @@ impl State {
                 if let Some(message) = self.queued_mut(*thread_id, *message_id) {
                     message.text.clone_from(text);
                 }
+                self.user_wrote(*thread_id);
             }
             Event::QueuedMessageSteered {
                 thread_id,
@@ -642,6 +652,7 @@ impl State {
             } => {
                 if let Some(thread) = self.threads.get_mut(thread_id) {
                     thread.queue.retain(|message| message.id != *message_id);
+                    thread.sending_queued = matches!(event, Event::QueuedMessageSent { .. });
                 }
             }
             Event::QueueCleared { thread_id } => {
