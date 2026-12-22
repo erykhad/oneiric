@@ -7,7 +7,7 @@ use crate::{
     AlwaysAllow, ApprovalDecision, ApprovalOutcome, ApprovalRequest, Command, CurrentTurn, Effect,
     Event, GitAction, GitRun, MessageOrigin, PermissionMode, ProjectId, ProjectRoot, QueuedMessage,
     RequestKind, SetupFailure, State, Thread, ThreadId, Timestamp, TurnOutcome, TurnPoint,
-    WorkingFolder, Worktree, WorktreeStart, WorktreeState,
+    WorkingFolder, Worktree, WorktreeStart, WorktreeState, review,
 };
 
 /// How long after a usage limit's reset a turn that was waiting for it
@@ -87,6 +87,10 @@ pub enum DecideError {
     Archived(ThreadId),
     #[error("the branch to check out must be named")]
     EmptyBranch,
+    #[error("{0} is a review, and a review cannot be reviewed")]
+    ReviewOfReview(ThreadId),
+    #[error("{0} is a review; git runs in the thread it reviews")]
+    ReviewThread(ThreadId),
 }
 
 /// What a command commits: its events, and the effects to run once they
@@ -99,7 +103,7 @@ pub struct Decision {
 
 impl Decision {
     /// Commit what `next` commits too, after this.
-    fn extend(&mut self, next: Decision) {
+    pub(crate) fn extend(&mut self, next: Decision) {
         self.events.extend(next.events);
         self.effects.extend(next.effects);
     }
@@ -129,7 +133,9 @@ pub fn decide(
 /// is asked for before its provider runs: one at each turn it starts or
 /// ends, wherever a turn starts (a message, the queue, the provider going
 /// on by itself), and dropping the snapshots of each thread it deletes.
-/// A thread in no project has nothing to snapshot. Kept apart from
+/// A thread in no project has nothing to snapshot, and a review takes none:
+/// it is not there to change anything, and what its parent changes
+/// meanwhile in the same folder is not its own. Kept apart from
 /// [`decide`] so a decision's own effects say only what it does; the
 /// engine adds these to every decision it commits.
 pub fn snapshot_effects(state: &State, decision: &Decision) -> Vec<Effect> {
@@ -174,6 +180,7 @@ pub fn snapshot_effects(state: &State, decision: &Decision) -> Vec<Effect> {
     let state = &after;
     let snapshots: Vec<Effect> = points
         .into_iter()
+        .filter(|(thread_id, ..)| !state.threads.get(thread_id).is_some_and(Thread::is_review))
         .filter_map(|(thread_id, turn, point)| {
             let folder = state.working_folder(thread_id)?;
             (folder != WorkingFolder::Home).then_some(Effect::SnapshotTurn {
@@ -302,6 +309,12 @@ fn decide_command(
                 }],
             })
         }
+        Command::StartReview {
+            parent,
+            source,
+            brief,
+            model,
+        } => review::start(state, *parent, source, brief, model.as_deref(), ctx),
         Command::RecordWorktree { thread_id, path } => {
             record_worktree(state, *thread_id, path, ctx)
         }
@@ -1048,8 +1061,14 @@ fn resume_waiting(
 /// Where `thread`'s provider runs: its worktree once it is ready, its
 /// project's root, or the home folder. A thread whose worktree is being
 /// made or failed starts no turn (its messages wait, or are refused), so
-/// it never gets here.
+/// it never gets here. A review runs where its parent does: in the
+/// parent's worktree wherever that is made, as a review may start a turn
+/// while the parent's setup script runs again.
 pub(crate) fn working_folder(state: &State, thread: &Thread) -> WorkingFolder {
+    let parents = review::parent(state, thread).and_then(|parent| parent.worktree.as_ref());
+    if let Some(path) = parents.and_then(Worktree::path) {
+        return WorkingFolder::Worktree(path.to_owned());
+    }
     if let Some(Worktree {
         state: WorktreeState::Ready { path },
         ..
@@ -1072,9 +1091,14 @@ fn git_running(thread: &Thread) -> bool {
 /// folder, which must be a repository's (its project's, or its ready
 /// worktree), while it is not archived and neither a turn nor a git
 /// action runs. A git action and staging (which the daemon runs without
-/// a decision, as the index is observed, not recorded) both ask this.
+/// a decision, as the index is observed, not recorded) both ask this, and
+/// so does starting a review of it. A review has no folder of its own for
+/// git to change: that is its parent's.
 pub fn git_folder(state: &State, thread_id: ThreadId) -> Result<WorkingFolder, DecideError> {
     let thread = existing_thread(state, thread_id)?;
+    if thread.is_review() {
+        return Err(DecideError::ReviewThread(thread_id));
+    }
     if hidden(state, thread) {
         return Err(DecideError::Archived(thread_id));
     }
@@ -1291,7 +1315,7 @@ fn retry_worktree(
 }
 
 /// `model` as a thread's own model: trimmed, and none if blank.
-fn model_of(model: Option<&str>) -> Option<String> {
+pub(crate) fn model_of(model: Option<&str>) -> Option<String> {
     model
         .map(str::trim)
         .filter(|model| !model.is_empty())
@@ -1416,7 +1440,7 @@ fn record_worktree(
 /// Start `thread`'s next turn with `text` from `origin`, and ask for the
 /// effect that runs it on the provider: in the thread's working folder,
 /// resuming its provider session if it has one.
-fn start_turn(
+pub(crate) fn start_turn(
     state: &State,
     thread: &Thread,
     text: &str,
@@ -1538,7 +1562,7 @@ fn stop_running(thread: &Thread, current: &CurrentTurn) -> Decision {
     }
 }
 
-fn existing_thread(state: &State, id: ThreadId) -> Result<&Thread, DecideError> {
+pub(crate) fn existing_thread(state: &State, id: ThreadId) -> Result<&Thread, DecideError> {
     state.threads.get(&id).ok_or(DecideError::UnknownThread(id))
 }
 
@@ -1666,17 +1690,10 @@ fn deleted_effects(state: &State, thread: &Thread) -> impl Iterator<Item = Effec
 fn remove_worktree(state: &State, thread: &Thread) -> Option<Effect> {
     let worktree = thread.worktree.as_ref()?;
     let project = state.projects.get(&thread.project_id?)?;
-    let path = match &worktree.state {
-        WorktreeState::Ready { path }
-        | WorktreeState::Copying { path }
-        | WorktreeState::SettingUp { path, .. } => Some(path.clone()),
-        WorktreeState::Failed { path, .. } => path.clone(),
-        WorktreeState::Creating => None,
-    };
     Some(Effect::RemoveWorktree {
         thread_id: thread.id,
         repo: project.root.clone(),
-        path,
+        path: worktree.path().map(str::to_owned),
         branch: worktree
             .start
             .makes_branch()

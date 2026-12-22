@@ -29,8 +29,9 @@ pub struct Project {
     /// When it was archived; `None` while it is not. Its threads are
     /// hidden with it.
     pub archived_at: Option<Timestamp>,
-    /// Whether the last thread started in it asked for a worktree, so a
-    /// new thread can start the same way.
+    /// Whether the last thread the user started in it asked for a
+    /// worktree, so a new thread can start the same way. A child thread
+    /// (a review) does not count.
     pub new_threads_in_worktree: bool,
 }
 
@@ -172,8 +173,8 @@ impl Thread {
 impl State {
     /// Where thread `thread_id`'s provider runs, its git status is read
     /// and its commit message drafted: its worktree once ready, else its
-    /// project's root, else the home folder; `None` if there is no such
-    /// thread.
+    /// project's root, else the home folder; for a review, its parent's;
+    /// `None` if there is no such thread.
     pub fn working_folder(&self, thread_id: ThreadId) -> Option<crate::WorkingFolder> {
         let thread = self.threads.get(&thread_id)?;
         Some(crate::decide::working_folder(self, thread))
@@ -269,7 +270,9 @@ impl State {
                         reported: false,
                     },
                 );
-                if let Some(project) = project_id.and_then(|id| self.projects.get_mut(&id)) {
+                if parent.is_none()
+                    && let Some(project) = project_id.and_then(|id| self.projects.get_mut(&id))
+                {
                     project.new_threads_in_worktree = false;
                 }
             }

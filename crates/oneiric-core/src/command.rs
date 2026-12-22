@@ -2,8 +2,8 @@
 //! [`crate::decide`] accepts or rejects.
 
 use crate::{
-    ApprovalDecision, ApprovalRequest, GitAction, GitStep, IssueRef, ProjectId, SetupFailure,
-    StartFrom, ThreadId, Timestamp, TranscriptItem, TurnOutcome, TurnUsage,
+    ApprovalDecision, ApprovalRequest, ChangesSource, GitAction, GitStep, IssueRef, ProjectId,
+    SetupFailure, StartFrom, ThreadId, Timestamp, TranscriptItem, TurnOutcome, TurnUsage,
 };
 
 /// A request to change state. Commands may be rejected.
@@ -40,6 +40,23 @@ pub enum Command {
         project_id: ProjectId,
         start: StartFrom,
         setup_script: Option<String>,
+        model: Option<String>,
+    },
+    /// Start a review of `parent`'s changes from `source`: a thread of its
+    /// own in the parent's project, titled after it, that runs in the
+    /// parent's working folder, in the parent's permission mode as it is
+    /// now and with its choice of auto-resume, and is asked `brief` at
+    /// once (the daemon writes it, having checked that there is something
+    /// to review). It runs `model`, or the parent's own when `None`. What
+    /// it finds goes to the parent by itself ([`Command::EndTurn`]).
+    /// Refused while git could not run in the parent either
+    /// ([`crate::git_folder`]: a turn or a git action runs, it is
+    /// archived, in no project, or its worktree is not ready), and for a
+    /// review, which cannot be reviewed.
+    StartReview {
+        parent: ThreadId,
+        source: ChangesSource,
+        brief: String,
         model: Option<String>,
     },
     /// `git worktree add` made the thread's worktree at `path` (an

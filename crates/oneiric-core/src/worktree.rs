@@ -49,6 +49,18 @@ pub struct SetupStep {
 }
 
 impl Worktree {
+    /// Where it is, once git has made it: ready or not, its setup failed
+    /// or not.
+    pub(crate) fn path(&self) -> Option<&str> {
+        match &self.state {
+            WorktreeState::Ready { path }
+            | WorktreeState::Copying { path }
+            | WorktreeState::SettingUp { path, .. } => Some(path),
+            WorktreeState::Failed { path, .. } => path.as_deref(),
+            WorktreeState::Creating => None,
+        }
+    }
+
     /// The steps of setting it up, in order, while there is anything to
     /// show: until it is ready, and while a setup script's failure waits
     /// for the user. Empty once it is ready. The script's step is listed
