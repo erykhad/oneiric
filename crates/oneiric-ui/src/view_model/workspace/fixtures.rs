@@ -344,12 +344,13 @@ fn fixture_machine() -> WireMachine {
 
 /// The conversation fixtures the gallery renders, one per scenario the
 /// design canvas's Conversation page draws.
-pub const CONVERSATION_FIXTURES: [&str; 23] = [
+pub const CONVERSATION_FIXTURES: [&str; 24] = [
     "conversation-empty",
     "conversation-history",
     "conversation-streaming",
     "conversation-streaming-text",
     "conversation-tools",
+    "conversation-agents",
     "conversation-approval",
     "conversation-denied",
     "conversation-queue",
@@ -785,6 +786,43 @@ impl WorkspaceModel {
                     ),
                 ],
             )],
+            // Boards 22 and 23: the calls that started the tasks of
+            // `subagents::fixture_tasks`.
+            "conversation-agents" => {
+                status = WireThreadStatus::Running;
+                vec![turn(
+                    1,
+                    Some(
+                        "Check every route for a missing rate limit. Use one subagent per route folder.",
+                    ),
+                    now.saturating_sub(100_000),
+                    None,
+                    vec![
+                        text(
+                            "I’ll audit the three route folders in parallel and keep the dev server running so I can hit the routes afterwards.",
+                        ),
+                        tool(
+                            Kind::Agent,
+                            "Audit routes/export",
+                            ok,
+                            Some("1 of 3 handlers is limited."),
+                        ),
+                        tool(Kind::Agent, "Audit routes/reports", None, None),
+                        tool(
+                            Kind::Agent,
+                            "Audit routes/admin",
+                            ok,
+                            Some("Every handler is limited."),
+                        ),
+                        tool(
+                            Kind::Command,
+                            "pnpm dev",
+                            ok,
+                            Some("Command running in background with ID: dev"),
+                        ),
+                    ],
+                )]
+            }
             "conversation-approval" => {
                 status = WireThreadStatus::NeedsApproval;
                 approvals.push(WireApproval {
@@ -1326,6 +1364,10 @@ impl WorkspaceModel {
         if let Some((turn, streaming)) = streaming {
             transcript.streaming(thread_id, turn, Some(streaming));
         }
+        if name == "conversation-agents" {
+            let tasks = crate::view_model::subagents::fixture_tasks(now);
+            model.subagents_mut().tasks(thread_id, 100, tasks);
+        }
         if offline {
             model.set_status(crate::view_model::ConnectionStatus::Disconnected(
                 "oneiricd did not answer within 5 s".into(),
@@ -1338,19 +1380,18 @@ impl WorkspaceModel {
     /// a conversation, for the gallery and tests; `None` for a name that
     /// is not one.
     pub fn fixture_subagents(name: &str) -> Option<Self> {
-        use crate::view_model::subagents::{fixture_subagent, fixture_tasks};
+        use crate::view_model::subagents::fixture_subagent;
         if !SUBAGENTS_FIXTURES.contains(&name) {
             return None;
         }
-        let mut model = Self::fixture_conversation("conversation-tools")?;
         let thread_id = ThreadId::new(4);
-        let now = model.now_ms();
-        let tasks = if name == "subagents-empty" {
-            Vec::new()
+        let mut model = if name == "subagents-empty" {
+            let mut model = Self::fixture_conversation("conversation-tools")?;
+            model.subagents_mut().tasks(thread_id, 100, Vec::new());
+            model
         } else {
-            fixture_tasks(now)
+            Self::fixture_conversation("conversation-agents")?
         };
-        model.subagents_mut().tasks(thread_id, 100, tasks);
         model.toggle_panel(RightPanel::Subagents);
         if name == "subagent-open" {
             let (prompt, entries) = fixture_subagent();

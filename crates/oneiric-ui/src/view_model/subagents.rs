@@ -10,16 +10,22 @@
 //! started, then the finished ones, the latest first. A background
 //! command shows only its status: it does not open. What is open in a
 //! subagent's conversation is this window's own state.
+//!
+//! A task names the tool call that started it, so that call's row in the
+//! conversation says how the task stands too ([`CallTasks`]), and a
+//! subagent's row there opens it here.
 
 use std::collections::HashSet;
 
 use oneiric_protocol::ThreadId;
 use oneiric_protocol::transcript::{
-    WireEntry, WireEntryAt, WireTask, WireTaskKind, WireTaskStatus, WireToolKind,
+    WireEntry, WireEntryAt, WireTask, WireTaskKind, WireTaskStatus, WireToolCall, WireToolKind,
 };
 
 use super::Tone;
-use super::transcript::{Key, Layout, Row, elapsed};
+use super::transcript::{
+    Key, Layout, Row, SubagentLink, ToolState, day_label, elapsed, local_day, time_label,
+};
 
 /// The pane's title, and the status bar button's name.
 pub const SUBAGENTS_LABEL: &str = "Subagents";
@@ -87,6 +93,81 @@ pub struct SubagentsModel {
     /// In the order they started.
     tasks: Vec<WireTask>,
     open: Option<OpenSubagent>,
+    /// How far local time is ahead of UTC, as the view last said, so a
+    /// day starts at local midnight.
+    utc_offset_ms: i64,
+}
+
+/// The thread's tasks as the rows of the calls that started them show
+/// them, and the subagent the pane shows, whose row is highlighted.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CallTasks<'a> {
+    tasks: &'a [WireTask],
+    shown: Option<&'a str>,
+}
+
+/// What the row of a call that started a task shows of the task.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct CallTask {
+    pub(super) state: ToolState,
+    /// The row's last words, in their tone.
+    pub(super) meta: Option<(String, Option<Tone>)>,
+    /// A subagent opens in the pane; a command does not.
+    pub(super) subagent: Option<SubagentLink>,
+}
+
+impl CallTasks<'_> {
+    /// No tasks.
+    pub const NONE: CallTasks<'static> = CallTasks {
+        tasks: &[],
+        shown: None,
+    };
+
+    /// The task `call` started, as its row shows it as of `now_ms`: how
+    /// long it has run, or what it did and how long it took. `state` is
+    /// how the call itself stands: a background task goes on after its
+    /// call has returned, but one in the foreground ends with it.
+    pub(super) fn started_by(
+        &self,
+        call: &WireToolCall,
+        state: ToolState,
+        now_ms: u64,
+    ) -> Option<CallTask> {
+        let task = self
+            .tasks
+            .iter()
+            .rfind(|task| task.tool_call.as_deref() == Some(call.id.as_str()))?;
+        let command = task.kind == WireTaskKind::Command;
+        let state = match task.status {
+            None if command && task.background => ToolState::RunningInBackground,
+            None if task.background => ToolState::Running,
+            None => state,
+            Some(WireTaskStatus::Completed) => ToolState::Done,
+            Some(WireTaskStatus::Failed) => ToolState::Failed,
+            Some(WireTaskStatus::Stopped) => ToolState::Stopped,
+        };
+        let running = matches!(state, ToolState::Running | ToolState::RunningInBackground);
+        let mut parts = Vec::new();
+        if state == ToolState::Failed {
+            parts.push("failed".to_owned());
+        }
+        if command {
+            parts.push("background".to_owned());
+        } else if !running {
+            parts.push(tool_uses(task.tool_uses));
+        }
+        if running || task.status.is_some() {
+            parts.extend(duration(task, now_ms));
+        }
+        Some(CallTask {
+            state,
+            meta: (!parts.is_empty()).then(|| (parts.join(" · "), state.tone())),
+            subagent: (!command).then(|| SubagentLink {
+                task_id: task.task_id.clone(),
+                shown: self.shown == Some(task.task_id.as_str()),
+            }),
+        })
+    }
 }
 
 /// The subagent open, and its conversation once it comes.
@@ -108,8 +189,27 @@ impl SubagentsModel {
         if self.thread_id != thread_id {
             *self = Self {
                 thread_id,
+                utc_offset_ms: self.utc_offset_ms,
                 ..Self::default()
             };
+        }
+    }
+
+    /// How far local time is ahead of UTC (the view reads the zone).
+    pub fn set_utc_offset(&mut self, offset_ms: i64) {
+        self.utc_offset_ms = offset_ms;
+    }
+
+    /// The tasks for the rows of the calls that started them; `shown`
+    /// says whether the pane is shown, and so the subagent open in it.
+    pub fn call_tasks(&self, shown: bool) -> CallTasks<'_> {
+        CallTasks {
+            tasks: &self.tasks,
+            shown: self
+                .open
+                .as_ref()
+                .filter(|_| shown)
+                .map(|open| open.task_id.as_str()),
         }
     }
 
@@ -196,7 +296,7 @@ impl SubagentsModel {
             rows.extend(
                 tasks
                     .into_iter()
-                    .map(|t| PaneRow::Task(task_row(t, now_ms))),
+                    .map(|t| PaneRow::Task(task_row(t, now_ms, self.utc_offset_ms))),
             );
         }
         rows
@@ -204,8 +304,15 @@ impl SubagentsModel {
 
     /// Open subagent `task_id`: its conversation is asked for
     /// ([`Self::opened`]). A command, or a task the list does not have,
-    /// does not open.
+    /// does not open; the one open already keeps its conversation.
     pub fn open(&mut self, task_id: &str) {
+        if self
+            .open
+            .as_ref()
+            .is_some_and(|open| open.task_id == task_id)
+        {
+            return;
+        }
         let opens = self
             .tasks
             .iter()
@@ -336,6 +443,8 @@ impl SubagentsModel {
         });
         let layout = Layout {
             toggled: &open.toggled,
+            // A subagent can start tasks of its own.
+            tasks: self.call_tasks(false),
         };
         for (index, entry) in open.entries.iter().enumerate() {
             let key = Key {
@@ -344,18 +453,18 @@ impl SubagentsModel {
             };
             layout.entry_rows(key, entry, running, false, now_ms, &mut rows);
         }
-        match task.status {
-            None => {}
-            Some(WireTaskStatus::Completed) => rows.push(Row::Marker {
-                text: "Reported to Claude".to_owned(),
-            }),
-            Some(WireTaskStatus::Failed) => rows.push(Row::Marker {
-                text: "Failed".to_owned(),
-            }),
-            Some(WireTaskStatus::Stopped) => rows.push(Row::Marker {
-                text: "Stopped".to_owned(),
-            }),
-        }
+        let ended = task.status.map(|status| match status {
+            WireTaskStatus::Completed => "Reported to Claude",
+            WireTaskStatus::Failed => "Failed",
+            WireTaskStatus::Stopped => "Stopped",
+        });
+        rows.extend(ended.map(|ended| Row::Marker {
+            // When, unless nothing said it ended (the daemon restarted).
+            text: match task.ended_at_ms {
+                Some(at) => format!("{ended} · {}", time_label(at, now_ms, self.utc_offset_ms)),
+                None => ended.to_owned(),
+            },
+        }));
         rows
     }
 
@@ -372,7 +481,7 @@ impl SubagentsModel {
     }
 }
 
-fn task_row(task: &WireTask, now_ms: u64) -> TaskRow {
+fn task_row(task: &WireTask, now_ms: u64, utc_offset_ms: i64) -> TaskRow {
     let command = task.kind == WireTaskKind::Command;
     let state = match (task.status, command) {
         (None, false) => TaskRowState::Running,
@@ -402,7 +511,8 @@ fn task_row(task: &WireTask, now_ms: u64) -> TaskRow {
             }
             meta.extend(duration(task, now_ms).map(|d| (d, Some(Tone::Accent))));
         }
-        // How it ended, what it did, and how long it took.
+        // How it ended, what it did, and how long it took, or the day of
+        // one from an earlier day.
         Some(_) => {
             meta.push(status_word(task));
             meta.push((
@@ -413,7 +523,11 @@ fn task_row(task: &WireTask, now_ms: u64) -> TaskRow {
                 },
                 None,
             ));
-            meta.extend(duration(task, now_ms).map(|d| (d, None)));
+            meta.extend(
+                earlier_day(task, now_ms, utc_offset_ms)
+                    .or_else(|| duration(task, now_ms))
+                    .map(|when| (when, None)),
+            );
         }
     }
     TaskRow {
@@ -446,6 +560,14 @@ fn duration(task: &WireTask, now_ms: u64) -> Option<String> {
             .started_at_ms
             .map(|started| elapsed(now_ms.saturating_sub(started))),
     }
+}
+
+/// The day a task of an earlier day ended ("Yesterday"), or started if
+/// nothing said when it ended (the daemon restarted while it ran).
+fn earlier_day(task: &WireTask, now_ms: u64, utc_offset_ms: i64) -> Option<String> {
+    let today = local_day(now_ms, utc_offset_ms);
+    let day = local_day(task.ended_at_ms.or(task.started_at_ms)?, utc_offset_ms);
+    (day < today).then(|| day_label(day, today))
 }
 
 fn tool_uses(count: u32) -> String {
@@ -481,12 +603,14 @@ fn running_verb(kind: WireToolKind, tool: &str) -> String {
 }
 
 /// Tasks for the gallery and tests, as of `now_ms`: two running (a
-/// subagent reading, a background command), three finished.
+/// subagent reading, a background command), three finished. The calls
+/// that started them are named as the conversation fixtures name theirs.
 pub fn fixture_tasks(now_ms: u64) -> Vec<WireTask> {
     use oneiric_protocol::transcript::WireTaskActivity;
     let task = |task_id: &str, description: &str, kind: WireTaskKind| WireTask {
         task_id: task_id.into(),
         kind,
+        tool_call: Some(format!("toolu-{description}")),
         description: description.into(),
         agent_type: (kind == WireTaskKind::Subagent).then(|| "general-purpose".into()),
         background: kind == WireTaskKind::Command,
@@ -552,7 +676,7 @@ pub fn fixture_tasks(now_ms: u64) -> Vec<WireTask> {
 /// A finished subagent's conversation for the gallery and tests: what it
 /// was asked, and its entries.
 pub fn fixture_subagent() -> (String, Vec<WireEntry>) {
-    use oneiric_protocol::transcript::{WireToolCall, WireToolStatus};
+    use oneiric_protocol::transcript::WireToolStatus;
     let tool = |id: &str, tool: &str, kind, target: &str| {
         WireEntry::Tool(WireToolCall {
             id: id.into(),
@@ -592,9 +716,10 @@ pub fn fixture_subagent() -> (String, Vec<WireEntry>) {
 
 #[cfg(test)]
 mod tests {
-    use oneiric_protocol::transcript::WireToolCall;
+    use oneiric_protocol::transcript::WireToolStatus;
 
     use super::*;
+    use crate::view_model::transcript::ToolRow;
 
     const THREAD: ThreadId = ThreadId::new(1);
     const NOW: u64 = 1_000_000_000;
@@ -677,10 +802,200 @@ mod tests {
         );
         let e2e = line("Run the e2e suite");
         assert_eq!(e2e.state, TaskRowState::Stopped);
+        // Of an earlier day: which, not how long it took.
         assert_eq!(
-            e2e.meta[..2],
-            [("Stopped".into(), None), ("background".into(), None)]
+            e2e.meta,
+            [
+                ("Stopped".into(), None),
+                ("background".into(), None),
+                ("Yesterday".into(), None),
+            ]
         );
+    }
+
+    #[test]
+    fn a_finished_task_says_its_local_day_once_that_is_over() {
+        let last = |model: &SubagentsModel, now: u64, title: &str| {
+            model
+                .rows(now)
+                .into_iter()
+                .find_map(|row| match row {
+                    PaneRow::Task(task) if task.title == title => task.meta.last().cloned(),
+                    _ => None,
+                })
+                .unwrap()
+                .0
+        };
+        let mut model = shown();
+        // NOW is 13:46 UTC; the export audit ended a minute before.
+        assert_eq!(last(&model, NOW, "Audit routes/export"), "18s");
+        assert_eq!(
+            last(&model, NOW + 12 * 3_600_000, "Audit routes/export"),
+            "Yesterday"
+        );
+        // Ten hours behind, that is still the same day.
+        model.set_utc_offset(-10 * 3_600_000);
+        assert_eq!(
+            last(&model, NOW + 12 * 3_600_000, "Audit routes/export"),
+            "18s"
+        );
+        // One the daemon lost has no end: the day it started.
+        let mut lost = fixture_tasks(NOW).remove(0);
+        lost.ended_at_ms = None;
+        lost.duration_ms = None;
+        model.set_utc_offset(0);
+        model.task_changed(THREAD, 11, lost);
+        assert_eq!(last(&model, NOW, "Run the e2e suite"), "Yesterday");
+    }
+
+    /// The call that started fixture task `task_id`.
+    fn call_of(task_id: &str, status: Option<WireToolStatus>) -> WireToolCall {
+        let task = fixture_tasks(NOW)
+            .into_iter()
+            .find(|t| t.task_id == task_id)
+            .unwrap();
+        let command = task.kind == WireTaskKind::Command;
+        WireToolCall {
+            id: task.tool_call.unwrap(),
+            tool: if command { "Bash" } else { "Agent" }.into(),
+            tool_kind: if command {
+                WireToolKind::Command
+            } else {
+                WireToolKind::Agent
+            },
+            target: task.description,
+            change: None,
+            status,
+            output: Some("what the call returned".into()),
+            background: task.background,
+        }
+    }
+
+    /// The rows of `call`, whose turn runs, with `tasks`.
+    fn call_rows(tasks: CallTasks<'_>, call: WireToolCall) -> Vec<Row> {
+        let mut rows = Vec::new();
+        let layout = Layout {
+            toggled: &HashSet::new(),
+            tasks,
+        };
+        let key = Key { turn: 1, index: 0 };
+        layout.entry_rows(key, &WireEntry::Tool(call), true, false, NOW, &mut rows);
+        rows
+    }
+
+    fn call_row(tasks: CallTasks<'_>, call: WireToolCall) -> ToolRow {
+        match call_rows(tasks, call).as_slice() {
+            // Nothing is open under it.
+            [Row::Tool(row)] => row.clone(),
+            rows => panic!("not one tool row: {rows:?}"),
+        }
+    }
+
+    #[test]
+    fn a_calls_row_says_how_the_task_it_started_stands() {
+        let model = shown();
+        let tasks = model.call_tasks(false);
+        let link = |task_id: &str| {
+            Some(SubagentLink {
+                task_id: task_id.into(),
+                shown: false,
+            })
+        };
+
+        let done = call_row(tasks, call_of("export", Some(WireToolStatus::Succeeded)));
+        assert_eq!((done.verb.as_str(), done.state), ("Agent", ToolState::Done));
+        assert_eq!(done.meta, Some(("2 tool uses · 18s".into(), None)));
+        // It opens its subagent, not the call's output.
+        assert_eq!((done.opens, done.subagent), (false, link("export")));
+
+        let running = call_row(tasks, call_of("reports", None));
+        assert_eq!(running.state, ToolState::Running);
+        assert_eq!(running.meta, Some(("1m 12s".into(), Some(Tone::Accent))));
+        assert_eq!(running.subagent, link("reports"));
+
+        // The command's call has returned; the command goes on.
+        let command = call_row(tasks, call_of("dev", Some(WireToolStatus::Succeeded)));
+        assert_eq!(
+            (command.verb.as_str(), command.state),
+            ("Running", ToolState::RunningInBackground)
+        );
+        assert_eq!(
+            command.meta,
+            Some(("background · 4m 03s".into(), Some(Tone::Accent)))
+        );
+        assert_eq!((command.opens, command.subagent), (false, None));
+
+        let stopped = call_row(tasks, call_of("e2e", Some(WireToolStatus::Succeeded)));
+        assert_eq!(stopped.state, ToolState::Stopped);
+        assert_eq!(stopped.meta, Some(("background · 1m 35s".into(), None)));
+    }
+
+    #[test]
+    fn a_background_subagents_row_runs_on_after_its_call_and_a_foreground_ones_does_not() {
+        let mut model = shown();
+        let row = |model: &SubagentsModel, status| {
+            call_row(model.call_tasks(false), call_of("reports", Some(status)))
+        };
+        // Its call was stopped, and nothing said the task ended.
+        let stopped = row(&model, WireToolStatus::Stopped);
+        assert_eq!(stopped.state, ToolState::Stopped);
+        assert_eq!(stopped.meta, Some(("1 tool use".into(), None)));
+
+        let mut reports = fixture_tasks(NOW).remove(2);
+        reports.background = true;
+        model.task_changed(THREAD, 11, reports.clone());
+        let running = row(&model, WireToolStatus::Succeeded);
+        assert_eq!(running.state, ToolState::Running);
+        assert_eq!(running.meta, Some(("1m 12s".into(), Some(Tone::Accent))));
+
+        reports.status = Some(WireTaskStatus::Failed);
+        reports.duration_ms = Some(80_000);
+        model.task_changed(THREAD, 12, reports);
+        let failed = row(&model, WireToolStatus::Succeeded);
+        assert_eq!(failed.state, ToolState::Failed);
+        assert_eq!(
+            failed.meta,
+            Some(("failed · 1 tool use · 1m 20s".into(), Some(Tone::Error)))
+        );
+    }
+
+    #[test]
+    fn a_call_with_no_known_task_still_opens_its_output() {
+        let failed = call_of("export", Some(WireToolStatus::Failed));
+        let rows = call_rows(CallTasks::NONE, failed);
+        assert!(matches!(&rows[0], Row::Tool(row) if row.opens && row.subagent.is_none()));
+        assert!(matches!(&rows[1], Row::Output { .. }));
+    }
+
+    #[test]
+    fn the_subagent_the_pane_shows_is_marked_on_its_calls_row() {
+        let mut model = shown();
+        model.open("export");
+        let marked = |model: &SubagentsModel, task_id: &str, pane: bool| {
+            let status = Some(WireToolStatus::Succeeded);
+            call_row(model.call_tasks(pane), call_of(task_id, status))
+                .subagent
+                .unwrap()
+                .shown
+        };
+        assert!(marked(&model, "export", true));
+        assert!(!marked(&model, "admin", true));
+        // The pane is hidden, or shows something else.
+        assert!(!marked(&model, "export", false));
+        model.back();
+        assert!(!marked(&model, "export", true));
+    }
+
+    #[test]
+    fn opening_the_open_subagent_again_keeps_its_conversation() {
+        let mut model = shown();
+        model.open("export");
+        let (prompt, entries) = fixture_subagent();
+        model.subagent_transcript(THREAD, "export", 20, Some(prompt), entries);
+        model.open("export");
+        assert!(model.subagent_loaded());
+        model.open("admin");
+        assert!(!model.subagent_loaded());
     }
 
     #[test]
@@ -746,7 +1061,14 @@ mod tests {
         assert_eq!(
             rows.last(),
             Some(&Row::Marker {
-                text: "Reported to Claude".into()
+                text: "Reported to Claude · 13:45".into()
+            })
+        );
+        // Read the next day, it says which day too.
+        assert_eq!(
+            model.subagent_rows(NOW + 86_400_000).last(),
+            Some(&Row::Marker {
+                text: "Reported to Claude · Yesterday 13:45".into()
             })
         );
         assert_eq!(

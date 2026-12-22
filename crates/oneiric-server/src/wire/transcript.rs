@@ -129,6 +129,7 @@ fn task(task: &Task) -> WireTask {
         } else {
             WireTaskKind::Command
         },
+        tool_call: task.tool_id.clone(),
         description: task.description.clone(),
         agent_type: task.agent_type.clone(),
         background: task.background,

@@ -18,6 +18,7 @@ use oneiric_protocol::{ThreadId, WireAnswer, WireQuestion, WireRequestKind};
 
 use super::Tone;
 use super::cards::{AnsweredCard, AskCard, AskProgress, PlanCard, PlanState};
+use super::subagents::CallTasks;
 use super::usage::format_duration;
 
 /// What the conversation says while a thread has no turns yet.
@@ -113,13 +114,14 @@ pub struct RetryButton {
 
 /// What the conversation's buttons act on: which turns offer Retry, as
 /// the thread's row lists them, which of those this window has asked to
-/// retry, and which requests it has sent an answer to (their buttons
-/// wait).
+/// retry, which requests it has sent an answer to (their buttons wait),
+/// and the tasks its calls started (a subagent's row opens it).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Actions<'a> {
     pub retry_turns: &'a [u64],
     pub retrying: &'a [u64],
     pub answering: &'a [String],
+    pub tasks: CallTasks<'a>,
 }
 
 impl Actions<'_> {
@@ -128,6 +130,7 @@ impl Actions<'_> {
         retry_turns: &[],
         retrying: &[],
         answering: &[],
+        tasks: CallTasks::NONE,
     };
 
     fn button(&self, turn: u64) -> Option<RetryButton> {
@@ -167,12 +170,25 @@ pub struct ToolRow {
     /// It has output or a change to open.
     pub opens: bool,
     pub open: bool,
+    /// The subagent it started: the row opens it in the subagents pane,
+    /// in place of its output.
+    pub subagent: Option<SubagentLink>,
+}
+
+/// The subagent a tool row opens in the subagents pane.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubagentLink {
+    pub task_id: String,
+    /// The pane shows it now: the row is highlighted.
+    pub shown: bool,
 }
 
 /// How a tool row's call stands, for its icon and tone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolState {
     Running,
+    /// A command running in the background.
+    RunningInBackground,
     Done,
     Failed,
     /// Not allowed (by the user, or a rule).
@@ -184,7 +200,7 @@ impl ToolState {
     /// The verb's tone: running and failed calls are coloured.
     pub fn tone(self) -> Option<Tone> {
         match self {
-            ToolState::Running => Some(Tone::Accent),
+            ToolState::Running | ToolState::RunningInBackground => Some(Tone::Accent),
             ToolState::Failed => Some(Tone::Error),
             ToolState::Done | ToolState::Denied | ToolState::Stopped => None,
         }
@@ -470,10 +486,12 @@ impl TranscriptModel {
         rows
     }
 
-    /// How this window lays entries out: what it opened or closed.
-    fn layout(&self) -> Layout<'_> {
+    /// How this window lays entries out: what it opened or closed, and
+    /// how the tasks its calls started stand.
+    fn layout<'a>(&'a self, actions: &Actions<'a>) -> Layout<'a> {
         Layout {
             toggled: &self.toggled,
+            tasks: actions.tasks,
         }
     }
 
@@ -499,7 +517,7 @@ impl TranscriptModel {
                     turn: number,
                     index: 0,
                 };
-                self.layout()
+                self.layout(retries)
                     .entry_rows(key, first, false, true, now_ms, rows);
                 skip = 1;
             }
@@ -608,7 +626,7 @@ impl TranscriptModel {
                         card: PlanCard {
                             request_id: request_id.clone(),
                             plan: plan.clone(),
-                            open: pending || self.layout().open(key, false),
+                            open: pending || self.layout(retries).open(key, false),
                             state,
                             waiting: retries.answering(request_id),
                         },
@@ -618,7 +636,7 @@ impl TranscriptModel {
                 _ => {}
             }
             let first = rows.len();
-            self.layout().entry_rows(
+            self.layout(retries).entry_rows(
                 key,
                 entry,
                 running,
@@ -659,6 +677,7 @@ impl TranscriptModel {
 /// starts as each kind of entry has it, unless the user toggled it.
 pub(super) struct Layout<'a> {
     pub(super) toggled: &'a HashSet<Key>,
+    pub(super) tasks: CallTasks<'a>,
 }
 
 impl Layout<'_> {
@@ -689,7 +708,7 @@ impl Layout<'_> {
                 open: text.is_some() && self.open(key, false),
                 text: text.clone(),
             }),
-            WireEntry::Tool(call) => self.tool_rows(key, call, running, rows),
+            WireEntry::Tool(call) => self.tool_rows(key, call, running, now_ms, rows),
             // One still waiting has its card over the composer; once
             // answered, its tool call's row says how it went (allowed and
             // run, or denied).
@@ -704,6 +723,7 @@ impl Layout<'_> {
                 meta: Some((first_line(reason), None)),
                 opens: false,
                 open: false,
+                subagent: None,
             })),
             WireEntry::UsageLimitWait { resets_at_ms, over } => {
                 if !*over && running {
@@ -848,6 +868,7 @@ impl Layout<'_> {
             meta: (!meta.is_empty()).then(|| (meta.join(" · "), None)),
             opens: failed.is_some(),
             open,
+            subagent: None,
         }));
         if let Some(message) = failed.filter(|_| open) {
             rows.push(Row::Output {
@@ -858,7 +879,18 @@ impl Layout<'_> {
         }
     }
 
-    fn tool_rows(&self, key: Key, call: &WireToolCall, running: bool, rows: &mut Vec<Row>) {
+    /// A tool call's row, and what is open under it. A call that started a
+    /// task says how the task stands, and has no output to open: a
+    /// subagent's row opens its conversation instead, and a background
+    /// command's output only says that it started.
+    fn tool_rows(
+        &self,
+        key: Key,
+        call: &WireToolCall,
+        running: bool,
+        now_ms: u64,
+        rows: &mut Vec<Row>,
+    ) {
         let state = match call.status {
             None if running => ToolState::Running,
             // Its turn ended before its result came.
@@ -868,16 +900,21 @@ impl Layout<'_> {
             Some(WireToolStatus::Denied) => ToolState::Denied,
             Some(WireToolStatus::Stopped) => ToolState::Stopped,
         };
+        let task = self.tasks.started_by(call, state, now_ms);
+        let state = task.as_ref().map_or(state, |task| task.state);
         let verb = match state {
             ToolState::Denied => "Denied".to_owned(),
             ToolState::Stopped => "Stopped".to_owned(),
-            ToolState::Running => running_verb(call),
+            ToolState::Running | ToolState::RunningInBackground => running_verb(call),
             ToolState::Done | ToolState::Failed => done_verb(call),
         };
         let change = call.change.as_ref().filter(|_| state != ToolState::Denied);
-        let opens = call.output.is_some() || change.is_some();
+        let opens = task.is_none() && (call.output.is_some() || change.is_some());
         let open = opens && self.open(key, state == ToolState::Failed);
-        let meta = if state == ToolState::Failed {
+        let (task_meta, subagent) = task.map_or((None, None), |task| (task.meta, task.subagent));
+        let meta = if task_meta.is_some() {
+            task_meta
+        } else if state == ToolState::Failed {
             Some(("failed".to_owned(), Some(Tone::Error)))
         } else if call.background {
             Some(("background".to_owned(), None))
@@ -894,6 +931,7 @@ impl Layout<'_> {
             meta,
             opens,
             open,
+            subagent,
         }));
         if !open {
             return;
@@ -948,6 +986,24 @@ pub fn day_label(day: i64, today: i64) -> String {
         format!("{weekday} {date} {month}")
     } else {
         format!("{weekday} {date} {month} {year}")
+    }
+}
+
+/// When something at `ms` happened, as the design's markers say it: the
+/// local time of day ("14:22"), after its day if that is not today
+/// ("Yesterday 14:22").
+pub(super) fn time_label(ms: u64, now_ms: u64, offset_ms: i64) -> String {
+    let day = local_day(ms, offset_ms);
+    let today = local_day(now_ms, offset_ms);
+    let local = i64::try_from(ms)
+        .unwrap_or(i64::MAX)
+        .saturating_add(offset_ms);
+    let minutes = local.rem_euclid(86_400_000) / 60_000;
+    let time = format!("{:02}:{:02}", minutes / 60, minutes % 60);
+    if day == today {
+        time
+    } else {
+        format!("{} {time}", day_label(day, today))
     }
 }
 
@@ -1694,7 +1750,7 @@ mod tests {
             &Actions {
                 retry_turns: &[1, 2],
                 retrying: &[2],
-                answering: &[],
+                ..Actions::NONE
             },
         ));
         assert_eq!(
@@ -1918,6 +1974,19 @@ mod tests {
         assert_eq!(day_label(today - 5, today), "Mon 14 Dec");
         assert_eq!(day_label(today - 365, today), "Fri 19 Dec 2025");
         assert_eq!(civil(0), (1970, 1, 1));
+    }
+
+    #[test]
+    fn a_time_is_the_local_time_of_day_after_its_day_unless_today() {
+        // 2026-12-19 14:00 UTC.
+        let now = 1_797_688_800_000;
+        assert_eq!(time_label(now, now, 0), "14:00");
+        assert_eq!(time_label(now, now, 5_400_000), "15:30");
+        assert_eq!(time_label(now - 86_400_000, now, 0), "Yesterday 14:00");
+        // Nine in the morning, ten hours behind, is still the day before.
+        let morning = now - 5 * 3_600_000;
+        assert_eq!(time_label(morning, now, 0), "09:00");
+        assert_eq!(time_label(morning, now, -10 * 3_600_000), "Yesterday 23:00");
     }
 
     #[test]

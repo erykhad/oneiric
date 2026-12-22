@@ -54,8 +54,9 @@
   may end first; here mostly a **background command** (Bash with
   `run_in_background`), which shows only its status.
 - **Subagents pane**: the desktop's right pane while its status bar button
-  shows it: the selected thread's tasks, running first, and a subagent
-  opened to its conversation.
+  shows it, or a subagent's row in the conversation opens it there: the
+  selected thread's tasks, running first, and a subagent opened to its
+  conversation.
 - **Turn outcome**: how a turn ended: completed, interrupted (the user
   stopped it, or the daemon stopped or died while it ran), usage-limited (a plan's limit stopped it)
   or failed (the provider reported an error, could not start, or exited).

@@ -22,7 +22,7 @@
 //!             tokens, usage-meter, approval,
 //!             conversation-empty, conversation-history, conversation-streaming,
 //!             conversation-streaming-text, conversation-tools,
-//!             conversation-approval, conversation-denied, conversation-queue,
+//!             conversation-agents, conversation-approval, conversation-denied, conversation-queue,
 //!             conversation-limit-wait, conversation-limited, conversation-error,
 //!             conversation-retried, conversation-interrupted, conversation-background,
 //!             conversation-offline, conversation-ask-single, conversation-ask-multi,
@@ -96,7 +96,7 @@ const COMPONENTS: &str = "workspace, workspace-empty, first-run, project-without
                           settings-providers-defaults, settings-providers-bypass, \
                           workspace-usage, workspace-usage-limited, tokens, usage-meter, approval, \
                           conversation-empty, conversation-history, conversation-streaming, \
-                          conversation-streaming-text, conversation-tools, conversation-approval, \
+                          conversation-streaming-text, conversation-tools, conversation-agents, conversation-approval, \
                           conversation-denied, conversation-queue, conversation-limit-wait, \
                           conversation-limited, conversation-error, conversation-retried, \
                           conversation-interrupted, \

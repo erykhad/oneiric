@@ -501,8 +501,8 @@ conversation (`docs/adr/0011-transcripts.md`):
    per thread (`oneiric_core::ThreadTasks`): each with its state, worked
    out by the daemon (running; ended; or lost, shown as stopped, once its
    `claude` cannot be running: after a failed turn, one the daemon
-   interrupted, or a restart), how many tool calls its subagent made and
-   its latest one. `decide` stamps a task's start and end with the time.
+   interrupted, or a restart), the tool call that started it, how many
+   tool calls its subagent made and its latest one. `decide` stamps a task's start and end with the time.
    The engine indexes every thread's tasks with the projection, with the
    `seq` each started at (`EngineHandle::tasks`), and reads a subagent's
    conversation forwards from there (`EngineHandle::subagent`,
@@ -623,11 +623,18 @@ selected thread's tasks as the daemon sends them with its transcript:
 running first, in the order they started (a subagent with its type, what
 it is doing and how long it has run; a background command with how long),
 then the finished ones, the latest first (how each ended, its tool uses or
-"background", how long it took). A subagent's row opens it: a back
+"background", how long it took, or the day it ended if that is an earlier
+one: "Yesterday"). A subagent's row opens it: a back
 chevron and its title, a line saying how it went (status, type, time,
 tool uses, tokens), then what Claude asked it and its conversation, laid
 out by the same rows as the thread's in a second `list`, ending
-"Reported to Claude" once it completed. `AppView` has the connection
+"Reported to Claude · 14:22" once it completed. The conversation's row of
+the call that started a task (the task's `tool_call`) says how the task
+stands too (`subagents::CallTasks`): how long it has run, or "2 tool uses ·
+18s", or "background · 4m 03s" for a command. Such a row has no output to
+open: a subagent's opens it in the pane instead, showing the pane if it is
+hidden (`WorkspaceModel::open_subagent`), and is highlighted while the
+pane shows that subagent. `AppView` has the connection
 follow the open subagent (`watch_subagent`, sent again after every
 reconnect, and stopped when it closes or another thread is selected). A
 background command does not open: it shows its status only. With no tasks
