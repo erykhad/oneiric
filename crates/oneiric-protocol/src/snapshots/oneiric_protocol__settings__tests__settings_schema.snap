@@ -1,5 +1,6 @@
 ---
 source: crates/oneiric-protocol/src/settings.rs
+assertion_line: 685
 expression: json_schema()
 ---
 {
@@ -92,11 +93,44 @@ expression: json_schema()
     },
     "GitSettings": {
       "properties": {
+        "autoFetch": {
+          "default": false,
+          "description": "Fetches in the background while a thread is open, so ahead and\nbehind counts stay true. It never asks for a password.",
+          "title": "Auto fetch",
+          "type": "boolean",
+          "x-oneiric-project": true,
+          "x-oneiric-scope": "user"
+        },
+        "autoFetchInterval": {
+          "default": 60,
+          "description": "How long to wait between two fetches, at least 15 seconds.",
+          "format": "uint32",
+          "minimum": 15,
+          "title": "Fetch every",
+          "type": "integer",
+          "x-oneiric-project": true,
+          "x-oneiric-scope": "user",
+          "x-oneiric-under": {
+            "setting": "git.autoFetch",
+            "values": [
+              true
+            ]
+          },
+          "x-oneiric-unit": "seconds"
+        },
         "confirmDefaultBranchCommit": {
           "default": true,
           "description": "Ask before the git button commits to the default branch in a\nproject's own folder.",
           "title": "Confirm before committing to the default branch",
           "type": "boolean",
+          "x-oneiric-project": true,
+          "x-oneiric-scope": "user"
+        },
+        "fallbackBranchName": {
+          "default": "main",
+          "description": "The default branch of a repository whose origin does not name one.\nWith no branch of this name it is main or master.",
+          "title": "Fallback branch name",
+          "type": "string",
           "x-oneiric-project": true,
           "x-oneiric-scope": "user"
         },
@@ -312,7 +346,10 @@ expression: json_schema()
     "git": {
       "$ref": "#/$defs/GitSettings",
       "default": {
+        "autoFetch": false,
+        "autoFetchInterval": 60,
         "confirmDefaultBranchCommit": true,
+        "fallbackBranchName": "main",
         "setupScript": null
       },
       "description": "Git: threads' worktrees and the git button."
@@ -329,8 +366,17 @@ expression: json_schema()
         "properties": {
           "git": {
             "properties": {
+              "autoFetch": {
+                "$ref": "#/$defs/GitSettings/properties/autoFetch"
+              },
+              "autoFetchInterval": {
+                "$ref": "#/$defs/GitSettings/properties/autoFetchInterval"
+              },
               "confirmDefaultBranchCommit": {
                 "$ref": "#/$defs/GitSettings/properties/confirmDefaultBranchCommit"
+              },
+              "fallbackBranchName": {
+                "$ref": "#/$defs/GitSettings/properties/fallbackBranchName"
               },
               "setupScript": {
                 "$ref": "#/$defs/GitSettings/properties/setupScript"

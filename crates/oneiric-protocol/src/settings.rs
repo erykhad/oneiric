@@ -15,8 +15,10 @@
 //! (`x-oneiric-control`: `program` for a program to pick, `model` for one
 //! of the models its provider reports, `command` for a command line to
 //! type, `variables` for names with values, `menu` for a menu of its
-//! choices; a boolean is a switch, a list
-//! of words a line of them, and a number has its unit in `x-oneiric-unit`)
+//! choices; a boolean is a switch, a string that is none of a few a field,
+//! a list of words a line of them, and a number has its unit in
+//! `x-oneiric-unit`), and which other setting it goes under, with the
+//! values of that one it shows for (`x-oneiric-under`)
 //! ([`definitions`]), so no client writes them out again.
 
 use std::collections::BTreeMap;
@@ -178,6 +180,40 @@ pub struct GitSettings {
         extend("x-oneiric-scope" = "user", "x-oneiric-project" = true)
     )]
     pub confirm_default_branch_commit: bool,
+    /// The default branch of a repository whose origin does not name one.
+    /// With no branch of this name it is main or master.
+    #[schemars(
+        title = "Fallback branch name",
+        extend("x-oneiric-scope" = "user", "x-oneiric-project" = true)
+    )]
+    pub fallback_branch_name: String,
+    /// Fetches in the background while a thread is open, so ahead and
+    /// behind counts stay true. It never asks for a password.
+    #[schemars(
+        title = "Auto fetch",
+        extend("x-oneiric-scope" = "user", "x-oneiric-project" = true)
+    )]
+    pub auto_fetch: bool,
+    /// How long to wait between two fetches, at least 15 seconds.
+    #[serde(deserialize_with = "auto_fetch_interval")]
+    #[schemars(
+        title = "Fetch every",
+        range(min = MIN_AUTO_FETCH_INTERVAL),
+        extend(
+            "x-oneiric-scope" = "user", "x-oneiric-project" = true, "x-oneiric-unit" = "seconds",
+            "x-oneiric-under" = { "setting": "git.autoFetch", "values": [true] }
+        )
+    )]
+    pub auto_fetch_interval: u32,
+}
+
+/// The least `git.autoFetchInterval`, in seconds, as Zed's.
+pub const MIN_AUTO_FETCH_INTERVAL: u32 = 15;
+
+/// Read `git.autoFetchInterval`: less than the least is the least, so
+/// clients see the interval in effect.
+fn auto_fetch_interval<'de, D: serde::Deserializer<'de>>(from: D) -> Result<u32, D::Error> {
+    u32::deserialize(from).map(|seconds| seconds.max(MIN_AUTO_FETCH_INTERVAL))
 }
 
 impl Default for GitSettings {
@@ -185,6 +221,9 @@ impl Default for GitSettings {
         Self {
             setup_script: None,
             confirm_default_branch_commit: true,
+            fallback_branch_name: "main".to_owned(),
+            auto_fetch: false,
+            auto_fetch_interval: 60,
         }
     }
 }
@@ -441,7 +480,9 @@ pub struct SettingDefinition {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Under {
     pub setting: String,
-    pub values: Vec<String>,
+    /// As the settings hold them: a choice's name, or whether a switch is
+    /// on.
+    pub values: Vec<serde_json::Value>,
 }
 
 /// One value a setting can take, as the schema describes it.
@@ -485,8 +526,13 @@ pub enum SettingControl {
     Menu,
     /// On or off: a setting whose value is a boolean.
     Switch,
-    /// A whole number, no more than `max`, of `unit` (`x-oneiric-unit`).
+    /// Words typed as they are, never none: left blank it is `default`. A
+    /// setting whose value is a string that is none of a few.
+    Text { default: String },
+    /// A whole number, at least `min` and no more than `max`, of `unit`
+    /// (`x-oneiric-unit`).
     Number {
+        min: u64,
         max: Option<u64>,
         unit: Option<String>,
     },
@@ -538,13 +584,17 @@ fn walk(root: &serde_json::Value, node: &serde_json::Value, prefix: &str, found:
             _ => None,
         };
         let target = resolve(root, property);
+        let choices = choices(target);
+        let bound = |name: &str| {
+            let given = target.get(name).or_else(|| property.get(name));
+            given.and_then(serde_json::Value::as_u64)
+        };
         match scope {
             Some(scope) => found.settings.push(SettingDefinition {
                 title: text(property, target, "title").unwrap_or_else(|| key.clone()),
                 description: text(property, target, "description").unwrap_or_default(),
                 scope,
                 per_project: per_project(property),
-                choices: choices(target),
                 under: property.get("x-oneiric-under").and_then(under),
                 control: match property.get("x-oneiric-control").and_then(|v| v.as_str()) {
                     Some("program") => SettingControl::Program,
@@ -554,17 +604,19 @@ fn walk(root: &serde_json::Value, node: &serde_json::Value, prefix: &str, found:
                     Some("variables") => SettingControl::Variables,
                     _ => match target.get("type").and_then(|v| v.as_str()) {
                         Some("boolean") => SettingControl::Switch,
+                        Some("string") if choices.is_empty() => SettingControl::Text {
+                            default: text(property, target, "default").unwrap_or_default(),
+                        },
                         Some("integer") => SettingControl::Number {
-                            max: target
-                                .get("maximum")
-                                .or_else(|| property.get("maximum"))
-                                .and_then(serde_json::Value::as_u64),
+                            min: bound("minimum").unwrap_or_default(),
+                            max: bound("maximum"),
                             unit: text(property, target, "x-oneiric-unit"),
                         },
                         Some("array") => SettingControl::Words,
                         _ => SettingControl::Plain,
                     },
                 },
+                choices,
                 key,
             }),
             None if target.get("properties").is_some() => walk(root, property, &key, found),
@@ -575,13 +627,9 @@ fn walk(root: &serde_json::Value, node: &serde_json::Value, prefix: &str, found:
 
 /// The setting `value` names and the values of it that matter.
 fn under(value: &serde_json::Value) -> Option<Under> {
-    let values = value.get("values")?.as_array()?.iter();
     Some(Under {
         setting: value.get("setting")?.as_str()?.to_owned(),
-        values: values
-            .filter_map(|v| v.as_str())
-            .map(str::to_owned)
-            .collect(),
+        values: value.get("values")?.as_array()?.clone(),
     })
 }
 
@@ -645,7 +693,10 @@ mod tests {
         assert_eq!(
             keys,
             [
+                "git.autoFetch",
+                "git.autoFetchInterval",
                 "git.confirmDefaultBranchCommit",
+                "git.fallbackBranchName",
                 "git.setupScript",
                 "log.level",
                 "providers.claude.autoResume",
@@ -672,12 +723,14 @@ mod tests {
         assert_eq!(
             control("terminal.maxScrollHistoryLines"),
             SettingControl::Number {
+                min: 0,
                 max: Some(100_000),
                 unit: Some("lines".into()),
             }
         );
+        let find = |key: &str| definitions.iter().find(|def| def.key == key).unwrap();
         assert_eq!(
-            definitions[2],
+            *find("log.level"),
             SettingDefinition {
                 key: "log.level".into(),
                 title: "Log level".into(),
@@ -693,7 +746,7 @@ mod tests {
                 under: None,
             }
         );
-        let auto_resume = &definitions[3];
+        let auto_resume = find("providers.claude.autoResume");
         assert_eq!(
             (
                 auto_resume.title.as_str(),
@@ -706,12 +759,12 @@ mod tests {
                 SettingControl::Switch
             )
         );
-        let model = &definitions[4];
+        let model = find("providers.claude.model");
         assert_eq!(model.title, "Default model");
         assert_eq!(model.scope, Scope::User);
         assert_eq!(model.control, SettingControl::Model);
         assert!(model.choices.is_empty());
-        let path = &definitions[5];
+        let path = find("providers.claude.path");
         assert_eq!(
             (path.title.as_str(), path.scope, path.control.clone()),
             ("Claude path", Scope::Machine, SettingControl::Program)
@@ -745,6 +798,66 @@ mod tests {
         let set: Settings = serde_json::from_str(r#"{"git":{"setupScript":"pnpm i"}}"#).unwrap();
         assert_eq!(set.git.setup_script.as_deref(), Some("pnpm i"));
         assert!(set.git.confirm_default_branch_commit);
+    }
+
+    /// Fetching by itself is off until the user turns it on, and how often
+    /// means something only then: never more often than every 15 seconds.
+    #[test]
+    fn auto_fetch_is_a_switch_with_its_interval_under_it() {
+        let definitions = definitions();
+        let find = |key: &str| definitions.iter().find(|def| def.key == key).unwrap();
+        assert_eq!(find("git.autoFetch").control, SettingControl::Switch);
+        let interval = find("git.autoFetchInterval");
+        assert_eq!(interval.title, "Fetch every");
+        assert_eq!(
+            interval.control,
+            SettingControl::Number {
+                min: 15,
+                max: None,
+                unit: Some("seconds".into()),
+            }
+        );
+        assert_eq!(
+            interval.under,
+            Some(Under {
+                setting: "git.autoFetch".into(),
+                values: vec![true.into()],
+            })
+        );
+        let git = |json: &str| {
+            let settings: Settings = serde_json::from_str(json).unwrap();
+            settings.git
+        };
+        let defaults = git("{}");
+        assert_eq!(
+            (defaults.auto_fetch, defaults.auto_fetch_interval),
+            (false, 60)
+        );
+        let often = git(r#"{"git":{"autoFetch":true,"autoFetchInterval":1}}"#);
+        assert_eq!((often.auto_fetch, often.auto_fetch_interval), (true, 15));
+        let rarely = git(r#"{"git":{"autoFetchInterval":600}}"#);
+        assert_eq!(rarely.auto_fetch_interval, 600);
+    }
+
+    #[test]
+    fn the_fallback_branch_is_a_name_to_type() {
+        let definitions = definitions();
+        let fallback = definitions
+            .iter()
+            .find(|def| def.key == "git.fallbackBranchName")
+            .unwrap();
+        assert_eq!(fallback.title, "Fallback branch name");
+        assert_eq!(
+            fallback.control,
+            SettingControl::Text {
+                default: "main".into()
+            }
+        );
+        assert_eq!(Settings::default().git.fallback_branch_name, "main");
+        let texts = definitions
+            .iter()
+            .filter(|def| matches!(def.control, SettingControl::Text { .. }));
+        assert_eq!(texts.count(), 1, "no setting with choices is one");
     }
 
     #[test]

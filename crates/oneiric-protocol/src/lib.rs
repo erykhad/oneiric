@@ -70,8 +70,9 @@
 //! ([`ServerMessage::TaskChanged`]), and the git status of its working
 //! folder ([`ServerMessage::GitStatus`]), again after each turn ends, when
 //! its worktree becomes ready, when the client sends
-//! [`ClientMessage::RefreshGitStatus`], and after
-//! [`ClientMessage::StageFiles`]. A client that sends
+//! [`ClientMessage::RefreshGitStatus`], after
+//! [`ClientMessage::StageFiles`], and when a background fetch or a setting
+//! changed what it says. A client that sends
 //! [`ClientMessage::WatchSubagent`] gets that task's subagent's
 //! conversation ([`ServerMessage::SubagentTranscript`]), then each change
 //! to it ([`ServerMessage::SubagentChanged`]), until it watches another or

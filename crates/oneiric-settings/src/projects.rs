@@ -458,7 +458,10 @@ mod tests {
         assert_eq!(
             concerned,
             [
+                "git.autoFetch",
+                "git.autoFetchInterval",
                 "git.confirmDefaultBranchCommit",
+                "git.fallbackBranchName",
                 "git.setupScript",
                 "terminal.env",
                 "terminal.shell"
