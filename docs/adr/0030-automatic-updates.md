@@ -62,6 +62,11 @@ that a restart interrupts.
   that fails before it has a record leaves the daemon running, the version
   ready again, and the user told why. An updater that says nothing within a
   minute is killed, and `recover` ends whatever it left.
+- **Nothing holds it up.** From the click on, commands that start work are
+  refused, so nothing begins that would be cut off without a word. The daemon
+  gives blocking work (a commit hook, a push, a fetch) five seconds after the
+  engine has stopped and then exits, and the updater waits ten minutes for a
+  daemon it has told: giving up earlier would leave none running.
 - **After a crash.** A daemon that finds its state fenced runs `recover`
   before it takes the state, instead of only telling the user to. If the
   update had gone through, it starts the new version's daemon the same way it
@@ -81,8 +86,8 @@ that a restart interrupts.
   `unsent-<pid>.json` in the app's local config directory: every composer's
   words, attachments and choices, the commit message, comments on pull
   requests, and which thread was shown. A window that opens takes the oldest
-  such file, puts it back once the daemon has sent its threads, and only then
-  deletes it. If it cannot be written, or the new version cannot be started,
+  such file no other window has locked, puts it back once the daemon has sent
+  its threads, and only then deletes it. If it cannot be written, or the new version cannot be started,
   the old window stays and asks the user to restart by hand; it then writes
   the file as it closes. Any other close keeps nothing, as before. The file
   crosses versions, so its parts may only be added to.

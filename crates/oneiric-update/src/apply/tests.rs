@@ -55,6 +55,8 @@ pub(super) struct FakeHost {
     behaviours: HashMap<PathBuf, Behaviour>,
     /// What `wait_for_exit` answers for each foreign PID.
     pub(super) foreign_exits: HashMap<u32, bool>,
+    /// How long one that exits takes to.
+    exit_takes: Duration,
     spawned: Vec<Spawned>,
     killed: Vec<u32>,
     detached: Vec<u32>,
@@ -86,6 +88,7 @@ impl FakeHost {
             elapsed: Duration::ZERO,
             behaviours: HashMap::new(),
             foreign_exits: HashMap::new(),
+            exit_takes: Duration::ZERO,
             spawned: Vec::new(),
             killed: Vec::new(),
             detached: Vec::new(),
@@ -130,10 +133,11 @@ impl Host for FakeHost {
             return Err(io::Error::other("access denied"));
         }
         let exits = self.foreign_exits.get(&pid).copied().unwrap_or(true);
-        if !exits {
+        if !exits || self.exit_takes > timeout {
             self.elapsed += timeout;
             return Ok(false);
         }
+        self.elapsed += self.exit_takes;
         // A daemon this host started (the old version, started again after
         // a rollback) exits when the update it asked for waits for it, and
         // lets go of the state.
@@ -461,6 +465,27 @@ fn the_daemon_is_told_once_the_update_is_recorded() {
         Some(ApplyReport::Recorded {
             update_id: "u1".into()
         })
+    );
+}
+
+/// A daemon that was told stops for the update, however long that takes it:
+/// giving up on it would leave none running.
+#[test]
+fn a_daemon_that_was_told_may_take_its_time_to_exit() {
+    let mut f = Fixture::new();
+    f.host.exit_takes = Duration::from_secs(5 * 60);
+    let mut request = f.request();
+    let outcome = apply(&f.root, &mut f.host, &request).unwrap();
+    assert!(
+        matches!(outcome, ApplyOutcome::Aborted { .. }),
+        "one that was not told may be staying: {outcome:?}"
+    );
+    request.update_id = "u2".into();
+    request.report = Some(f.root.updates_dir().join("report.json"));
+    let outcome = apply(&f.root, &mut f.host, &request).unwrap();
+    assert!(
+        matches!(outcome, ApplyOutcome::Committed { .. }),
+        "{outcome:?}"
     );
 }
 

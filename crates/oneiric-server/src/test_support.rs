@@ -170,6 +170,8 @@ pub struct FakeInstall {
     /// How long staging takes, for a test that watches it.
     pub stage_takes: Duration,
     pub hand_over: Result<(), String>,
+    /// How long that takes.
+    pub hand_over_takes: Duration,
     pub recover: Result<(), String>,
     pub checks: u32,
     pub stages: u32,
@@ -190,6 +192,7 @@ impl FakeUpdater {
             check: Ok(ReleaseReport::UpToDate),
             stage: Ok(ReleaseReport::UpToDate),
             stage_takes: Duration::ZERO,
+            hand_over_takes: Duration::ZERO,
             hand_over: Ok(()),
             recover: Ok(()),
             checks: 0,
@@ -262,11 +265,14 @@ impl crate::updates::Updater for FakeUpdater {
     }
 
     fn hand_over(&self, version: String) -> crate::updates::Asked<()> {
-        let answer = self.with(|install| {
+        let (answer, takes) = self.with(|install| {
             install.handed_over.push(version);
-            install.hand_over.clone()
+            (install.hand_over.clone(), install.hand_over_takes)
         });
-        Box::pin(async { answer })
+        Box::pin(async move {
+            tokio::time::sleep(takes).await;
+            answer
+        })
     }
 }
 

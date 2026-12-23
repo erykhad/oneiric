@@ -106,6 +106,11 @@ pub use self::budget::{
 pub use self::host::{FreeSpace, Host, SystemHost};
 pub use self::recover::{RecoverOptions, Recovered, recover};
 
+/// How long a daemon that was told the update is recorded has to exit, at
+/// least: it is on its way out, and nothing but this update starts one
+/// again.
+const TOLD_EXIT_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
 #[derive(Debug, Clone)]
 pub struct ApplyRequest {
     /// Names the snapshot, the trial directory and the records.
@@ -123,7 +128,8 @@ pub struct ApplyRequest {
     pub config_dir: Option<PathBuf>,
     /// The daemon's `--listen`, if not the default.
     pub listen: Option<String>,
-    /// How long to wait for the old daemon to exit and release the state.
+    /// How long to wait for the old daemon to exit and release the state;
+    /// one that is told through `report` gets ten minutes to exit at least.
     pub exit_timeout: Duration,
     /// How long the trial has to report ready; `None` for
     /// [`default_ready_timeout`] of the database's size.
@@ -369,13 +375,15 @@ impl<H: Host> Run<'_, H> {
     fn execute(&mut self) -> Result<ApplyOutcome, ApplyError> {
         let mut notes = Vec::new();
         if let Some(pid) = self.request.old_daemon_pid {
-            match self.host.wait_for_exit(pid, self.request.exit_timeout) {
+            let timeout = match self.request.report {
+                Some(_) => self.request.exit_timeout.max(TOLD_EXIT_TIMEOUT),
+                None => self.request.exit_timeout,
+            };
+            match self.host.wait_for_exit(pid, timeout) {
                 Ok(true) => {}
                 Ok(false) => {
-                    let reason = format!(
-                        "the running daemon (pid {pid}) did not exit within {:?}",
-                        self.request.exit_timeout
-                    );
+                    let reason =
+                        format!("the running daemon (pid {pid}) did not exit within {timeout:?}");
                     return self.abort(reason, None);
                 }
                 // Not proof either way; the state lock decides.

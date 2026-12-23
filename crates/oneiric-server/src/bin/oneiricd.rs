@@ -263,6 +263,9 @@ async fn hold_trial_gate(
     Ok(())
 }
 
+/// How long blocking work may go on once the daemon has stopped.
+const BLOCKING_WORK_GRACE: Duration = Duration::from_secs(5);
+
 fn main() -> ExitCode {
     let args = match Args::try_parse() {
         Ok(args) => args,
@@ -320,7 +323,12 @@ fn main() -> ExitCode {
         follow_settings(changes, settings_file, log);
         run(args, config_dir, daemon_settings).await
     };
-    match runtime.block_on(daemon) {
+    let ended = runtime.block_on(daemon);
+    // Dropping the runtime would wait for blocking work without a limit: a
+    // commit hook, a push or a fetch that hangs. An update waits for this
+    // process to exit, and it had the engine's grace period already.
+    runtime.shutdown_timeout(BLOCKING_WORK_GRACE);
+    match ended {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             tracing::error!("{err:#}");

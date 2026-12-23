@@ -169,7 +169,7 @@ pub struct ClaudeServices {
 
 /// What the adapter needs of `settings`: the path they give claude
 /// (blank: claude is looked for), the model (blank: claude's own default),
-/// the permission mode and auto-resume.
+/// the permission mode, auto-resume and auto-compact.
 fn claude_config_of(settings: &Settings) -> ClaudeConfig {
     let claude = &settings.providers.claude;
     let given = |value: &Option<String>| {
@@ -694,6 +694,13 @@ impl Connection {
                 request_id,
                 command,
             }) => {
+                // Whether anything would be interrupted was asked already.
+                if self.updates_feed.installing() && starts_work(&command) {
+                    let reason = "Oneiric is restarting to update".to_owned();
+                    return self
+                        .send(&ServerMessage::Rejected { request_id, reason })
+                        .await;
+                }
                 let project = overrides::project_of(&command, &self.engine)
                     .await
                     .map_err(ConnectionError::Engine)?;
@@ -1528,6 +1535,23 @@ async fn changed<T>(
         Some(watched) => watched.changed().await,
         None => std::future::pending().await,
     }
+}
+
+/// Whether `command` starts something a restart would interrupt.
+fn starts_work(command: &oneiric_protocol::WireCommand) -> bool {
+    use oneiric_protocol::WireCommand;
+    matches!(
+        command,
+        WireCommand::CreateThread { .. }
+            | WireCommand::CreateThreadInWorktree { .. }
+            | WireCommand::CreateTerminalThread { .. }
+            | WireCommand::RetryWorktreeSetup { .. }
+            | WireCommand::SkipWorktreeSetup { .. }
+            | WireCommand::RunGitAction { .. }
+            | WireCommand::SendMessage { .. }
+            | WireCommand::SendQueuedMessageNow { .. }
+            | WireCommand::RetryTurn { .. }
+    )
 }
 
 /// Do an `install_update`: with `ask`, only if nothing would be

@@ -2,7 +2,7 @@
 //! command's, unless they are another's already, which is asked about
 //! first.
 
-use super::{Binding, Command, Keymap, Keys, MAC};
+use super::{Binding, Command, Context, Keymap, Keys, MAC};
 
 /// Keys as they were pressed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -164,6 +164,25 @@ fn refusal(press: &Press) -> Option<String> {
 
 /// What giving `binding` its keys costs in `keymap`, for people.
 fn cost(keymap: &Keymap, binding: &Binding, fields_use: bool) -> Option<String> {
+    let clash = clash(keymap, binding);
+    if !fields_use || !binding.context.has_fields() {
+        return clash;
+    }
+    let label = binding.keys.label();
+    if binding.context == Context::Anywhere {
+        // A binding for everywhere comes before a field's own.
+        let lost = format!("{label} edits text, and text fields would lose it.");
+        return Some(clash.map_or(lost.clone(), |clash| format!("{lost} {clash}")));
+    }
+    clash.or_else(|| {
+        Some(format!(
+            "{label} edits text, so this would not work while you type in a field."
+        ))
+    })
+}
+
+/// The other commands that have `binding`'s keys in `keymap`, for people.
+fn clash(keymap: &Keymap, binding: &Binding) -> Option<String> {
     let label = binding.keys.label();
     let context = binding.context;
     let (lost, shared): (Vec<&Binding>, Vec<&Binding>) = keymap
@@ -194,6 +213,5 @@ fn cost(keymap: &Keymap, binding: &Binding, fields_use: bool) -> Option<String> 
             names(&shared)
         ));
     }
-    (fields_use && context.has_fields())
-        .then(|| format!("{label} edits text, so this would not work while you type in a field."))
+    None
 }

@@ -17,9 +17,10 @@ use std::time::{Duration, SystemTime};
 use oneiric_client::{Client, Incoming, Reply, Resume};
 use oneiric_core::{Event, ThreadId, Timestamp};
 use oneiric_install::custody::{DbLock, Fencing as _, UpdateFence, read_fence};
-use oneiric_process::{ProcessTree, Spawn};
-use oneiric_protocol::ServerMessage;
+use oneiric_process::{ProcessTree, Spawn, resolve_program};
+use oneiric_protocol::git::WireGitAction;
 use oneiric_protocol::updates::{WireUpdate, WireUpdateState};
+use oneiric_protocol::{ProjectId, ServerMessage, WireCommand};
 use oneiric_store::Store;
 use oneiric_update::journal::{self, Phase, Snapshot, UpdatePaths, UpdateRecord};
 use oneiric_update::layout::{APP, DAEMON, InstallRoot, UPDATER, exe};
@@ -308,6 +309,76 @@ async fn a_daemon_replaces_itself_with_a_signed_release() {
         .filter(|name| name.starts_with("handover"))
         .collect();
     assert!(left.is_empty(), "{left:?}");
+}
+
+/// The user updates over a commit whose hook hangs: the daemon does not
+/// wait for it, so there is one again.
+#[tokio::test]
+async fn a_git_action_that_hangs_does_not_keep_the_update_waiting() {
+    let install = Install::new();
+    install.publish("0.2.0", Path::new(DAEMON_BIN));
+    let root = install.dir.path().join("app");
+    std::fs::create_dir_all(&root).unwrap();
+    let git = |args: &[&str]| {
+        let run = Spawn::background(resolve_program("git").unwrap())
+            .current_dir(&root)
+            .args(args.iter().copied())
+            .run()
+            .unwrap();
+        assert!(run.success(), "git {args:?}: {run:?}");
+    };
+    git(&["init", "-q", "-b", "main"]);
+    git(&["config", "user.email", "test@example.com"]);
+    git(&["config", "user.name", "Test"]);
+    std::fs::write(root.join("a.txt"), "a").unwrap();
+    git(&["add", "."]);
+    let hook = root.join(".git").join("hooks").join("pre-commit");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(&hook, "#!/bin/sh\necho > started\nsleep 1000\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let running = install.start();
+    let (mut client, _) = running.connect().await;
+    let project_id = ProjectId::new(1);
+    for command in [
+        WireCommand::CreateProject {
+            root: root.to_str().unwrap().to_owned(),
+            name: None,
+        },
+        WireCommand::CreateThread {
+            setup: Default::default(),
+            issue: None,
+            model: None,
+            title: "t".into(),
+            project_id: Some(project_id),
+        },
+        WireCommand::RunGitAction {
+            thread_id: oneiric_protocol::ThreadId::new(1),
+            action: WireGitAction::Commit,
+            message: Some("Add a".into()),
+            new_branch: false,
+        },
+    ] {
+        client.send_command(command, ()).await.unwrap();
+    }
+    let deadline = tokio::time::Instant::now() + PATIENCE;
+    while !root.join("started").exists() {
+        assert!(tokio::time::Instant::now() < deadline, "no commit began");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    client.check_for_updates().await.unwrap();
+    until(&mut client, |state| {
+        matches!(state, WireUpdateState::Ready { .. })
+    })
+    .await;
+    client.install_update(false, ()).await.unwrap();
+    while client.next_message().await.is_ok() {}
+
+    let (_client, update) = running.connect().await;
+    assert_eq!(update.version, "0.2.0");
 }
 
 /// The new version does not even start: the old one comes back on the same

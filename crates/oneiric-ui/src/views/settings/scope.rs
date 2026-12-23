@@ -121,6 +121,8 @@ impl SettingsView {
 
 /// `menu` with the choices `options`, each showing its settings in `view`.
 fn scopes(menu: PopupMenu, options: &[ScopeOption], view: &WeakEntity<SettingsView>) -> PopupMenu {
+    // There can be any number of projects.
+    let menu = menu.scrollable(true).max_h(px(360.));
     options.iter().fold(menu, |menu, option| {
         let (view, scope) = (view.clone(), option.scope);
         menu.item(

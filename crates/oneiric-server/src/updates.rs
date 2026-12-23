@@ -194,6 +194,11 @@ impl Updates {
         self.shared.now.subscribe()
     }
 
+    /// Whether a version is being installed: this daemon is about to stop.
+    pub(crate) fn installing(&self) -> bool {
+        matches!(self.shared.state(), WireUpdateState::Installing { .. })
+    }
+
     /// Check now, whatever `updates.auto` says; nothing while a check runs
     /// already, or one makes no sense.
     pub(crate) fn check_now(&self) {

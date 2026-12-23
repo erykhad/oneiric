@@ -318,6 +318,39 @@ async fn an_updater_that_refuses_leaves_the_daemon_running_and_the_version_ready
     again.until_ready("0.2.0").await;
 }
 
+/// What is started once the hand-over is under way would be cut off
+/// without a word: it is refused, and the client keeps the text.
+#[tokio::test]
+async fn nothing_new_starts_while_a_version_is_installed() {
+    let updater = FakeUpdater::offering("0.2.0");
+    updater.with(|install| install.hand_over_takes = Duration::from_secs(2));
+    let mut daemon = TestDaemon::start_with_updater(updater, often()).await;
+    let mut client = Watcher::connect(&daemon).await;
+    client.until_ready("0.2.0").await;
+    client.0.install_update(true, ()).await.unwrap();
+    client
+        .until(|state| matches!(state, WireUpdateState::Installing { .. }))
+        .await;
+    let start = WireCommand::CreateThread {
+        setup: Default::default(),
+        issue: None,
+        model: None,
+        title: "t".into(),
+        project_id: None,
+    };
+    client.0.send_command(start, ()).await.unwrap();
+    let reply = loop {
+        if let Incoming::Reply((), reply) = client.next().await {
+            break reply;
+        }
+    };
+    assert_eq!(
+        reply,
+        Reply::Rejected("Oneiric is restarting to update".into())
+    );
+    daemon.until_stopped().await;
+}
+
 /// Agent work is never cut off without asking first.
 #[tokio::test]
 async fn an_update_asks_while_a_thread_works() {

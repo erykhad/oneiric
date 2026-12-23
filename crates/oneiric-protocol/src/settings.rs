@@ -280,8 +280,8 @@ pub struct ClaudeSettings {
         extend("x-oneiric-scope" = "user", "x-oneiric-project" = true)
     )]
     pub auto_resume: bool,
-    /// Claude summarizes a long conversation before its context is full, and
-    /// goes on. Off, a thread stops once it is full.
+    /// Claude summarizes a long conversation before its context is full.
+    /// This applies instead of Claude's own auto-compact setting.
     #[schemars(
         title = "Auto-compact",
         extend("x-oneiric-scope" = "user", "x-oneiric-project" = true)

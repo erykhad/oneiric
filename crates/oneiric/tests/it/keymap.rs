@@ -14,8 +14,8 @@ use oneiric::keymap_file::FILE_NAME;
 use oneiric::test_support::{Daemon, click, open_root, wait_for_app};
 use oneiric_ui::elements::selector;
 use oneiric_ui::keymap;
-use oneiric_ui::view_model::keymap::commands::{ADD_PROJECT, COMMAND_PALETTE};
-use oneiric_ui::view_model::keymap::{COMMAND_IDS, Keymap};
+use oneiric_ui::view_model::keymap::commands::{ADD_PROJECT, COMMAND_PALETTE, OPEN_SETTINGS};
+use oneiric_ui::view_model::keymap::{COMMAND_IDS, Change, Keymap, Keys, command_at};
 use oneiric_ui::view_model::settings::SectionId;
 
 use super::settings_window::{OPEN_SETTINGS_KEY, leak, settings_window};
@@ -147,6 +147,35 @@ fn a_recorded_shortcut_works_at_once_and_is_kept(cx: &mut TestAppContext) {
 }
 
 /// Esc leaves the shortcut as it was, and the window open.
+/// Why the page warns of it: a shortcut for everywhere takes its key from
+/// the fields, and only that.
+#[gpui::test]
+fn a_shortcut_for_everywhere_takes_its_key_from_fields(cx: &mut TestAppContext) {
+    let daemon = Daemon::start();
+    let (app, cx) = open(cx, &daemon);
+    let text = |cx: &mut VisualTestContext| {
+        cx.update(|_, cx| app.read(cx).workspace().read(cx).composer_text(cx))
+    };
+    cx.simulate_input("abc");
+    let bind = |cx: &mut VisualTestContext, id: &str| {
+        let command = command_at(id).unwrap();
+        let keymap = Keymap::with_changes(&[Change {
+            context: command.context,
+            keys: Keys::parse("backspace").unwrap(),
+            command: Some(command),
+        }]);
+        cx.update(|_, cx| keymap::set(keymap, cx));
+    };
+    bind(cx, COMMAND_PALETTE);
+    cx.simulate_keystrokes("backspace");
+    assert_eq!(text(cx), "ab", "the field comes first");
+    bind(cx, OPEN_SETTINGS);
+    cx.simulate_keystrokes("backspace");
+    cx.run_until_parked();
+    assert_eq!(text(cx), "ab");
+    assert!(cx.update(|_, cx| app.read(cx).settings_window()).is_some());
+}
+
 #[gpui::test]
 fn esc_cancels_a_recording(cx: &mut TestAppContext) {
     let daemon = Daemon::start();

@@ -584,17 +584,11 @@ impl AppView {
                 self.set_status(ConnectionStatus::Disconnected(reason), cx);
             }
             Update::Snapshot { projects, threads } => {
-                let unsent = self.unsent.restore();
-                let put_back = unsent.is_some();
                 self.workspace.update(cx, |view, cx| {
                     view.show_snapshot(&projects, &threads, window, cx);
-                    if let Some(unsent) = unsent {
-                        view.restore_unsent(unsent, window, cx);
-                    }
+                    self.unsent
+                        .restore(|unsent| view.restore_unsent(unsent, window, cx));
                 });
-                if put_back {
-                    self.unsent.forget();
-                }
                 self.list_projects(cx);
             }
             Update::ProjectUpserted(project) => {

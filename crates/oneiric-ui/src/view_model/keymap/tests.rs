@@ -368,6 +368,10 @@ fn keys_a_text_field_uses_are_asked_about() {
     let mut recording = Recording::new(command(NEW_THREAD), None);
     assert_eq!(recording.press(&edits, &default), Pressed::Waiting);
     assert!(recording.prompt().0.contains("while you type in a field"));
+    // One for everywhere comes before the field's own.
+    let mut recording = Recording::new(command(OPEN_SETTINGS), None);
+    assert_eq!(recording.press(&edits, &default), Pressed::Waiting);
+    assert!(recording.prompt().0.contains("text fields would lose it"));
     // Nothing is typed in fields where this one acts.
     let mut recording = Recording::new(command(CLOSE_TERMINAL), None);
     let pressed = recording.press(&edits, &default);
