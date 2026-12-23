@@ -5,6 +5,7 @@
 //! up all happen here, so what a client is sent always matches the
 //! projection.
 
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use oneiric_core::{
@@ -59,12 +60,22 @@ pub(crate) enum Request {
         thread_id: ThreadId,
         reply: oneshot::Sender<Result<WorkingFolder, oneiric_core::DecideError>>,
     },
+    WorkingThreads {
+        reply: oneshot::Sender<BTreeSet<ThreadId>>,
+    },
     ProjectFolders {
         reply: oneshot::Sender<Vec<(ThreadId, WorkingFolder)>>,
     },
     ProjectRoot {
         project_id: ProjectId,
         reply: oneshot::Sender<Option<ProjectRoot>>,
+    },
+    ProjectRootOf {
+        thread_id: ThreadId,
+        reply: oneshot::Sender<Option<ProjectRoot>>,
+    },
+    ProjectRoots {
+        reply: oneshot::Sender<Vec<(ProjectId, ProjectRoot)>>,
     },
     /// Stop the engine (see [`crate::EngineHandle::shutdown`]); `reply`
     /// is answered once it has stopped and closed the store.
@@ -221,12 +232,26 @@ impl<C: Clock> Actor<C> {
             Request::GitFolder { thread_id, reply } => {
                 let _ = reply.send(oneiric_core::git_folder(&self.state, thread_id));
             }
+            Request::WorkingThreads { reply } => {
+                let mut working: BTreeSet<ThreadId> =
+                    self.state.working_threads().into_iter().collect();
+                working.extend(self.tasks.running());
+                let _ = reply.send(working);
+            }
             Request::ProjectFolders { reply } => {
                 let _ = reply.send(self.state.project_folders());
             }
             Request::ProjectRoot { project_id, reply } => {
                 let root = self.state.projects.get(&project_id);
                 let _ = reply.send(root.map(|project| project.root.clone()));
+            }
+            Request::ProjectRootOf { thread_id, reply } => {
+                let _ = reply.send(self.state.project_root_of(thread_id).cloned());
+            }
+            Request::ProjectRoots { reply } => {
+                let projects = self.state.projects.values();
+                let roots = projects.map(|project| (project.id, project.root.clone()));
+                let _ = reply.send(roots.collect());
             }
             // `run` stops on it before handing requests here.
             Request::Shutdown { .. } => {}
@@ -237,6 +262,9 @@ impl<C: Clock> Actor<C> {
         match message {
             Internal::Report { command, reply } => {
                 let _ = reply.send(self.execute(&command, None));
+            }
+            Internal::ProjectRootOf { thread_id, reply } => {
+                let _ = reply.send(self.state.project_root_of(thread_id).cloned());
             }
             Internal::Finished { id, command } => self.finish(id, command),
         }

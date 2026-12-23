@@ -4597,9 +4597,11 @@ dependencies = [
  "gpui-component",
  "gpui_platform",
  "image",
+ "jsonc-parser",
  "oneiric",
  "oneiric-client",
  "oneiric-install",
+ "oneiric-process",
  "oneiric-protocol",
  "oneiric-server",
  "oneiric-ui",
@@ -4775,6 +4777,7 @@ dependencies = [
  "clap",
  "dirs",
  "jsonc-parser",
+ "minisign",
  "oneiric-client",
  "oneiric-core",
  "oneiric-engine",
@@ -4798,6 +4801,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "whoami",
+ "zip",
 ]
 
 [[package]]

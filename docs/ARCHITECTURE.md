@@ -28,20 +28,20 @@ WebSocket protocol to it. This is the shape T3 Code uses; see
 | `oneiric-protocol` | Wire messages, `PROTOCOL_VERSION`, JSON Schema | Contain behaviour or depend on the domain (`oneiric-core`) |
 | `oneiric-store` | The SQLite event log and its outbox, their on-disk formats (pinned by tests) and every SQL statement, including snapshot and restore under the database lock | Know about the network or updates |
 | `oneiric-engine` | The orchestrator thread; command ordering; publishing; the effect worker and the `Executor` interface real executors implement; each client's resume stream (where it starts, what it missed, live changes); threads' transcripts, a page of turns at a time and each change as it is committed; threads' tasks and subagents' conversations | Open sockets, depend on UI |
-| `oneiric-server` | WebSocket protocol and handshake, the one mapping between domain and wire types; the Claude provider's executor (`ClaudeExecutor`: runs `Effect::RunTurn` and `Effect::ResumeTurn` on a thread's `claude`, the one mapping between adapter events and commands); the daemon's executor (`DaemonExecutor`: making threads' worktrees from their start point and removing them through `oneiric-git`, reading an issue for a first message through `oneiric-github`, git actions, the rest on `ClaudeExecutor`); drafting a thread's commit message (a query: its working folder from the engine, its changes through `oneiric-git`, the message from the adapter's `CommitDrafter`; ADR 0016); reading the followed thread's git status for each connection (`git_status`); every thread's terminals and scripts (`Terminals`, ADR 0027), kept in the state directory's `terminals`; the daemon-wide GitHub monitor (`github`: every shown thread's pull request in one query through `oneiric-github`, while clients watch, with `gh`'s setup and the user's `git` found and its version through `oneiric-git`; ADR 0020); the Pull requests panel's follower for each connection (`pull_requests`: the pull requests of the branches one thread works on, and one pull request in full, on demand) and what a client does to a pull request (ADR 0023); the `oneiricd` binary and its graceful shutdown; `TestDaemon` (optionally on a fake `claude`) behind `test-support` | Decide anything itself |
-| `oneiric-settings` | The daemon's `settings.json`: reading it as JSONC into `oneiric_protocol::settings::Settings`, a default for whatever it cannot use, and a problem for each; watching it and keeping the last good settings when a change leaves it unusable; writing one setting while keeping the rest of the file (ADR 0006) | Know about the protocol's messages or the engine |
+| `oneiric-server` | WebSocket protocol and handshake, the one mapping between domain and wire types; the Claude provider's executor (`ClaudeExecutor`: runs `Effect::RunTurn` and `Effect::ResumeTurn` on a thread's `claude`, the one mapping between adapter events and commands); the daemon's executor (`DaemonExecutor`: making threads' worktrees from their start point and removing them through `oneiric-git`, reading an issue for a first message through `oneiric-github`, git actions, the rest on `ClaudeExecutor`); drafting a thread's commit message (a query: its working folder from the engine, its changes through `oneiric-git`, the message from the adapter's `CommitDrafter`; ADR 0016); reading the followed thread's git status for each connection (`git_status`); fetching the repositories clients watch in the background, if the settings say so (`auto_fetch`, ADR 0031); every thread's terminals and scripts (`Terminals`, ADR 0027), kept in the state directory's `terminals`; the daemon-wide GitHub monitor (`github`: every shown thread's pull request in one query through `oneiric-github`, while clients watch, with `gh`'s setup and the user's `git` found and its version through `oneiric-git`; ADR 0020); the Pull requests panel's follower for each connection (`pull_requests`: the pull requests of the branches one thread works on, and one pull request in full, on demand) and what a client does to a pull request (ADR 0023); the daemon's own updates (`updates`: when to check, what clients are told, handing over to the installed `oneiric-updater`, which it runs as a process; ADR 0030); the `oneiricd` binary and its graceful shutdown; `TestDaemon` (optionally on a fake `claude`) behind `test-support` | Decide anything itself |
+| `oneiric-settings` | The daemon's `settings.json`: reading it as JSONC into `oneiric_protocol::settings::Settings`, a default for whatever it cannot use, and a problem for each; watching it and keeping the last good settings when a change leaves it unusable; writing one setting while keeping the rest of the file (ADR 0006); what the file overrides for a project, by its folder, laid over the user's settings (ADR 0028) | Know about the protocol's messages or the engine |
 | `oneiric-loopback` | The local-only request policy (no `Origin`, loopback `Host`) for every HTTP surface | Know about the protocol or GPUI |
 | `oneiric-client` | Rust protocol client used by the desktop app and tests | Depend on the engine |
 | `oneiric-ui` | GPUI views, view-models | Talk to the daemon directly |
-| `oneiric` | The shipped desktop binary and its library: `run`, the root view `AppView`, connection thread, logging, the app's client preferences (`desktop.json`) | Hold logic a view-model could, or anything dev-only |
+| `oneiric` | The shipped desktop binary and its library: `run`, the root view `AppView`, connection thread, logging, the app's client preferences (`desktop.json`) and the user's shortcuts (`keymap.json`, ADR 0029), starting itself again in the version an update made current (`relaunch`) | Hold logic a view-model could, or anything dev-only |
 | `oneiric-automation` | Dev-only: input driver, MCP control surface, the `oneiric-dev`, `gallery` and `brand-icon` binaries; `record-claude`, which records the real Claude Code CLI's protocol into `fixtures/claude-code/` | Be depended on by anything that ships |
-| `oneiric-provider-claude` | The Claude adapter (ADR 0008): finding the user's own `claude` (refusing `.cmd`/`.bat`), the tested version range (older refused, newer a warning), a session in a process tree speaking stream-json and the control protocol (`request_id` correlation with a timeout, `initialize`, `get_usage`, close stdin then kill after a grace period), tolerant decoding of its stdout, the plan-usage probe, the monitor that keeps the plan usage up to date while clients watch it, the status check (where `claude` is and how it was found, its version, the plan or platform `initialize` reports) and its monitor, the daemon's settings for Claude as what starts a `claude` reads them (`ClaudeConfig`), and a thread's run across turns (`Run`: the turn flags, the supervised permission mode, user messages, requests held until answered (tool calls, Claude's questions, its plan, which leaves plan mode with `set_permission_mode` once approved), auto-resume told at start and with `apply_flag_settings`, a turn re-run after a restart, and `RunEvent`s, its canonical events); drafting a commit message in one print-mode run with a small model and no tools (`CommitDrafter`, `UsersClaudeDrafter`; ADR 0016); behind `test-support`, a fake `claude` that plays the recordings (`testing::FakeClaude`) | Read or store Claude's credentials or config files, emulate a capability `claude` lacks, depend on the engine or the core, or be depended on by clients |
-| `oneiric-git` | Git through the user's own `git` binary (ADR 0014): making a thread's worktree on a new branch or an existing one and copying in what `.worktreeinclude` names, removing it and its branch; reading a folder's status, its branch, upstream and changed files with line counts (ADR 0015), and its commit history, local commits apart from remote ones, with who made each (ADR 0019); what a commit of a working folder would hold (`Changes`: the stat, the diff against `HEAD` cut at a line, untracked names; ADR 0016); what the git button runs: moving the changes to a new branch, staging and unstaging files, committing what is staged (or every tracked change), pushing and pulling (ADR 0017); where a folder's branch is pushed (`push_target`, ADR 0020), and every branch a worktree has had checked out (`worktree_push_targets`, ADR 0023); fetching `origin`, its default branch, checking out an existing branch tracking `origin`'s, and listing branches, for what a worktree starts from (ADR 0022); its own path and version (`git --version`), for the settings window; git's own message when it refuses | Spawn anything but through `oneiric-process`, or know about threads or the engine |
+| `oneiric-provider-claude` | The Claude adapter (ADR 0008): finding the user's own `claude` (refusing `.cmd`/`.bat`), the tested version range (older refused, newer a warning), a session in a process tree speaking stream-json and the control protocol (`request_id` correlation with a timeout, `initialize`, `get_usage`, close stdin then kill after a grace period), tolerant decoding of its stdout, the plan-usage probe, the monitor that keeps the plan usage up to date while clients watch it, the status check (where `claude` is and how it was found, its version, the plan or platform `initialize` reports) and its monitor, the daemon's settings for Claude as what starts a `claude` reads them (`ClaudeConfig`), and a thread's run across turns (`Run`: the turn flags, the supervised permission mode, user messages, requests held until answered (tool calls, Claude's questions, its plan, which leaves plan mode with `set_permission_mode` once approved), auto-resume and auto-compact told at start and with `apply_flag_settings`, a turn re-run after a restart, and `RunEvent`s, its canonical events); drafting a commit message in one print-mode run with a small model and no tools (`CommitDrafter`, `UsersClaudeDrafter`; ADR 0016); behind `test-support`, a fake `claude` that plays the recordings (`testing::FakeClaude`) | Read or store Claude's credentials or config files, emulate a capability `claude` lacks, depend on the engine or the core, or be depended on by clients |
+| `oneiric-git` | Git through the user's own `git` binary (ADR 0014): making a thread's worktree on a new branch or an existing one and copying in what `.worktreeinclude` names, removing it and its branch; reading a folder's status, its branch, upstream and changed files with line counts (ADR 0015), and its commit history, local commits apart from remote ones, with who made each (ADR 0019); what a commit of a working folder would hold (`Changes`: the stat, the diff against `HEAD` cut at a line, untracked names; ADR 0016); what the git button runs: moving the changes to a new branch, staging and unstaging files, committing what is staged (or every tracked change), pushing and pulling (ADR 0017); where a folder's branch is pushed (`push_target`, ADR 0020), and every branch a worktree has had checked out (`worktree_push_targets`, ADR 0023); fetching `origin`, its default branch, checking out an existing branch tracking `origin`'s, and listing branches, for what a worktree starts from (ADR 0022); a repository's default branch, the user's fallback included, and fetching without ever asking anyone anything (ADR 0031); its own path and version (`git --version`), for the settings window; git's own message when it refuses | Spawn anything but through `oneiric-process`, or know about threads or the engine |
 | `oneiric-github` | GitHub through the user's own `gh` (ADR 0020): finding it, its version and `gh auth status`; a repository's `owner/name` from a remote's URL; every branch's pull request (number, title, state, review decision, checks rollup, base branch, URL) in one batched GraphQL query, values as variables; a repository's open issues and pull requests, searched, and one issue's text, for what a worktree starts from (ADR 0022); for the Pull requests panel, the pull requests of a thread's branches, one pull request in full (people, labels, body, checks, commits, files, review threads, timeline, the stack it sits in, whether it can be merged), its diffs, what its details can be set to, and commenting on, editing, reviewing, merging and closing one (ADR 0023); behind `test-support`, a fake `gh` that answers as the real one does (`testing::FakeGh`) | Store or read a token, make a request of its own, spawn anything but through `oneiric-process`, or know about threads or the engine |
 | `oneiric-pty` | Terminals without the network or a window (ADR 0027): a program on a pseudo-terminal (`Pty`), its screen and scrollback kept headless and turned into text that draws them (`Screen`), telling its commands apart by the marks the shells it knows are started with (`shell`), and the variables a terminal starts with (`environment`: `.env`, a Python virtual environment, the user's, oneiric's own) | Know about threads, settings or the protocol |
-| `oneiric-process` | Spawning, waiting for and killing processes; agent processes as process trees (piped stdio, a Windows job object or a Unix process group, killed whole on stop or drop); resolving a program on `PATH`, refusing `.cmd`/`.bat`; on Windows, naming what a process it did not spawn runs (`Programs`, ADR 0027); the user's own command line run by the platform's shell in a tree, with a time limit and its output's end kept (`Script`, ADR 0021) | Kill anything it did not spawn |
+| `oneiric-process` | Spawning, waiting for and killing processes; agent processes as process trees (piped stdio, a Windows job object or a Unix process group, killed whole on stop or drop); resolving a program on `PATH`, refusing `.cmd`/`.bat`; on Windows, naming what a process it did not spawn runs (`Programs`, ADR 0027); the user's own command line run by the platform's shell in a tree, with a time limit and its output's end kept (`Script`, ADR 0021); a tool run to its end within a time limit (`Spawn::run_within`) | Kill anything it did not spawn |
 | `oneiric-update` | Release manifests, install layout, staging, the update journal, apply and recover; `oneiric-updater`, `oneiric-launcher` | Touch SQL (it calls `oneiric-store`) |
-| `oneiric-install` | What the daemon shares with the updater (and the desktop app, for its config directory): the database lock (`lock`), custody of the state (update fence, admission), how a daemon is launched (`launch`), the trial handshake files, run tokens, atomic writes, the per-user state and config directories | Do network, archive or signature work, or read update records |
+| `oneiric-install` | What the daemon shares with the updater (and the desktop app, for its config directory): the database lock (`lock`), custody of the state (update fence, admission), how a daemon is launched (`launch`), how the daemon runs the updater and what that answers (`updater`), the trial handshake files, run tokens, atomic writes, the per-user state and config directories | Do network, archive or signature work, or read update records |
 
 Planned next, each arriving with the slice that needs it: `oneiric-provider`
 (the provider trait and capabilities shared by several adapters; it comes
@@ -114,7 +114,7 @@ refusal, and the thread's row shows the worktree being made, ready or
 failed. Messages sent meanwhile wait in the queue; once it is ready every
 turn runs there. The project row remembers whether its last new thread
 asked for one (`docs/adr/0014-thread-worktrees.md`). The setup script
-the settings give when the thread is made (`git.setupScript`) is recorded
+the settings give its project when the thread is made (`git.setupScript`) is recorded
 with the request and carried by the effect; the executor reports each
 step as it starts (`StartWorktreeCopy` once git made it, then
 `StartWorktreeSetup` instead of `RecordWorktree` when there is a script),
@@ -176,7 +176,9 @@ project's root) as `git_status`, read by `oneiric-server`'s
 counts from `git diff --numstat HEAD`). It is read when the thread is
 followed, when its row changes while no turn runs (a turn ended, its
 worktree became ready), as soon as its worktree is ready mid-turn, on
-`refresh_git_status`, and after `stage_files`; never on a timer. A thread in no project, a folder
+`refresh_git_status`, after `stage_files`, when a background fetch moved
+a ref of its repository, and when the settings change the fallback for its
+default branch; never on a timer. A thread in no project, a folder
 in no repository and git failing each say so instead of listing files.
 The status carries the commits `HEAD` reaches, at most 500, newest
 first, the local ones (on no remote-tracking branch) apart from the
@@ -185,6 +187,20 @@ trailer names Claude, else the user by `user.email`, else the author's
 name (`docs/adr/0019-thread-commits.md`); the desktop's History tab
 lists them as Zed's does; a click opens a commit's changes in the
 Changes tab (its commit source).
+
+With `git.autoFetch` on (`docs/adr/0031-git-auto-fetch.md`), one monitor
+(`oneiric-server`'s `auto_fetch`) fetches the repositories of the statuses
+clients watch: the default branch's remote and the checked-out branch's
+upstream's, every `git.autoFetchInterval`, as each thread's project has
+them. Worktrees of a repository count as one. It never prompts, a failure
+is logged and backed off, and no event is recorded. The executor's git
+actions and worktrees hold their repository (`Repositories`), so a fetch
+never runs beside them.
+
+A repository's default branch is what `origin/HEAD` names, else the first
+there is of `git.fallbackBranchName`, `main` and `master`:
+`Git::default_branch`, which the status, the change sources, the background
+fetches and a worktree's start point all ask.
 
 ## Commit message drafts
 
@@ -323,8 +339,8 @@ A thread runs turns on its provider, Claude, one at a time (ADR 0008):
    from "always allow"; ADR 0013), else the mode the settings choose
    (`providers.claude.permissionMode`; `default`, supervised, unless they
    choose another), before writing the message. The executor
-   (`ClaudeExecutor::with_config`) reads the settings as each `claude`
-   starts, so a change applies to the next start of every thread that
+   (`ClaudeExecutor::with_settings`) reads the settings, as the thread's
+   project has them (ADR 0028), as each `claude` starts, so a change applies to the next start of every thread that
    keeps no mode of its own. A `claude` that cannot
    start fails the turn, with why; a mode it refuses (`auto` where it is
    not offered) fails the start with its reason and never falls back to
@@ -540,7 +556,7 @@ waits for the reset and goes on (`autoContinueAtUsageLimit`); oneiric adds
 no timer and no "continue" prompt. Whether it waits is the thread's own
 choice (`set_auto_resume { thread_id, auto_resume }`: `true`, `false`, or
 `null` to follow the setting; `AutoResumeSet`, the row's `auto_resume`),
-else the user's setting `providers.claude.autoResume` (on by default).
+else its project's setting `providers.claude.autoResume` (on by default).
 The executor passes it at each start and, when either changes while the
 thread's `claude` runs, sends `apply_flag_settings`
 (`Effect::ApplyAutoResume`, or the settings feed). Turned off while a turn
@@ -742,13 +758,16 @@ while it shows it; the subagents' says how many run. The Changes tab
 thread's `git_status` as Zed's git panel does: a header with Zed's mode
 menu ("Uncommitted", or a branch's, a commit's or a turn's changes read
 with `read_changes`, ADR 0018), the lines changed, its view options menu (list or
-tree, by path or name, grouped as tracked and untracked or not) and
-Stage All; the files
+tree, by path or name, grouped as tracked and untracked or not; the same
+client preferences as the settings window's, so `WorkspaceEvent::ChangeGitPanel`
+asks the app for a change) and Stage All; the files
 under their titles and counts, each with its kind's mark, its name, its
 folder and its line counts, or under their folders in the tree, in a
 virtualized list, the sections folding but no file or folder, each with
 a checkbox that stages it; then the git foot (`view_model::git_bar`,
-`views::git`): the branch, the commit editor, and the last commit. "No changes" when
+`views::git`): the branch, the commit editor, which hides as Zed's does
+and leaves its buttons (`view_model::git_panel::CommitEditorLayout`), and
+the last commit. "No changes" when
 clean, and a line saying why when there is no repository. The subagents pane
 (`view_model::subagents::SubagentsModel`, `views::subagents`) lists the
 selected thread's tasks as the daemon sends them with its transcript:
@@ -904,8 +923,12 @@ The main window's (`TitleBar`) runs across all three panes, as tall as
 Zed's (32px on Windows): over the sidebar, and as wide as it (it follows
 the sidebar's drag through the panel group's `ResizableState`), the
 search box; then the app's menu, the title of what the centre shows (the
-centre has no header of its own), then the account. Its empty space,
-title included, moves the window (a double-click maximizes it) through
+centre has no header of its own), after it the thread's worktree ("main"
+in the project's own folder) and branch as Zed's title bar draws them, once
+its git status is known (`WorkspaceModel::checkout`, `views::title_bar`),
+then the account. The title is cut short before those are. They are labels
+with tooltips, not buttons: the bar's empty space, the title and they
+included, moves the window (a double-click maximizes it) through
 GPUI's window control areas; buttons stay outside the drag area, since
 on Windows a drag area under a button would take its clicks.
 On Windows it ends with the caption buttons (`WindowCaptions`, shared with
@@ -927,8 +950,8 @@ The search box, or Ctrl+K, opens a command palette (gpui-component's
 commands; a command chosen there is dispatched from the workspace, as a
 menu item is.
 
-The account is an avatar with the initial of the user the daemon runs as;
-its gpui-component dropdown menu names that user and the machine, as
+The account is an avatar with the initial of the user the daemon runs as,
+or Zed's chevron if the user prefers it; its gpui-component dropdown menu names that user and the machine, as
 `welcome.machine` says (`oneiricd` reads them from the system; it is not an
 account), and its item dispatches `OpenSettings`, which `AppView` handles.
 Under the centre and right panes, the status bar starts, while the sidebar
@@ -949,10 +972,21 @@ whatever `WorkspaceModel::set_usage` was given, and is hidden without it.
 
 The settings window is a second OS window (`oneiric_ui::views::settings`),
 opened from the account menu or `Ctrl+,` (`Cmd+,` on macOS);
-opening it again brings it forward. It shows its title bar, a sidebar with search and the sections, and one row per
+opening it again brings it forward. A bar over its page says "Applying
+settings for ‹machine› / ‹project›" and chooses the project
+(`view_model::settings::scope`, ADR 0028). The model keeps the choice, and
+every row, write and Reset goes by it: with a project chosen, the values
+and statuses the daemon sent for it. What no project can override, and the
+client preferences, then only show, and the row or the page says that it
+applies to every project. With all projects, a row some override names
+them and goes there. It shows its title bar, a sidebar with search and the sections, and one row per
 setting: title, scope, a dot and Reset when the file sets it, description,
-key and control. It opens on Providers: a card per provider the daemon
-says it has (today Claude; ADR 0010), saying where it stands as the daemon checked it
+key and control. A setting with choices has them in a menu. The page is on
+base and the sidebar on mantle, as Zed's are. `log.level` is in
+`settings.json` only (`view_model::settings::FILE_ONLY`); what is wrong with
+it shows with the whole file's problems. Providers has a card per provider the daemon
+says it has, which folds away with that provider's settings (a card alone starts
+open, several start folded; `card::CardList::starts_open`). Today it is Claude (ADR 0010): the card says where it stands as the daemon checked it
 (`Ready · Claude Pro`, `Not found`, `Too old`, `No plan reported`), the
 version, where the program is and what to do, worded by
 `view_model::settings::providers` from the daemon's `providers` list, with
@@ -965,12 +999,13 @@ the daemon's status sends them (Claude's own default unsets it); and the
 default permission mode, Claude's six by their titles, with what the one
 chosen means under the row (bypass's in the warning tone); and
 auto-resume after a usage limit, a switch (gpui-component's), as every
-boolean setting is. Providers are the coding agents only. Source Control
-comes next: under "Repositories" the git settings (the worktree setup
-script, typed as a command, ADR 0021; and whether the git button asks
-before committing on the default branch); under "Version control" a
+boolean setting is; auto-compact, Claude's own `autoCompactEnabled`, is one
+too. Providers are the coding agents only. Source Control
+comes next: under "Worktrees" the setup
+script, typed as a command (ADR 0021); under "Version control" a
 card for the user's `git` (Available or Not found, its version and
-place); and under "Source control providers" one for GitHub (the user's
+place, and whether the git button asks before committing on the default
+branch); and under "Source control providers" one for GitHub (the user's
 `gh`: Authenticated as whom, or, muted, Not signed in and to run `gh auth
 login`; its version and place). They are the provider cards' shape
 (`view_model::settings::card::StatusCard`, drawn by one view), worded by
@@ -978,11 +1013,14 @@ login`; its version and place). They are the provider cards' shape
 message, which carries the `git` check; their Check again is
 `check_providers`, which checks `gh` and `git` too. The title,
 description, scope, choices (each with its title, description and
-`x-oneiric-danger`) and the control a setting takes (`x-oneiric-control`:
-`program`, `model`, `command`; a boolean is a switch) come from the settings schema (`oneiric_protocol::settings::definitions`); the window
+`x-oneiric-danger`), the control a setting takes (`x-oneiric-control`:
+`program`, `model`, `command`; a boolean is a switch, a string that is none
+of a few a field) and the other setting it shows under, with the values of
+that one it shows for (`x-oneiric-under`: a choice's name, or `true` for a
+switch that is on), come from the settings schema (`oneiric_protocol::settings::definitions`); the window
 only groups settings into sections. `AppView` owns the daemon's settings as an
 `Entity<SettingsModel>`, so the window opens up to date; the view keeps
-only its search text and section. The connection thread sends
+only its search text, its section and a shortcut being changed. The connection thread sends
 `watch_settings` on every connection and forwards `Update::Settings`; a
 choice is a `write_setting` and Reset a `reset_setting`, whose replies come
 back as `Update::SettingOutcome`, numbered apart from commands. As with
@@ -1092,15 +1130,27 @@ too. Each problem is logged, and the log
 level (`log.level`, unless `RUST_LOG` is set) follows the file live; at
 `debug` and `trace` the libraries oneiricd uses still log `info` at most.
 
+The file's `projects` key holds what projects override, by folder
+(`docs/adr/0028-project-settings.md`): settings whose schema carries
+`x-oneiric-project`. `oneiric_settings` lays each entry over the user's
+settings as it reads the file (`Loaded::settings_for`), and whatever runs
+in a thread asks for those of the thread's project. Problems with an entry
+are that project's, and logged (`overrides::report`) only if there is such
+a project. The desktop's workspace likewise goes by the thread's project
+(`view_model::workspace::settings`) for the pickers' defaults, the
+auto-resume menu and the commit guard.
+
 A client that sends `watch_settings` gets a `settings` message (the
-settings, the file's `version`, every setting's `status` and the problems
-about the whole file) at once and after every change; clients that do not
-ask get none. A setting's status says whether the file sets it, what could
+settings, the file's `version`, every setting's `status`, the problems
+about the whole file, and the settings and statuses of each project, already
+put together) at once, after every change, and when a project is added or
+removed; clients that do not ask get none. A setting's status says whether the file sets it, what could
 not be used for it (the daemon decides which setting a problem concerns,
 not the client), and what outranks the file for it: `oneiricd` reports
 `RUST_LOG` as overriding `log.level` (`DaemonSettings::overridden`).
 `reset_setting` removes one setting from the file (and a group it leaves
-empty), so it has its default. `write_setting` sets one setting by its
+empty), so it has its default. With a `project_id`, it and `write_setting`
+change the project's override instead. `write_setting` sets one setting by its
 dotted key, if the file is still at the `version` the client names (a
 SHA-256 of the file's bytes, empty when there is none; clients treat it
 as opaque): the daemon edits the file through a concrete syntax tree, so
@@ -1120,17 +1170,37 @@ setting's `x-oneiric-scope` (`machine` or `user`), is snapshot-tested like
 the protocol's.
 
 The desktop app's client preferences are not settings (ADR 0006:
-appearance belongs to the client). Today there is one, the theme: the
+appearance belongs to the client). One is the theme: the
 settings window's Appearance section chooses one of the bundled themes (the
 design canvas's palettes, all in `assets/themes/oneiric.json`), which
-`oneiric_ui::theme::set_theme` applies to every window at once. The app
-keeps it in `desktop.json` in the per-user config directory that stays on
+`oneiric_ui::theme::set_theme` applies to every window at once. The others
+come in groups (`view_model::preferences::PreferenceGroup`): a struct with
+its defaults, and a row per field that says how the settings window shows
+it. They are the terminal's (`terminal.*`, ADR 0027), the title bar's
+(`titleBar.*`) and the git panel's (`gitPanel.*`), the last two on the
+Window & Layout page. Views read a group in effect with
+`oneiric_ui::preferences::preferences`, and `set_preferences` applies one to
+every window. The app keeps what is not at its default in `desktop.json` in the per-user config directory that stays on
 the machine (`oneiric_install::default_local_config_dir`:
 `%LOCALAPPDATA%\oneiric` when installed, `.dev` in a development build),
 not with `settings.json`, which may roam. Only the app reads and writes that
 file; one that does not parse is left for the person to fix, never
 overwritten. A save still running when the app
 quits, or when its window closes first, is waited for.
+
+Shortcuts are one too (ADR 0029). `view_model::keymap::COMMANDS` is the only
+place they are written: each command's id (its GPUI action's name), title,
+group, contexts and default keys. A `Keymap` is those defaults with the
+user's changes over them; `oneiric_ui::keymap::set` puts one in effect in
+every window, replacing the app's own bindings and leaving
+gpui-component's, and `keymap::label` is what a key cap shows. The Keymap
+section lists the commands by group (`views::settings::keymap`); a click on
+a key cap takes the next keys pressed (`view_model::keymap::recording`,
+which refuses some and asks about those in use), and the search finds a
+command by its name or its keys. `AppView` keeps the changes in
+`keymap.json` beside `desktop.json` (`oneiric::keymap_file`): Zed's format,
+changed line by line so that hand edits and comments stay, not written when
+someone else changed it, and read again when a window is activated.
 
 ## Pull requests
 
@@ -1256,9 +1326,9 @@ as data (ADR 0010), like the plan usage.
 - **Settings.** Each provider has its own group, `providers.<id>`. Today
   there is `providers.claude.path` (machine): the native `claude` to run;
   unset, the daemon looks on `PATH`, then in `~/.local/bin`.
-  `DaemonSettings::claude_config` follows the settings file into a
+  `DaemonSettings::claude_config` follows the user's settings into a
   `tokio::sync::watch` of `oneiric_provider_claude::ClaudeConfig`, which
-  the run's launcher (`UsersClaude`), the usage probe (`ClaudeUsage`) and
+  the run's launcher (`UsersClaude`, for the path), the usage probe (`ClaudeUsage`) and
   the status check read at each start, so a new path applies to the next
   start.
 - **Check.** `oneiric_provider_claude::check_claude` finds `claude` (and
@@ -1393,7 +1463,7 @@ Design and trust model: `docs/adr/0004-self-built-updater.md`; releasing:
   oneiric-launcher.exe   shortcuts start this; it runs the current version's app
   version.json           {"current": "0.2.0", "previous": "0.1.0"}
   versions\<version>\    oneiric.exe, oneiricd.exe, oneiric-updater.exe
-  updates\               install id, update.lock, snapshots, pending/last update records
+  updates\               install id, update.lock, download.lock, staged.json, snapshots, pending/last update records
 
 %LOCALAPPDATA%\oneiric\state\   an installed daemon's state (kept on uninstall)
   state.sqlite           the event log; state.sqlite.lock is held by the running daemon
@@ -1411,7 +1481,8 @@ Design and trust model: `docs/adr/0004-self-built-updater.md`; releasing:
    of an update in flight are never touched. Pruning, after `activate` or a
    commit, removes only versions older than the current one, other than the
    previous one and any the pending update names, so a staged version
-   survives until it is applied.
+   survives until it is applied. `staged.json` records the archive it came
+   from, so the hourly check does not download it again.
 3. **Apply** (`oneiric-updater apply`, out of process, holding
    `updates\update.lock`): record the pending update with a fresh run
    token, wait for the old daemon's PID to exit, take the database lock (the
@@ -1436,9 +1507,41 @@ Design and trust model: `docs/adr/0004-self-built-updater.md`; releasing:
    owned while the install root that set it has its run pending, so two
    install roots on one state never lift each other's live fence.
 
-Today each step is an `oneiric-updater` subcommand. The daemon deciding when
-to update (after quiescing turns) and spawning the updater, and the protocol
-events and UI that show it, come in a later slice.
+Each step is an `oneiric-updater` subcommand, which the daemon runs (ADR
+0030; `oneiric_server::updates`):
+
+```
+oneiricd 0.1.0                          oneiric-updater
+  10 s after start, every hour,   ──►   0.1.0: status, check, stage   (--json)
+  or check_for_updates            ◄──   up to date / staged 0.2.0 / why not
+  → clients: update { ready 0.2.0 }
+  install_update { ask }
+    threads working → update_would_interrupt { threads }
+    else: installing              ──►   0.2.0: apply --wait-pid --report FILE
+                                  ◄──   FILE: recorded (pending.json is durable)
+  accepted; stops as for Ctrl+C         waits for the PID, snapshot, trial, ...
+                                        commit → oneiricd 0.2.0 serves
+                                        or roll back → oneiricd 0.1.0 serves
+```
+
+- **State.** One `WireUpdate` in a `tokio::sync::watch`, sent to clients that
+  `watch_updates`; the last word before the daemon closes its connections is
+  `installing`. After a rollback the daemon that comes back reads
+  `last-update.json` through `status` and says `install_failed`.
+- **The app** shows it on the settings' General page
+  (`view_model::updates::card`), and in the main window follows an update the
+  user started (`view_model::updates::UpdateNews`). While one is under way,
+  `AppView` looks at the install's `version.json` whenever its connection
+  changes and, once that names another version, starts the launcher and quits
+  (`oneiric::relaunch`). What the user wrote and has not sent
+  (`view_model::unsent::Unsent`) goes along in `unsent-<pid>.json`, which the
+  next window puts back after its first snapshot (`oneiric::unsent`).
+- **At start.** A daemon refused by a fence has the updater `recover`, then
+  takes the state, or starts the version that turned out current in its place
+  (`recover_at_start`).
+- **Tests.** `TestDaemon` has no updates unless started with a `FakeUpdater`;
+  `tests/it/self_update.rs` runs the real daemon and updater against a signed
+  release on a local server.
 
 ## Not built yet
 

@@ -295,7 +295,7 @@ mod tests {
     }
 
     fn commits(dir: &Path) -> Option<BranchCommits> {
-        match git().status(dir).unwrap() {
+        match git().status(dir, "main").unwrap() {
             Status::Repository(status) => status.commits.map(|commits| commits.unwrap()),
             Status::NotARepository => panic!("not a repository"),
         }

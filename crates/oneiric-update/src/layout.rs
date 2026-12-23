@@ -6,7 +6,8 @@
 //!   version.json             {"current": "0.2.0", "previous": "0.1.0"}
 //!   versions\0.1.0\          oneiric.exe, oneiricd.exe, oneiric-updater.exe
 //!   versions\0.2.0\
-//!   updates\                 install id, downloads, snapshots, update records
+//!   updates\                 install id, downloads, what is staged, snapshots,
+//!                            update records
 //! ```
 //!
 //! Versions sit side by side and the pointer file names the current one, so
@@ -24,8 +25,7 @@ use serde::{Deserialize, Serialize};
 pub use oneiric_install::POINTER_FILE;
 pub const DAEMON: &str = "oneiricd";
 pub const APP: &str = "oneiric";
-pub const UPDATER: &str = "oneiric-updater";
-pub const LAUNCHER: &str = "oneiric-launcher";
+pub use oneiric_install::updater::{LAUNCHER, UPDATER};
 /// Programs every version directory must contain.
 pub const REQUIRED_PROGRAMS: [&str; 3] = [DAEMON, APP, UPDATER];
 

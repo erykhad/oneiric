@@ -24,9 +24,12 @@ use oneiric_core::{Command, Effect, ProjectRoot, StartFrom, ThreadId, WorktreeSt
 use oneiric_engine::{EffectContext, EffectFuture, Executor, NoExecutor};
 use oneiric_git::{Git, Listed};
 use oneiric_provider_claude::CommitDrafter;
-use tokio::sync::OwnedMutexGuard;
+use oneiric_settings::Loaded;
+use tokio::sync::{OwnedMutexGuard, watch};
 
-use crate::{ClaudeExecutor, Terminals, setup, start_from};
+use crate::{
+    ClaudeExecutor, DaemonSettings, Repositories, Terminals, git_status, setup, start_from,
+};
 
 /// Each thread's lock, while one of its worktree or snapshot effects runs.
 type Busy = Arc<Mutex<HashMap<ThreadId, Arc<tokio::sync::Mutex<()>>>>>;
@@ -50,19 +53,25 @@ pub struct DaemonExecutor {
     busy: Busy,
     /// What stops a deleted thread's setup script.
     cancels: setup::Cancels,
+    /// Say what a default branch falls back to, for a worktree.
+    settings: watch::Receiver<Loaded>,
+    /// Keeps background fetches out of the repositories effects work in.
+    repositories: Repositories,
 }
 
 impl DaemonExecutor {
     /// An executor that puts threads' worktrees under `worktrees` (an
     /// absolute path), reading issues they start from through `gh`, runs
-    /// turns on `claude`, drafts commit messages with `drafter`, and closes
-    /// a thread's `terminals` before removing its worktree.
+    /// turns on `claude`, drafts commit messages with `drafter`, closes
+    /// a thread's `terminals` before removing its worktree, and starts
+    /// worktrees as `settings` have it for their project.
     pub fn new(
         claude: Option<ClaudeExecutor>,
         worktrees: PathBuf,
         drafter: Arc<dyn CommitDrafter>,
         gh: Arc<dyn oneiric_github::Gh>,
         terminals: Terminals,
+        settings: &DaemonSettings,
     ) -> Self {
         // Turns read the issues and pull requests attached to their
         // messages through the same `gh`.
@@ -78,7 +87,16 @@ impl DaemonExecutor {
             terminals,
             busy: Arc::default(),
             cancels: setup::Cancels::default(),
+            settings: settings.changes.clone(),
+            repositories: Repositories::default(),
         }
+    }
+
+    /// The repositories its effects work in, for the background fetches
+    /// that must not run there meanwhile
+    /// ([`crate::AutoFetchServices::repositories`]).
+    pub fn repositories(&self) -> Repositories {
+        self.repositories.clone()
     }
 
     /// Thread `thread_id`'s lock ([`hold`]).
@@ -118,6 +136,8 @@ impl Executor for DaemonExecutor {
                     gh: Arc::clone(&self.gh),
                     setup_script: setup_script.clone(),
                     start: start.clone(),
+                    fallback: git_status::fallback_branch(&self.settings.borrow(), Some(repo)),
+                    repositories: self.repositories.clone(),
                 };
                 let thread_id = *thread_id;
                 let held = self.hold(thread_id);
@@ -175,10 +195,12 @@ impl Executor for DaemonExecutor {
                 let held = self.hold(thread_id);
                 let busy = Arc::clone(&self.busy);
                 let terminals = self.terminals.clone();
+                let repositories = self.repositories.clone();
                 Box::pin(async move {
                     let held = held.await;
                     // Windows keeps a folder while a shell is in it.
                     terminals.forget(thread_id).await;
+                    let _working = repositories.work_in(&removal.repo).await;
                     let removed = tokio::task::spawn_blocking(move || removal.run()).await;
                     match removed {
                         Ok(Ok(())) => {}
@@ -211,7 +233,10 @@ impl Executor for DaemonExecutor {
                     new_branch: new_branch.clone(),
                 };
                 let drafter = Arc::clone(&self.drafter);
-                Box::pin(async move { Some(crate::git_actions::run(request, drafter, ctx).await) })
+                let repositories = self.repositories.clone();
+                Box::pin(async move {
+                    Some(crate::git_actions::run(request, drafter, repositories, ctx).await)
+                })
             }
             (
                 Effect::SnapshotTurn {
@@ -348,6 +373,11 @@ struct Making {
     gh: Arc<dyn oneiric_github::Gh>,
     setup_script: Option<String>,
     start: WorktreeStart,
+    /// The default branch where `origin` names none.
+    fallback: String,
+    /// Background fetches stay out of the repository until the setup
+    /// script, which may run for long.
+    repositories: Repositories,
 }
 
 impl Making {
@@ -356,11 +386,16 @@ impl Making {
     async fn run(self, cancelled: Arc<AtomicBool>, ctx: &EffectContext) -> Option<Command> {
         let thread_id = self.thread_id;
         let fail = |message: String| Some(Command::FailWorktree { thread_id, message });
+        let working = match self.start {
+            WorktreeStart::Script { .. } => None,
+            _ => self.repositories.work_in(&self.repo).await,
+        };
         let (path, copy) = match self.start {
             WorktreeStart::Add => {
                 let (repo, path, branch) = (self.repo.clone(), self.path.clone(), self.branch);
-                let from = self.from.clone();
-                if let Err(message) = blocking(move || add(&repo, &path, &branch, &from)).await {
+                let (from, fallback) = (self.from.clone(), self.fallback);
+                let made = blocking(move || add(&repo, &path, &branch, &from, &fallback));
+                if let Err(message) = made.await {
                     return fail(message);
                 }
                 let made = Command::StartWorktreeCopy {
@@ -382,6 +417,7 @@ impl Making {
                 return fail(message);
             }
         }
+        drop(working);
         // Deleted meanwhile: there is nothing to report to.
         if cancelled.load(Ordering::SeqCst) {
             return None;
@@ -435,7 +471,14 @@ async fn blocking(
 /// failed) is taken up: a worktree git already made there is kept, one
 /// it was cut off making is made again, a folder git does not know (this executor's own, in its worktrees
 /// folder) is deleted first, and a branch git made is checked out.
-fn add(repo: &Path, path: &Path, branch: &str, from: &StartFrom) -> Result<(), String> {
+/// `fallback` is [`Git::default_branch`]'s.
+fn add(
+    repo: &Path,
+    path: &Path,
+    branch: &str,
+    from: &StartFrom,
+    fallback: &str,
+) -> Result<(), String> {
     let git = Git::find().map_err(|err| err.to_string())?;
     let made = || -> Result<(), oneiric_git::GitError> {
         if path.exists() {
@@ -460,7 +503,7 @@ fn add(repo: &Path, path: &Path, branch: &str, from: &StartFrom) -> Result<(), S
                 }
             }
         }
-        start_from::check_out(&git, repo, path, branch, from)
+        start_from::check_out(&git, repo, path, branch, from, fallback)
     };
     made().map_err(|err| {
         tracing::warn!(repo = %repo.display(), %err, "could not make a worktree");
@@ -658,10 +701,24 @@ mod tests {
         let path = folder.path().join("app").join("thread-2");
         std::fs::create_dir_all(&path).unwrap();
         std::fs::write(path.join("half.txt"), "left").unwrap();
-        add(root, &path, "oneiric/thread-2", &StartFrom::CurrentCommit).unwrap();
+        add(
+            root,
+            &path,
+            "oneiric/thread-2",
+            &StartFrom::CurrentCommit,
+            "main",
+        )
+        .unwrap();
         assert_eq!(git.listed(root, &path).unwrap(), Listed::Worktree);
         assert!(!path.join("half.txt").exists());
-        add(root, &path, "oneiric/thread-2", &StartFrom::CurrentCommit).unwrap();
+        add(
+            root,
+            &path,
+            "oneiric/thread-2",
+            &StartFrom::CurrentCommit,
+            "main",
+        )
+        .unwrap();
 
         // Cut off mid-checkout, git leaves it locked and in part: it is
         // made again, on an issue's branch too, which was the thread's.
@@ -672,7 +729,7 @@ mod tests {
             base: None,
         };
         let path = folder.path().join("app").join("thread-3");
-        add(root, &path, "418-csv", &issue).unwrap();
+        add(root, &path, "418-csv", &issue, "main").unwrap();
         std::fs::write(path.join("half.txt"), "left").unwrap();
         let lock = ["worktree", "lock", path.to_str().unwrap()];
         assert!(
@@ -683,7 +740,7 @@ mod tests {
                 .unwrap()
                 .success()
         );
-        add(root, &path, "418-csv", &issue).unwrap();
+        add(root, &path, "418-csv", &issue, "main").unwrap();
         assert_eq!(git.listed(root, &path).unwrap(), Listed::Worktree);
         assert!(!path.join("half.txt").exists());
     }

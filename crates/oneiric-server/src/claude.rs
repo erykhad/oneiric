@@ -58,16 +58,15 @@ use std::time::Duration;
 
 use oneiric_core::{
     AlwaysAllow, ApprovalDecision, ApprovalRequest, Asker, Command, ContextUse, Effect, Event,
-    NewThread, NewThreads, Question, QuestionOption, RequestKind, ThreadId, Timestamp, TurnOutcome,
-    TurnUsage, UserMessage, WorkingFolder,
+    NewThread, NewThreads, ProjectRoot, Question, QuestionOption, RequestKind, ThreadId, Timestamp,
+    TurnOutcome, TurnUsage, UserMessage, WorkingFolder,
 };
 use oneiric_engine::{CommittedEvent, EffectContext, EffectFuture, Executor, NoExecutor};
 use oneiric_git::Git;
 use oneiric_github::Gh;
 use oneiric_provider_claude::{
-    ApprovalAnswer, AskKind, ClaudeConfig, ConfigFeed, DEFAULT_MODEL, GivenAnswer, Launcher,
-    Outcome, PermissionMode, Run, RunEvent, RunOptions, StartError, ThreadsAsked, ToolApproval,
-    TurnEnd, fixed_config,
+    ApprovalAnswer, AskKind, ClaudeConfig, DEFAULT_MODEL, GivenAnswer, Launcher, Outcome,
+    PermissionMode, Run, RunEvent, RunOptions, StartError, ThreadsAsked, ToolApproval, TurnEnd,
 };
 use oneiric_settings::Loaded;
 use serde_json::Map;
@@ -103,18 +102,17 @@ pub struct ClaudeExecutor {
 
 struct Inner {
     launcher: Box<dyn Launcher>,
-    /// The daemon's settings for Claude: the model and permission mode a
-    /// thread's `claude` starts with, read as each one starts.
-    config: ConfigFeed,
+    /// The daemon's settings: the model, permission mode and auto-resume a
+    /// thread's `claude` starts with, read as each one starts, and the
+    /// setup script a created thread's worktree runs, all as they are for
+    /// the thread's project.
+    settings: watch::Receiver<Loaded>,
     idle_after: Duration,
     /// Where what a turn streams goes, to the connections watching it.
     streaming: StreamingFeed,
     /// The user's `gh`, which reads the issues and pull requests attached
     /// to messages; unset, they are only named.
     gh: OnceLock<Arc<dyn Gh>>,
-    /// The daemon's settings, for the setup script a created thread's
-    /// worktree runs; unset, it runs none.
-    settings: OnceLock<watch::Receiver<Loaded>>,
     threads: Mutex<HashMap<ThreadId, Slot>>,
     next_process: AtomicU64,
     /// Where the variables a thread's programs get come from.
@@ -179,33 +177,38 @@ struct Message {
 }
 
 impl ClaudeExecutor {
-    /// Threads' `claude`s start with `claude`'s own model and the
-    /// supervised mode, whatever the settings say: for tests. The daemon
-    /// uses [`Self::with_config`].
+    /// Threads' `claude`s start with every setting at its default, whatever
+    /// the settings say: for tests. The daemon uses
+    /// [`Self::with_settings`].
     pub fn new(launcher: impl Launcher) -> Self {
         Self::with_idle_stop(launcher, IDLE_STOP_AFTER)
     }
 
-    /// Threads' `claude`s start with the model and permission mode
-    /// `config` holds as each starts (the daemon's settings for Claude).
-    pub fn with_config(launcher: impl Launcher, config: ConfigFeed) -> Self {
-        Self::build(launcher, IDLE_STOP_AFTER, config)
+    /// Threads' `claude`s start as `settings` have it for their project as
+    /// each starts, and the threads agents create run its setup script.
+    pub fn with_settings(launcher: impl Launcher, settings: &crate::DaemonSettings) -> Self {
+        Self::build(launcher, IDLE_STOP_AFTER, settings.changes.clone())
     }
 
     /// [`Self::new`], stopping idle processes after `idle_after`.
     pub fn with_idle_stop(launcher: impl Launcher, idle_after: Duration) -> Self {
-        Self::build(launcher, idle_after, fixed_config(ClaudeConfig::default()))
+        // With its sender gone, it never changes.
+        let defaults = watch::channel(Loaded::default()).1;
+        Self::build(launcher, idle_after, defaults)
     }
 
-    fn build(launcher: impl Launcher, idle_after: Duration, config: ConfigFeed) -> Self {
+    fn build(
+        launcher: impl Launcher,
+        idle_after: Duration,
+        settings: watch::Receiver<Loaded>,
+    ) -> Self {
         Self {
             inner: Arc::new(Inner {
                 launcher: Box::new(launcher),
-                config,
+                settings,
                 idle_after,
                 streaming: StreamingFeed::default(),
                 gh: OnceLock::new(),
-                settings: OnceLock::new(),
                 threads: Mutex::default(),
                 next_process: AtomicU64::new(1),
                 terminals: Mutex::default(),
@@ -230,13 +233,6 @@ impl ClaudeExecutor {
     /// (the first given stays).
     pub(crate) fn reading_github(self, gh: Arc<dyn Gh>) -> Self {
         let _ = self.inner.gh.set(gh);
-        self
-    }
-
-    /// Run the setup script `settings` give in the worktrees of threads
-    /// agents create (the first given stay).
-    pub fn reading_settings(self, settings: &crate::DaemonSettings) -> Self {
-        let _ = self.inner.settings.set(settings.changes.clone());
         self
     }
 
@@ -274,10 +270,7 @@ impl Executor for ClaudeExecutor {
                     cwd: cwd_of(folder),
                     resume: resume.clone(),
                     settings: Map::new(),
-                    effort: effort.clone(),
-                    ..self
-                        .inner
-                        .start_options(*auto_resume, *permission_mode, model.as_deref())
+                    ..RunOptions::default()
                 };
                 self.run_turn(*thread_id, message, options, ctx)
             }
@@ -305,10 +298,7 @@ impl Executor for ClaudeExecutor {
                     resume: Some(session.clone()),
                     resume_interrupted_turn: true,
                     settings: Map::new(),
-                    effort: effort.clone(),
-                    ..self
-                        .inner
-                        .start_options(*auto_resume, *permission_mode, model.as_deref())
+                    ..RunOptions::default()
                 };
                 self.run_turn(*thread_id, message, options, ctx)
             }
@@ -457,7 +447,8 @@ impl ClaudeExecutor {
 
 impl ClaudeExecutor {
     /// Register a new process for `thread_id` with `first` waiting for it,
-    /// and the future that starts and owns it.
+    /// and the future that starts and owns it. `options` hold what the
+    /// effect says of it; the rest comes from the settings as it starts.
     fn start(
         &self,
         threads: &mut HashMap<ThreadId, Slot>,
@@ -479,7 +470,8 @@ impl ClaudeExecutor {
             },
         );
         let owner = Owner {
-            config: Some(self.inner.config.clone()),
+            settings: Some(self.inner.settings.clone()),
+            project: None,
             inner: Arc::clone(&self.inner),
             thread_id,
             process,
@@ -489,11 +481,12 @@ impl ClaudeExecutor {
             thinking_since: None,
             streamed_at: None,
             auto_resume: None,
-            told_auto_resume: options.auto_resume.unwrap_or(true),
-            told_model: Some(running_model(options.model.as_deref())),
-            told_effort: Some(options.effort.clone()),
-            told_mode: Some(options.permission_mode),
-            may_bypass: options.permission_mode == PermissionMode::BypassPermissions,
+            told_auto_resume: true,
+            told_auto_compact: true,
+            told_model: None,
+            told_effort: None,
+            told_mode: None,
+            may_bypass: false,
             session: options.resume.clone(),
             folder: options.cwd.clone(),
             reopened: false,
@@ -503,26 +496,29 @@ impl ClaudeExecutor {
 }
 
 impl Inner {
-    /// What the settings say a thread's `claude` starts with now, for a
-    /// thread whose own choice of auto-resume is `auto_resume` and whose
-    /// own permission mode and model are `permission_mode` and `model`
-    /// (each `None` to follow the setting).
-    fn start_options(
-        &self,
-        auto_resume: Option<bool>,
-        permission_mode: Option<oneiric_core::PermissionMode>,
-        model: Option<&str>,
-    ) -> RunOptions {
-        let config = self.config.borrow();
+    /// The settings for Claude in the threads of the project at `project`
+    /// (of none, without one), as they are now.
+    fn config(&self, project: Option<&ProjectRoot>) -> ClaudeConfig {
+        let project = project.map(ProjectRoot::as_str);
+        crate::claude_config_of(self.settings.borrow().settings_for(project))
+    }
+
+    /// What a thread's `claude` starts with now for the turn `message`
+    /// asks for: what the thread chose itself, else what the settings say
+    /// for its `project`.
+    fn start_options(&self, project: Option<&ProjectRoot>, message: &Message) -> RunOptions {
+        let config = self.config(project);
         // `claude`'s own pick is what it runs with no model named.
-        let model = match model {
-            Some(model) => Some(model.to_owned()).filter(|model| model != DEFAULT_MODEL),
-            None => config.model.clone(),
+        let model = match &message.model {
+            Some(model) => Some(model.clone()).filter(|model| model != DEFAULT_MODEL),
+            None => config.model,
         };
         RunOptions {
             model,
-            permission_mode: permission_mode.map_or(config.permission_mode, mode_for),
-            auto_resume: Some(auto_resume.unwrap_or(config.auto_resume)),
+            effort: message.effort.clone(),
+            permission_mode: message.permission_mode.unwrap_or(config.permission_mode),
+            auto_resume: Some(message.auto_resume.unwrap_or(config.auto_resume)),
+            auto_compact: Some(config.auto_compact),
             creates_threads: true,
             ..RunOptions::default()
         }
@@ -583,11 +579,16 @@ struct Owner {
     streamed_at: Option<Instant>,
     /// The settings, followed while the process runs so a change to
     /// auto-resume reaches it; `None` once they no longer change.
-    config: Option<ConfigFeed>,
+    settings: Option<watch::Receiver<Loaded>>,
+    /// The folder of the thread's project, whose settings it follows; a
+    /// thread stays in its project.
+    project: Option<ProjectRoot>,
     /// The thread's own choice of auto-resume (`None`: the setting).
     auto_resume: Option<bool>,
     /// What `claude` was last told of auto-resume.
     told_auto_resume: bool,
+    /// What `claude` was last told of auto-compact.
+    told_auto_compact: bool,
     /// The model `claude` runs: the one it started with, or was last
     /// switched to; `None` while that is not known (it did not answer a
     /// switch).
@@ -621,7 +622,7 @@ impl Owner {
         mut self,
         mut messages: mpsc::UnboundedReceiver<Inbox>,
         previous: Option<watch::Receiver<bool>>,
-        mut options: RunOptions,
+        options: RunOptions,
     ) -> Option<Command> {
         if let Some(mut stopped) = previous {
             // A dropped sender means it is gone too.
@@ -634,6 +635,20 @@ impl Owner {
         };
         self.current = Some(first.turn);
         self.auto_resume = first.auto_resume;
+        // Without an answer the engine has stopped: started now, it could
+        // follow another's settings.
+        let Ok(project) = self.ctx.project_root_of(self.thread_id).await else {
+            return self.stopped_before_start(&first);
+        };
+        self.project = project;
+        let mut options = RunOptions {
+            cwd: options.cwd,
+            resume: options.resume,
+            resume_interrupted_turn: options.resume_interrupted_turn,
+            settings: options.settings,
+            ..self.inner.start_options(self.project.as_ref(), &first)
+        };
+        self.starts_with(&options);
         let terminals = self
             .inner
             .terminals
@@ -645,15 +660,7 @@ impl Owner {
         }
         let launched = tokio::select! {
             launched = self.inner.launcher.launch(options.clone()) => launched,
-            () = self.ctx.stopping() => {
-                self.inner.forget(self.thread_id, self.process);
-                // A turn being reopened after a wait is left for the next
-                // start to take up again, as a waiting one is.
-                if first.message.is_none() {
-                    return Some(Command::EndInterruptedTurn { thread_id: self.thread_id });
-                }
-                return self.end_current(TurnOutcome::Interrupted);
-            }
+            () = self.ctx.stopping() => return self.stopped_before_start(&first),
         };
         let mut run = match launched {
             Ok(run) => run,
@@ -681,13 +688,14 @@ impl Owner {
             let idle_deadline = idle_since.map(|since| since + self.inner.idle_after);
             tokio::select! {
                 () = self.ctx.stopping() => return self.stop(run).await,
-                changed = settings_changed(self.config.as_mut()) => {
+                changed = settings_changed(self.settings.as_mut()) => {
                     if !changed {
-                        self.config = None;
+                        self.settings = None;
                     } else if self.reopened && !self.auto_resume_now() {
                         return self.give_up_reopened(run).await;
                     } else {
                         self.tell_auto_resume(&mut run).await;
+                        self.tell_auto_compact(&mut run).await;
                     }
                 }
                 inbox = messages.recv() => {
@@ -817,6 +825,29 @@ impl Owner {
         }
     }
 
+    /// The daemon stops before `claude` was started for `first`.
+    fn stopped_before_start(&mut self, first: &Message) -> Option<Command> {
+        self.inner.forget(self.thread_id, self.process);
+        // A turn being reopened after a wait is left for the next start to
+        // take up again, as a waiting one is.
+        if first.message.is_none() {
+            return Some(Command::EndInterruptedTurn {
+                thread_id: self.thread_id,
+            });
+        }
+        self.end_current(TurnOutcome::Interrupted)
+    }
+
+    /// `claude` starts with `options`: what it need not be told again.
+    fn starts_with(&mut self, options: &RunOptions) {
+        self.told_auto_resume = options.auto_resume.unwrap_or(true);
+        self.told_auto_compact = options.auto_compact.unwrap_or(true);
+        self.told_model = Some(running_model(options.model.as_deref()));
+        self.told_effort = Some(options.effort.clone());
+        self.told_mode = Some(options.permission_mode);
+        self.may_bypass = options.permission_mode == PermissionMode::BypassPermissions;
+    }
+
     /// Tell `claude` the thread's auto-resume as it is now (the thread's
     /// choice, else the setting), if that is not what it was last told.
     /// Turned off while the turn waits for a usage limit, the turn stops
@@ -842,6 +873,25 @@ impl Owner {
         }
     }
 
+    /// Tell `claude` the setting of auto-compact as it is now, if that is
+    /// not what it was last told; a change it did not take is tried again
+    /// at the next one.
+    async fn tell_auto_compact(&mut self, run: &mut Run) {
+        let on = self.inner.config(self.project.as_ref()).auto_compact;
+        if on == self.told_auto_compact {
+            return;
+        }
+        match tokio::time::timeout(TURN_END_GRACE, run.set_auto_compact(on)).await {
+            Ok(Ok(())) => self.told_auto_compact = on,
+            Ok(Err(err)) => {
+                tracing::warn!(thread = %self.thread_id, on, %err, "claude refused the auto-compact change");
+            }
+            Err(_) => {
+                tracing::warn!(thread = %self.thread_id, on, "claude did not answer the auto-compact change");
+            }
+        }
+    }
+
     /// `message` as `claude` is given it, what it has attached read.
     async fn composed(&self, message: &UserMessage, folder: Option<PathBuf>) -> Composed {
         attachments::compose(message, folder, self.inner.gh.get().map(AsRef::as_ref)).await
@@ -860,19 +910,12 @@ impl Owner {
         let options = RunOptions {
             resume: self.session.clone(),
             resume_interrupted_turn: false,
-            effort: message.effort.clone(),
             cwd: options.cwd.clone(),
             settings: options.settings.clone(),
             permission_mode: PermissionMode::BypassPermissions,
-            ..self
-                .inner
-                .start_options(message.auto_resume, None, message.model.as_deref())
+            ..self.inner.start_options(self.project.as_ref(), message)
         };
-        self.told_auto_resume = options.auto_resume.unwrap_or(true);
-        self.told_model = Some(running_model(options.model.as_deref()));
-        self.told_effort = Some(options.effort.clone());
-        self.told_mode = Some(options.permission_mode);
-        self.may_bypass = true;
+        self.starts_with(&options);
         self.inner.launcher.launch(options).await.map_err(|err| {
             tracing::warn!(thread = %self.thread_id, %err, "claude did not start again");
             self.inner.forget(self.thread_id, self.process);
@@ -952,7 +995,7 @@ impl Owner {
     /// as it is now) before its next turn, if that is not the one it runs;
     /// or why it did not switch.
     async fn tell_model(&mut self, run: &mut Run, model: Option<String>) -> Result<(), String> {
-        let model = model.or_else(|| self.inner.config.borrow().model.clone());
+        let model = model.or_else(|| self.inner.config(self.project.as_ref()).model);
         let model = running_model(model.as_deref());
         if self.told_model.as_ref() == Some(&model) {
             return Ok(());
@@ -978,7 +1021,7 @@ impl Owner {
     /// setting.
     fn auto_resume_now(&self) -> bool {
         self.auto_resume
-            .unwrap_or_else(|| self.inner.config.borrow().auto_resume)
+            .unwrap_or_else(|| self.inner.config(self.project.as_ref()).auto_resume)
     }
 
     /// Auto-resume went off for a turn reopened after a wait, which
@@ -1214,8 +1257,9 @@ impl Owner {
     /// [`Effect::AnswerApproval`].
     async fn create_threads(&mut self, run: &mut Run, asked: ThreadsAsked) {
         let request_id = asked.request_id;
-        let settings = self.inner.settings.get();
-        let setup_script = settings.and_then(|settings| crate::setup::script(&settings.borrow()));
+        // The threads are made in this one's project.
+        let project = self.project.as_ref().map(ProjectRoot::as_str);
+        let setup_script = crate::setup::script(self.inner.settings.borrow().settings_for(project));
         let worktrees = asked.threads.iter().any(|new| new.worktree != Some(false));
         let commit = match self.folder.clone().filter(|_| worktrees) {
             Some(folder) => commit_at(folder).await,
@@ -1407,9 +1451,9 @@ fn cwd_of(folder: &WorkingFolder) -> Option<PathBuf> {
 
 /// Completes when the settings change (`true`), or when they no longer
 /// can (`false`: their sender is gone); never without them.
-async fn settings_changed(config: Option<&mut ConfigFeed>) -> bool {
-    match config {
-        Some(config) => config.changed().await.is_ok(),
+async fn settings_changed(settings: Option<&mut watch::Receiver<Loaded>>) -> bool {
+    match settings {
+        Some(settings) => settings.changed().await.is_ok(),
         None => std::future::pending().await,
     }
 }

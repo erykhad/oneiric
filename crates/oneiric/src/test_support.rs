@@ -17,16 +17,19 @@ use std::time::{Duration, Instant};
 
 use gpui::{AppContext as _, Entity, TestAppContext, VisualTestContext, px, size};
 use gpui_component::Root;
-use oneiric_client::{Client, Incoming, Resume};
-use oneiric_protocol::{ServerMessage, WireThread};
-use oneiric_server::test_support::{FakeClaude, FakeUsage, TestDaemon};
+use oneiric_client::{Client, Incoming, Reply, Resume};
+use oneiric_protocol::{ServerMessage, ThreadId, WireCommand, WireThread, WireThreadStatus};
+use oneiric_server::test_support::{FAKE_VERSION, FakeClaude, FakeUpdater, FakeUsage, TestDaemon};
+use oneiric_server::updates::UpdateOptions;
 use oneiric_ui::view_model::ConnectionStatus;
 use oneiric_ui::views::WorkspaceView;
 
 pub use oneiric_ui::test_support::{click, composer_text, status_label};
 
 use crate::AppView;
+use crate::keymap_file::KeymapFile;
 use crate::preferences::Preferences;
+use crate::unsent::UnsentFile;
 
 /// A real daemon (server, engine, SQLite store) on its own runtime.
 pub struct Daemon {
@@ -56,6 +59,33 @@ impl Daemon {
         Self { runtime, daemon }
     }
 
+    /// Have the daemon update itself through `updater` from now on, as
+    /// one of `version` that checks at once: it is started again, on the
+    /// same address and state if it is on disk.
+    pub fn restart_with_updater(&mut self, version: &str, updater: FakeUpdater) {
+        let options = UpdateOptions {
+            first_after: Duration::ZERO,
+            ..UpdateOptions::default()
+        };
+        self.runtime
+            .block_on(self.daemon.restart_as(version, updater, options));
+    }
+
+    /// A daemon on disk of [`FAKE_VERSION`] that updates itself through
+    /// `updater`, checking at once.
+    pub fn start_with_updater(updater: FakeUpdater) -> Self {
+        let runtime = Self::runtime();
+        let daemon = runtime.block_on(TestDaemon::start_on_disk());
+        let mut daemon = Self { runtime, daemon };
+        daemon.restart_with_updater(FAKE_VERSION, updater);
+        daemon
+    }
+
+    /// Wait until the daemon has stopped for an update.
+    pub fn until_stopped(&mut self) {
+        self.runtime.block_on(self.daemon.until_stopped());
+    }
+
     fn runtime() -> tokio::runtime::Runtime {
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
@@ -71,6 +101,57 @@ impl Daemon {
     /// The daemon's `settings.json`, which it follows as `oneiricd` does.
     pub fn settings_file(&self) -> std::path::PathBuf {
         self.daemon.settings_file()
+    }
+
+    /// Have a separate client send `command`; panics unless it is accepted.
+    pub fn send(&self, command: WireCommand) {
+        self.runtime.block_on(async {
+            let (mut client, _) = Client::<()>::connect(&self.url(), "other", Resume::LiveOnly)
+                .await
+                .unwrap();
+            client.send_command(command, ()).await.unwrap();
+            loop {
+                if let Incoming::Reply((), reply) = client.next_message().await.unwrap() {
+                    assert_eq!(reply, Reply::Accepted);
+                    return;
+                }
+            }
+        });
+    }
+
+    /// Have a new thread, made by a separate client, start a turn, until
+    /// its agent waits for an approval.
+    pub fn start_a_turn(&self) {
+        let commands = [
+            WireCommand::CreateThread {
+                setup: Default::default(),
+                issue: None,
+                model: None,
+                title: "at work".into(),
+                project_id: None,
+            },
+            WireCommand::SendMessage {
+                attachments: Vec::new(),
+                thread_id: ThreadId::new(1),
+                text: "go".into(),
+            },
+        ];
+        self.runtime.block_on(async {
+            let (mut client, _) = Client::connect(&self.url(), "check", Resume::LiveOnly)
+                .await
+                .unwrap();
+            for command in commands {
+                client.send_command(command, ()).await.unwrap();
+            }
+            loop {
+                if let Incoming::Message(ServerMessage::ThreadUpserted { thread, .. }) =
+                    client.next_message().await.unwrap()
+                    && thread.status == WireThreadStatus::NeedsApproval
+                {
+                    return;
+                }
+            }
+        });
     }
 
     /// The daemon's threads, read by a separate client.
@@ -113,13 +194,15 @@ pub fn open_root<'a>(
     // The connection thread wakes GPUI tasks from outside the test scheduler.
     cx.executor().allow_parking();
     cx.update(oneiric_ui::init).unwrap();
-    cx.update(crate::app::bind_keys);
     cx.update(crate::app::set_menus);
     let connection = crate::connection::start(daemon.url()).unwrap();
     let mut root = None;
     let (_, cx) = cx.add_window_view(|window, cx| {
         let preferences = Preferences::load(&config_dir);
-        let app = cx.new(|cx| AppView::new(connection, preferences, window, cx));
+        let keymap_file = KeymapFile::load(&config_dir);
+        let unsent = UnsentFile::take(&config_dir);
+        let app =
+            cx.new(|cx| AppView::new(connection, preferences, keymap_file, unsent, window, cx));
         root = Some(app.clone());
         Root::new(app, window, cx)
     });

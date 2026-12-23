@@ -4,7 +4,9 @@
 //! Every field has a default, so a file sets only what it changes. Every
 //! setting's schema carries `x-oneiric-scope`: `machine` for a setting that
 //! belongs to the daemon's machine and never leaves it, `user` for a
-//! personal preference that may later sync between daemons.
+//! personal preference that may later sync between daemons. One that a
+//! project can override also carries `x-oneiric-project: true`
+//! (`docs/adr/0028-project-settings.md`); no other can be set for one.
 //!
 //! The schema is also where a client finds what it shows for a setting:
 //! its title, its description, its scope, the values it can take (each
@@ -13,14 +15,18 @@
 //! (`x-oneiric-control`: `program` for a program to pick, `model` for one
 //! of the models its provider reports, `command` for a command line to
 //! type, `variables` for names with values, `menu` for a menu of its
-//! choices; a boolean is a switch, a list
-//! of words a line of them, and a number has its unit in `x-oneiric-unit`)
+//! choices; a boolean is a switch, a string that is none of a few a field,
+//! a list of words a line of them, and a number has its unit in
+//! `x-oneiric-unit`), and which other setting it goes under, with the
+//! values of that one it shows for (`x-oneiric-under`)
 //! ([`definitions`]), so no client writes them out again.
 
 use std::collections::BTreeMap;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+
+use crate::ProjectId;
 
 /// Every setting, as all layers add up to.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -34,6 +40,23 @@ pub struct Settings {
     pub providers: ProvidersSettings,
     /// The terminals oneiricd runs: a thread's own, and its scripts'.
     pub terminal: TerminalSettings,
+    /// Oneiric's own updates.
+    pub updates: UpdateSettings,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, rename_all = "camelCase")]
+pub struct UpdateSettings {
+    /// Checks for a new version every hour and downloads it. It is
+    /// installed only when you restart to update.
+    #[schemars(title = "Auto update", extend("x-oneiric-scope" = "machine"))]
+    pub auto: bool,
+}
+
+impl Default for UpdateSettings {
+    fn default() -> Self {
+        Self { auto: true }
+    }
 }
 
 /// How terminals run. How they look is each client's own.
@@ -43,70 +66,64 @@ pub struct TerminalSettings {
     /// The shell new terminals open with.
     #[schemars(
         title = "Shell",
-        extend("x-oneiric-scope" = "machine", "x-oneiric-control" = "menu")
+        extend("x-oneiric-scope" = "machine", "x-oneiric-project" = true, "x-oneiric-control" = "menu")
     )]
     pub shell: TerminalShell,
     /// The shell to run.
     #[schemars(
         title = "Program",
         extend(
-            "x-oneiric-scope" = "machine",
+            "x-oneiric-scope" = "machine", "x-oneiric-project" = true,
             "x-oneiric-control" = "program",
             "x-oneiric-under" = { "setting": "terminal.shell", "values": ["program", "withArguments"] }
         )
     )]
     pub program: Option<String>,
-    /// What to start it with, separated by spaces: --login for a login
-    /// shell.
+    /// What to start it with, separated by spaces, such as --login.
     #[schemars(
         title = "Arguments",
         extend(
-            "x-oneiric-scope" = "machine",
+            "x-oneiric-scope" = "machine", "x-oneiric-project" = true,
             "x-oneiric-under" = { "setting": "terminal.shell", "values": ["withArguments"] }
         )
     )]
     pub arguments: Vec<String>,
-    /// Where new terminals open. In the thread's worktree, commands never
-    /// touch another thread's files.
+    /// Where new terminals open.
     #[schemars(
         title = "Working directory",
-        extend("x-oneiric-scope" = "user", "x-oneiric-control" = "menu")
+        extend("x-oneiric-scope" = "user", "x-oneiric-project" = true, "x-oneiric-control" = "menu")
     )]
     pub working_directory: TerminalFolder,
-    /// Activates the Python virtual environment in the working directory,
-    /// if there is one: .venv, venv, .env or env.
+    /// Activates a Python virtual environment in the working directory:
+    /// .venv, venv, .env or env.
     #[schemars(
         title = "Detect virtual environment",
-        extend("x-oneiric-scope" = "user")
+        extend("x-oneiric-scope" = "user", "x-oneiric-project" = true)
     )]
     pub detect_venv: bool,
-    /// Added to every terminal, run script and command Claude runs. Values
-    /// can use $ONEIRIC_WORKTREE, $ONEIRIC_ROOT and $ONEIRIC_PORT, which
-    /// oneiricd sets. Applies to what starts after it.
+    /// Added to every terminal, script and command Claude runs. Values can
+    /// use the variables oneiricd sets itself.
     #[schemars(
         title = "Environment variables",
-        extend("x-oneiric-scope" = "machine", "x-oneiric-control" = "variables")
+        extend("x-oneiric-scope" = "machine", "x-oneiric-project" = true, "x-oneiric-control" = "variables")
     )]
     pub env: BTreeMap<String, String>,
-    /// Sets what the .env file in the project's folder does in each of its
-    /// threads' terminals and scripts, wherever they run. The file is only
-    /// read.
+    /// Sets what the .env file in the project's folder does in its threads'
+    /// terminals and scripts.
     #[schemars(
         title = "Load .env from the project root",
-        extend("x-oneiric-scope" = "user")
+        extend("x-oneiric-scope" = "user", "x-oneiric-project" = true)
     )]
     pub load_dot_env: bool,
-    /// Lines that scrolled away to keep in each terminal; 0 keeps none. New
-    /// terminals follow it.
+    /// Lines kept in each new terminal; 0 keeps none.
     #[schemars(
         title = "Max scroll history lines",
         range(max = 100_000),
         extend("x-oneiric-scope" = "user", "x-oneiric-unit" = "lines")
     )]
     pub max_scroll_history_lines: u32,
-    /// Reopens each thread's terminals with their scrollback. What was
-    /// running does not start again, but for a terminal thread's own
-    /// command.
+    /// Reopens terminals with their scrollback. What was running does not
+    /// start again, except a terminal thread's own command.
     #[schemars(
         title = "Restore terminals after a restart",
         extend("x-oneiric-scope" = "user")
@@ -170,16 +187,50 @@ pub struct GitSettings {
     /// .worktreeinclude files are copied in. Messages wait until it ends.
     #[schemars(
         title = "Setup script",
-        extend("x-oneiric-scope" = "user", "x-oneiric-control" = "command")
+        extend("x-oneiric-scope" = "user", "x-oneiric-project" = true, "x-oneiric-control" = "command")
     )]
     pub setup_script: Option<String>,
     /// Ask before the git button commits to the default branch in a
     /// project's own folder.
     #[schemars(
         title = "Confirm before committing to the default branch",
-        extend("x-oneiric-scope" = "user")
+        extend("x-oneiric-scope" = "user", "x-oneiric-project" = true)
     )]
     pub confirm_default_branch_commit: bool,
+    /// The default branch of a repository whose origin does not name one.
+    /// With no branch of this name it is main or master.
+    #[schemars(
+        title = "Fallback branch name",
+        extend("x-oneiric-scope" = "user", "x-oneiric-project" = true)
+    )]
+    pub fallback_branch_name: String,
+    /// Fetches in the background while a thread is open, so ahead and
+    /// behind counts stay true. It never asks for a password.
+    #[schemars(
+        title = "Auto fetch",
+        extend("x-oneiric-scope" = "user", "x-oneiric-project" = true)
+    )]
+    pub auto_fetch: bool,
+    /// How long to wait between two fetches, at least 15 seconds.
+    #[serde(deserialize_with = "auto_fetch_interval")]
+    #[schemars(
+        title = "Fetch every",
+        range(min = MIN_AUTO_FETCH_INTERVAL),
+        extend(
+            "x-oneiric-scope" = "user", "x-oneiric-project" = true, "x-oneiric-unit" = "seconds",
+            "x-oneiric-under" = { "setting": "git.autoFetch", "values": [true] }
+        )
+    )]
+    pub auto_fetch_interval: u32,
+}
+
+/// The least `git.autoFetchInterval`, in seconds, as Zed's.
+pub const MIN_AUTO_FETCH_INTERVAL: u32 = 15;
+
+/// Read `git.autoFetchInterval`: less than the least is the least, so
+/// clients see the interval in effect.
+fn auto_fetch_interval<'de, D: serde::Deserializer<'de>>(from: D) -> Result<u32, D::Error> {
+    u32::deserialize(from).map(|seconds| seconds.max(MIN_AUTO_FETCH_INTERVAL))
 }
 
 impl Default for GitSettings {
@@ -187,6 +238,9 @@ impl Default for GitSettings {
         Self {
             setup_script: None,
             confirm_default_branch_commit: true,
+            fallback_branch_name: "main".to_owned(),
+            auto_fetch: false,
+            auto_fetch_interval: 60,
         }
     }
 }
@@ -201,37 +255,38 @@ pub struct ProvidersSettings {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ClaudeSettings {
-    /// Where oneiricd finds claude: the absolute path of its native
-    /// program. Unset, it looks on PATH, then in ~/.local/bin, where
-    /// Claude's installer puts it.
+    /// Where oneiricd finds claude. Unset, it looks on PATH, then in
+    /// ~/.local/bin.
     #[schemars(
         title = "Claude path",
         extend("x-oneiric-scope" = "machine", "x-oneiric-control" = "program")
     )]
     pub path: Option<String>,
-    /// The model new threads start with, by the name claude gives it
-    /// (opus, sonnet). Unset, claude picks its own default (your own Claude
-    /// settings may choose it). Applies with a thread's next message,
-    /// unless the thread has a model of its own.
+    /// The model threads use unless they have one of their own. Unset,
+    /// claude picks its own default.
     #[schemars(
         title = "Default model",
-        extend("x-oneiric-scope" = "user", "x-oneiric-control" = "model")
+        extend("x-oneiric-scope" = "user", "x-oneiric-project" = true, "x-oneiric-control" = "model")
     )]
     pub model: Option<String>,
     /// Which tool calls need your approval. Applies the next time a
-    /// thread's claude starts (a new thread, or one resumed after it was
-    /// idle), until threads keep a mode of their own.
-    #[schemars(title = "Default permission mode", extend("x-oneiric-scope" = "user"))]
+    /// thread's claude starts.
+    #[schemars(title = "Default permission mode", extend("x-oneiric-scope" = "user", "x-oneiric-project" = true))]
     pub permission_mode: ClaudePermissionMode,
-    /// When your plan's usage limit stops a turn, Claude waits for the
-    /// limit to reset and goes on by itself. Off, the turn stops at the
-    /// limit and you send a message to go on. A thread can choose for
-    /// itself.
+    /// When your plan's usage limit stops a turn, Claude goes on by itself
+    /// once the limit resets. A thread can choose for itself.
     #[schemars(
         title = "Auto-resume after usage limit",
-        extend("x-oneiric-scope" = "user")
+        extend("x-oneiric-scope" = "user", "x-oneiric-project" = true)
     )]
     pub auto_resume: bool,
+    /// Claude summarizes a long conversation before its context is full.
+    /// This applies instead of Claude's own auto-compact setting.
+    #[schemars(
+        title = "Auto-compact",
+        extend("x-oneiric-scope" = "user", "x-oneiric-project" = true)
+    )]
+    pub auto_compact: bool,
 }
 
 impl Default for ClaudeSettings {
@@ -241,6 +296,7 @@ impl Default for ClaudeSettings {
             model: None,
             permission_mode: ClaudePermissionMode::default(),
             auto_resume: true,
+            auto_compact: true,
         }
     }
 }
@@ -257,13 +313,11 @@ pub enum ClaudePermissionMode {
     /// File edits go ahead without asking; other commands still ask.
     #[schemars(title = "Accept edits")]
     AcceptEdits,
-    /// Claude reads and plans without changing anything. oneiric cannot
-    /// show a plan to accept yet, so the thread stays in plan mode.
+    /// Claude reads and plans without changing anything.
     #[schemars(title = "Plan")]
     Plan,
-    /// Claude decides which tool calls need your approval. Not every
-    /// account or model offers it; where it is not offered, the thread
-    /// does not start, and says why.
+    /// Claude decides which tool calls need your approval. A thread does
+    /// not start where the account or model does not offer it.
     #[schemars(title = "Auto")]
     Auto,
     /// Anything your own Claude settings do not already allow is denied,
@@ -311,12 +365,15 @@ impl LogLevel {
 }
 
 /// How one setting stands, beyond its value: what a client shows next to
-/// it. The daemon sends one for every setting.
+/// it. The daemon sends one for every setting, for the user's settings and
+/// again for each project.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SettingStatus {
     /// The setting, as a dotted path (`log.level`).
     pub key: String,
-    /// The settings file sets it; otherwise it has its default.
+    /// The settings file sets it; otherwise it has its default. In a
+    /// project's settings: the file sets it for that project; otherwise it
+    /// is as the user has it.
     pub set_in_file: bool,
     /// What the daemon could not use from the file for this setting, and
     /// what it does instead, for people.
@@ -335,9 +392,82 @@ pub struct SettingOverride {
     pub value: String,
 }
 
-/// JSON Schema of `settings.json`, for editors.
+/// One project's settings (ADR 0028): the user's, with what the settings
+/// file overrides for its folder, already put together.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ProjectSettings {
+    pub project_id: ProjectId,
+    /// What applies in the project's threads.
+    pub settings: Settings,
+    /// Every setting's status for this project.
+    pub status: Vec<SettingStatus>,
+    /// The variables of `terminal.env` the project sets itself; the others
+    /// it has are the user's. A write of `terminal.env` for the project
+    /// holds these alone.
+    pub own_variables: Vec<String>,
+    /// What concerns the project's whole entry in the file rather than one
+    /// setting, for people.
+    pub problems: Vec<String>,
+}
+
+/// The key of `settings.json` that holds what each project overrides, by
+/// its folder. It is no setting: [`Settings`] does not have it.
+pub const PROJECTS_KEY: &str = "projects";
+
+/// JSON Schema of `settings.json`, for editors: the settings, and what a
+/// project can override of them ([`PROJECTS_KEY`]).
 pub fn json_schema() -> serde_json::Value {
+    let mut schema = settings_schema();
+    let overrides = overridable(&schema, &schema, "#");
+    if let Some(properties) = schema
+        .get_mut("properties")
+        .and_then(|properties| properties.as_object_mut())
+    {
+        properties.insert(
+            PROJECTS_KEY.to_owned(),
+            serde_json::json!({
+                "type": "object",
+                "description": "What a project has instead of the settings above, by the \
+                                project's folder.",
+                "additionalProperties": overrides.unwrap_or_default(),
+            }),
+        );
+    }
+    schema
+}
+
+fn settings_schema() -> serde_json::Value {
     serde_json::json!(schemars::schema_for!(Settings))
+}
+
+/// The groups of `node` (at `pointer` in `root`) with only the settings a
+/// project can override, each a reference to the setting itself; `None` if
+/// it holds none.
+fn overridable(
+    root: &serde_json::Value,
+    node: &serde_json::Value,
+    pointer: &str,
+) -> Option<serde_json::Value> {
+    let (node, pointer) = match node.get("$ref").and_then(|reference| reference.as_str()) {
+        Some(reference) => (resolve(root, node), reference),
+        None => (node, pointer),
+    };
+    let mut found = serde_json::Map::new();
+    for (name, property) in node.get("properties")?.as_object()? {
+        let at = format!("{pointer}/properties/{name}");
+        let schema = if property.get("x-oneiric-scope").is_none() {
+            overridable(root, property, &at)
+        } else {
+            per_project(property).then(|| serde_json::json!({ "$ref": at }))
+        };
+        found.extend(schema.map(|schema| (name.clone(), schema)));
+    }
+    (!found.is_empty()).then(|| serde_json::json!({ "type": "object", "properties": found }))
+}
+
+/// Whether a project can override the setting `property` describes.
+fn per_project(property: &serde_json::Value) -> bool {
+    property.get("x-oneiric-project").and_then(|v| v.as_bool()) == Some(true)
 }
 
 /// Where a setting applies: its `x-oneiric-scope`.
@@ -359,6 +489,8 @@ pub struct SettingDefinition {
     /// What it does, for people, as one paragraph.
     pub description: String,
     pub scope: Scope,
+    /// A project can override it (`x-oneiric-project`).
+    pub per_project: bool,
     /// The values it can take, in the schema's order, when it takes one of
     /// a fixed few; empty otherwise.
     pub choices: Vec<SettingChoice>,
@@ -373,7 +505,9 @@ pub struct SettingDefinition {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Under {
     pub setting: String,
-    pub values: Vec<String>,
+    /// As the settings hold them: a choice's name, or whether a switch is
+    /// on.
+    pub values: Vec<serde_json::Value>,
 }
 
 /// One value a setting can take, as the schema describes it.
@@ -417,8 +551,13 @@ pub enum SettingControl {
     Menu,
     /// On or off: a setting whose value is a boolean.
     Switch,
-    /// A whole number, no more than `max`, of `unit` (`x-oneiric-unit`).
+    /// Words typed as they are, never none: left blank it is `default`. A
+    /// setting whose value is a string that is none of a few.
+    Text { default: String },
+    /// A whole number, at least `min` and no more than `max`, of `unit`
+    /// (`x-oneiric-unit`).
     Number {
+        min: u64,
         max: Option<u64>,
         unit: Option<String>,
     },
@@ -431,12 +570,12 @@ pub enum SettingControl {
     Command,
 }
 
-/// Every setting, sorted by key: each property of [`json_schema`] that
+/// Every setting, sorted by key: each property of [`Settings`]' schema that
 /// carries `x-oneiric-scope`. Any other property is a group of settings,
 /// so a setting may hold an object or a map and still be one setting.
 pub fn definitions() -> Vec<SettingDefinition> {
     let mut found = Found::default();
-    let schema = json_schema();
+    let schema = settings_schema();
     walk(&schema, &schema, "", &mut found);
     found.settings.sort_by(|a, b| a.key.cmp(&b.key));
     found.settings
@@ -470,12 +609,17 @@ fn walk(root: &serde_json::Value, node: &serde_json::Value, prefix: &str, found:
             _ => None,
         };
         let target = resolve(root, property);
+        let choices = choices(target);
+        let bound = |name: &str| {
+            let given = target.get(name).or_else(|| property.get(name));
+            given.and_then(serde_json::Value::as_u64)
+        };
         match scope {
             Some(scope) => found.settings.push(SettingDefinition {
                 title: text(property, target, "title").unwrap_or_else(|| key.clone()),
                 description: text(property, target, "description").unwrap_or_default(),
                 scope,
-                choices: choices(target),
+                per_project: per_project(property),
                 under: property.get("x-oneiric-under").and_then(under),
                 control: match property.get("x-oneiric-control").and_then(|v| v.as_str()) {
                     Some("program") => SettingControl::Program,
@@ -485,17 +629,19 @@ fn walk(root: &serde_json::Value, node: &serde_json::Value, prefix: &str, found:
                     Some("variables") => SettingControl::Variables,
                     _ => match target.get("type").and_then(|v| v.as_str()) {
                         Some("boolean") => SettingControl::Switch,
+                        Some("string") if choices.is_empty() => SettingControl::Text {
+                            default: text(property, target, "default").unwrap_or_default(),
+                        },
                         Some("integer") => SettingControl::Number {
-                            max: target
-                                .get("maximum")
-                                .or_else(|| property.get("maximum"))
-                                .and_then(serde_json::Value::as_u64),
+                            min: bound("minimum").unwrap_or_default(),
+                            max: bound("maximum"),
                             unit: text(property, target, "x-oneiric-unit"),
                         },
                         Some("array") => SettingControl::Words,
                         _ => SettingControl::Plain,
                     },
                 },
+                choices,
                 key,
             }),
             None if target.get("properties").is_some() => walk(root, property, &key, found),
@@ -506,13 +652,9 @@ fn walk(root: &serde_json::Value, node: &serde_json::Value, prefix: &str, found:
 
 /// The setting `value` names and the values of it that matter.
 fn under(value: &serde_json::Value) -> Option<Under> {
-    let values = value.get("values")?.as_array()?.iter();
     Some(Under {
         setting: value.get("setting")?.as_str()?.to_owned(),
-        values: values
-            .filter_map(|v| v.as_str())
-            .map(str::to_owned)
-            .collect(),
+        values: value.get("values")?.as_array()?.clone(),
     })
 }
 
@@ -576,9 +718,13 @@ mod tests {
         assert_eq!(
             keys,
             [
+                "git.autoFetch",
+                "git.autoFetchInterval",
                 "git.confirmDefaultBranchCommit",
+                "git.fallbackBranchName",
                 "git.setupScript",
                 "log.level",
+                "providers.claude.autoCompact",
                 "providers.claude.autoResume",
                 "providers.claude.model",
                 "providers.claude.path",
@@ -592,6 +738,7 @@ mod tests {
                 "terminal.restore",
                 "terminal.shell",
                 "terminal.workingDirectory",
+                "updates.auto",
             ]
         );
         let control = |key: &str| {
@@ -603,12 +750,14 @@ mod tests {
         assert_eq!(
             control("terminal.maxScrollHistoryLines"),
             SettingControl::Number {
+                min: 0,
                 max: Some(100_000),
                 unit: Some("lines".into()),
             }
         );
+        let find = |key: &str| definitions.iter().find(|def| def.key == key).unwrap();
         assert_eq!(
-            definitions[2],
+            *find("log.level"),
             SettingDefinition {
                 key: "log.level".into(),
                 title: "Log level".into(),
@@ -616,6 +765,7 @@ mod tests {
                               log info at most. RUST_LOG, when set, wins over this."
                     .into(),
                 scope: Scope::Machine,
+                per_project: false,
                 choices: ["error", "warn", "info", "debug", "trace"]
                     .map(SettingChoice::plain)
                     .into(),
@@ -623,7 +773,7 @@ mod tests {
                 under: None,
             }
         );
-        let auto_resume = &definitions[3];
+        let auto_resume = find("providers.claude.autoResume");
         assert_eq!(
             (
                 auto_resume.title.as_str(),
@@ -636,12 +786,12 @@ mod tests {
                 SettingControl::Switch
             )
         );
-        let model = &definitions[4];
+        let model = find("providers.claude.model");
         assert_eq!(model.title, "Default model");
         assert_eq!(model.scope, Scope::User);
         assert_eq!(model.control, SettingControl::Model);
         assert!(model.choices.is_empty());
-        let path = &definitions[5];
+        let path = find("providers.claude.path");
         assert_eq!(
             (path.title.as_str(), path.scope, path.control.clone()),
             ("Claude path", Scope::Machine, SettingControl::Program)
@@ -675,6 +825,82 @@ mod tests {
         let set: Settings = serde_json::from_str(r#"{"git":{"setupScript":"pnpm i"}}"#).unwrap();
         assert_eq!(set.git.setup_script.as_deref(), Some("pnpm i"));
         assert!(set.git.confirm_default_branch_commit);
+    }
+
+    /// Fetching by itself is off until the user turns it on, and how often
+    /// means something only then: never more often than every 15 seconds.
+    #[test]
+    fn auto_fetch_is_a_switch_with_its_interval_under_it() {
+        let definitions = definitions();
+        let find = |key: &str| definitions.iter().find(|def| def.key == key).unwrap();
+        assert_eq!(find("git.autoFetch").control, SettingControl::Switch);
+        let interval = find("git.autoFetchInterval");
+        assert_eq!(interval.title, "Fetch every");
+        assert_eq!(
+            interval.control,
+            SettingControl::Number {
+                min: 15,
+                max: None,
+                unit: Some("seconds".into()),
+            }
+        );
+        assert_eq!(
+            interval.under,
+            Some(Under {
+                setting: "git.autoFetch".into(),
+                values: vec![true.into()],
+            })
+        );
+        let git = |json: &str| {
+            let settings: Settings = serde_json::from_str(json).unwrap();
+            settings.git
+        };
+        let defaults = git("{}");
+        assert_eq!(
+            (defaults.auto_fetch, defaults.auto_fetch_interval),
+            (false, 60)
+        );
+        let often = git(r#"{"git":{"autoFetch":true,"autoFetchInterval":1}}"#);
+        assert_eq!((often.auto_fetch, often.auto_fetch_interval), (true, 15));
+        let rarely = git(r#"{"git":{"autoFetchInterval":600}}"#);
+        assert_eq!(rarely.auto_fetch_interval, 600);
+    }
+
+    #[test]
+    fn the_fallback_branch_is_a_name_to_type() {
+        let definitions = definitions();
+        let fallback = definitions
+            .iter()
+            .find(|def| def.key == "git.fallbackBranchName")
+            .unwrap();
+        assert_eq!(fallback.title, "Fallback branch name");
+        assert_eq!(
+            fallback.control,
+            SettingControl::Text {
+                default: "main".into()
+            }
+        );
+        assert_eq!(Settings::default().git.fallback_branch_name, "main");
+        let texts = definitions
+            .iter()
+            .filter(|def| matches!(def.control, SettingControl::Text { .. }));
+        assert_eq!(texts.count(), 1, "no setting with choices is one");
+    }
+
+    #[test]
+    fn auto_update_is_a_switch_of_the_machine_on_by_default() {
+        let definitions = definitions();
+        let auto = definitions
+            .iter()
+            .find(|def| def.key == "updates.auto")
+            .unwrap();
+        assert_eq!(
+            (auto.title.as_str(), auto.scope, auto.control.clone()),
+            ("Auto update", Scope::Machine, SettingControl::Switch)
+        );
+        assert!(Settings::default().updates.auto);
+        let off: Settings = serde_json::from_str(r#"{"updates":{"auto":false}}"#).unwrap();
+        assert!(!off.updates.auto);
     }
 
     #[test]
@@ -736,13 +962,55 @@ mod tests {
     #[test]
     fn every_property_is_a_setting_or_a_group_of_them() {
         let mut found = Found::default();
-        let schema = json_schema();
+        let schema = settings_schema();
         walk(&schema, &schema, "", &mut found);
         assert_eq!(
             found.unscoped,
             Vec::<String>::new(),
             "give each setting an x-oneiric-scope"
         );
+    }
+
+    /// A project overrides what its code and its threads need; what belongs
+    /// to the machine's programs or the whole daemon applies to them all.
+    #[test]
+    fn some_settings_can_be_overridden_by_a_project() {
+        let shared: Vec<String> = definitions()
+            .into_iter()
+            .filter(|def| !def.per_project)
+            .map(|def| def.key)
+            .collect();
+        assert_eq!(
+            shared,
+            [
+                "log.level",
+                "providers.claude.path",
+                "terminal.maxScrollHistoryLines",
+                "terminal.restore",
+                "updates.auto",
+            ]
+        );
+    }
+
+    /// Editors are told what goes under a project's folder: the settings it
+    /// can override, each as it is described for the user.
+    #[test]
+    fn the_schema_describes_what_a_project_overrides() {
+        let schema = json_schema();
+        let project = schema
+            .pointer("/properties/projects/additionalProperties/properties")
+            .unwrap();
+        let claude = project.pointer("/providers/properties/claude/properties");
+        let claude = claude.unwrap().as_object().unwrap();
+        let mut keys: Vec<&str> = claude.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            ["autoCompact", "autoResume", "model", "permissionMode"]
+        );
+        let script = project.pointer("/git/properties/setupScript").unwrap();
+        assert_eq!(resolve(&schema, script)["title"], "Setup script");
+        assert!(project.get("log").is_none());
     }
 
     #[test]

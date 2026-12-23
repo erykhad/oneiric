@@ -243,6 +243,18 @@ impl Tasks {
         found
     }
 
+    /// The threads with a task running: a background command goes on
+    /// after the turn that started it.
+    pub(crate) fn running(&self) -> impl Iterator<Item = ThreadId> {
+        self.threads
+            .iter()
+            .filter(|(_, indexed)| {
+                let mut tasks = indexed.tasks.tasks().iter();
+                tasks.any(|task| task.state == TaskState::Running)
+            })
+            .map(|(thread_id, _)| *thread_id)
+    }
+
     /// `thread_id`'s tasks, as of the log's event `seq`.
     pub(crate) fn list(&self, thread_id: ThreadId, seq: u64) -> TaskList {
         TaskList {
@@ -473,8 +485,10 @@ mod tests {
         let store = store_with(&[task_started(TaskKind::Command)]);
         let mut tasks = learned(&store);
         assert_eq!(tasks.list(THREAD, 0).tasks[0].state, TaskState::Running);
+        assert_eq!(tasks.running().collect::<Vec<_>>(), [THREAD]);
         tasks.loaded();
         assert_eq!(tasks.list(THREAD, 0).tasks[0].state, TaskState::Lost);
+        assert_eq!(tasks.running().count(), 0);
     }
 
     #[test]

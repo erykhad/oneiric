@@ -3,6 +3,7 @@
 //! Add a test file here as a module; nextest still runs each test in a
 //! process of its own.
 
+mod auto_fetch;
 mod auto_resume;
 mod change_sources;
 mod cli;
@@ -13,7 +14,9 @@ mod git_actions;
 mod git_commits;
 mod git_status;
 mod github;
+mod project_settings;
 mod pull_requests;
+mod self_update;
 mod settings;
 mod start_from;
 mod terminals;
@@ -21,4 +24,9 @@ mod transcripts;
 mod trial;
 mod turns;
 mod update_end_to_end;
+mod updates;
 mod worktrees;
+
+/// The signed release server `oneiric-update`'s own tests use.
+#[path = "../../../oneiric-update/tests/it/common/mod.rs"]
+mod release_server;

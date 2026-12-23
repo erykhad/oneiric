@@ -16,20 +16,26 @@
 //! setting at a time, keeping the rest of the file (comments included) as
 //! it was, and only if the file is still the one the client saw
 //! ([`Loaded::version`]).
+//!
+//! The file also holds what each project overrides, by its folder
+//! ([`ProjectOverrides`], ADR 0028): [`Loaded::settings_for`] is what
+//! applies in one.
 
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 
 use jsonc_parser::ParseOptions;
-use oneiric_protocol::settings::Settings;
+use oneiric_protocol::settings::{PROJECTS_KEY, SettingDefinition, Settings};
 use serde_json::Value;
 use serde_path_to_error::Segment;
 use sha2::{Digest, Sha256};
 
+mod projects;
 mod watch;
 mod write;
 
+pub use projects::{ProjectOverrides, Refusal, RefusedOverride};
 pub use watch::{Watched, reload};
 pub use write::{SettingsWriter, WriteError};
 
@@ -70,6 +76,9 @@ pub struct Loaded {
     /// The settings the file sets (with a value they can take), as dotted
     /// keys in [`setting_keys`] order; every other setting has its default.
     pub set_in_file: Vec<String>,
+    /// What the file has for projects, each by its folder, whether or not
+    /// there is a project there ([`Loaded::overrides_for`]).
+    pub projects: Vec<ProjectOverrides>,
 }
 
 /// How one setting stands in the file.
@@ -87,19 +96,7 @@ impl Loaded {
     /// and the problems that concern it (its own value, or the group that
     /// holds it).
     pub fn setting_states(&self) -> Vec<SettingState> {
-        setting_keys()
-            .into_iter()
-            .map(|key| SettingState {
-                set_in_file: self.set_in_file.contains(&key),
-                problems: self
-                    .problems
-                    .iter()
-                    .filter(|problem| problem.concerns(&key))
-                    .cloned()
-                    .collect(),
-                key,
-            })
-            .collect()
+        states(&self.set_in_file, &self.problems)
     }
 
     /// The problems that concern the whole file rather than one setting.
@@ -112,12 +109,31 @@ impl Loaded {
     }
 }
 
+/// Every setting, in [`setting_keys`] order, where the file sets those at
+/// `set` and `problems` were found.
+fn states(set: &[String], problems: &[Problem]) -> Vec<SettingState> {
+    setting_keys()
+        .into_iter()
+        .map(|key| SettingState {
+            set_in_file: set.contains(&key),
+            problems: problems
+                .iter()
+                .filter(|problem| problem.concerns(&key))
+                .cloned()
+                .collect(),
+            key,
+        })
+        .collect()
+}
+
 impl Problem {
     /// Whether this is about the setting at dotted `key`: its value, the
     /// group that holds it, or a part of its value.
     pub fn concerns(&self, key: &str) -> bool {
-        let Self::Invalid { key: found, .. } = self else {
-            return false;
+        let found = match self {
+            Self::Invalid { key, .. } => key,
+            Self::Override(RefusedOverride { key: Some(key), .. }) => key,
+            _ => return false,
         };
         within(key, found) || within(found, key)
     }
@@ -139,14 +155,18 @@ fn setting_holding(path: &str, keys: &[String]) -> Option<String> {
 /// Every setting's dotted key (`log.level`), sorted: the settings the
 /// schema defines, not the groups that hold them.
 pub fn setting_keys() -> Vec<String> {
+    definitions()
+        .iter()
+        .map(|definition| definition.key.clone())
+        .collect()
+}
+
+/// What the schema says of every setting, in [`setting_keys`] order.
+pub(crate) fn definitions() -> &'static [SettingDefinition] {
     // Built from the schema once, not on every read of the file.
-    static KEYS: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::new(|| {
-        oneiric_protocol::settings::definitions()
-            .into_iter()
-            .map(|definition| definition.key)
-            .collect()
-    });
-    KEYS.clone()
+    static DEFINITIONS: std::sync::LazyLock<Vec<SettingDefinition>> =
+        std::sync::LazyLock::new(oneiric_protocol::settings::definitions);
+    &DEFINITIONS
 }
 
 /// The value at dotted `key` in `value`, if there is one.
@@ -166,6 +186,13 @@ pub enum Problem {
     /// One setting's value is not one it can take; that setting has its
     /// default.
     Invalid { key: String, message: String },
+    /// What the file has for projects is not one object; every project has
+    /// the user's settings.
+    Projects,
+    /// A project's override cannot be used; the project has the user's own
+    /// setting. Kept with the project's entry
+    /// ([`ProjectOverrides::problems`]), not with the file's problems.
+    Override(RefusedOverride),
     /// The file is read once and changes need a restart.
     NotWatched(String),
     /// A change left the file unusable (the problem inside, `Unreadable`
@@ -189,6 +216,12 @@ impl fmt::Display for Problem {
                 write!(f, "{what}; keeping the settings it last had")
             }
             Self::Invalid { key, message } => write!(f, "`{key}`: {message}; using its default"),
+            Self::Projects => write!(
+                f,
+                "`{PROJECTS_KEY}` must be an object of projects' folders; no project overrides \
+                 a setting"
+            ),
+            Self::Override(refused) => refused.fmt(f),
             Self::NotWatched(message) => {
                 write!(f, "{message}; changes take effect at the next start")
             }
@@ -282,11 +315,14 @@ fn interpret(text: &str) -> Loaded {
                     .into_iter()
                     .filter(|key| lookup(&value, key).is_some())
                     .collect();
+                let (projects, problem) = projects::read(&value, &settings);
+                problems.extend(problem);
                 return Loaded {
                     settings,
                     problems,
                     version: String::new(),
                     set_in_file,
+                    projects,
                 };
             }
             Err(err) => {
@@ -514,9 +550,13 @@ mod tests {
         assert_eq!(
             setting_keys(),
             [
+                "git.autoFetch",
+                "git.autoFetchInterval",
                 "git.confirmDefaultBranchCommit",
+                "git.fallbackBranchName",
                 "git.setupScript",
                 "log.level",
+                "providers.claude.autoCompact",
                 "providers.claude.autoResume",
                 "providers.claude.model",
                 "providers.claude.path",
@@ -530,6 +570,7 @@ mod tests {
                 "terminal.restore",
                 "terminal.shell",
                 "terminal.workingDirectory",
+                "updates.auto",
             ]
         );
         assert_eq!(

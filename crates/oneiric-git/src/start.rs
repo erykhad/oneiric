@@ -142,6 +142,19 @@ impl Git {
             .ok_or_else(|| GitError::Failed(format!("{ORIGIN} has no default branch.")))
     }
 
+    /// The default branch as something a new branch can start from
+    /// (`origin/main`, or `refs/heads/main` where only this repository has
+    /// it), without the network: [`Git::default_branch`]'s, `origin`'s side
+    /// of it first.
+    pub fn default_start(&self, repo: &Path, fallback: &str) -> Option<String> {
+        let branch = self.default_branch(repo, fallback)?;
+        match self.is_ref(repo, &format!("refs/remotes/{ORIGIN}/{branch}")) {
+            Ok(true) => Some(format!("{ORIGIN}/{branch}")),
+            // In full: a tag may have the same name.
+            _ => Some(format!("refs/heads/{branch}")),
+        }
+    }
+
     /// Where a new branch from the branch `branch` starts: [`ORIGIN`]'s as
     /// last fetched ([`Git::fetch_origin_branch`] first for the latest),
     /// unless the local one has commits of its own or `origin` has none.
@@ -231,7 +244,8 @@ impl Git {
         Ok(own.iter().all(u8::is_ascii_whitespace))
     }
 
-    fn is_ref(&self, repo: &Path, name: &str) -> Result<bool, GitError> {
+    /// Whether `repo` has the ref `name`, given in full.
+    pub(crate) fn is_ref(&self, repo: &Path, name: &str) -> Result<bool, GitError> {
         Ok(self
             .run(repo, ["show-ref", "--verify", "--quiet", name])
             .is_ok())
@@ -557,6 +571,20 @@ mod tests {
             git.origin_default(&work).unwrap().as_deref(),
             Some("origin/main")
         );
+    }
+
+    #[test]
+    fn a_new_branch_can_start_from_the_fallback() {
+        let Repos {
+            git, work, _dir, ..
+        } = repos();
+        let start = |fallback: &str| git.default_start(&work, fallback);
+        assert_eq!(start("feature").as_deref(), Some("origin/main"));
+        run(&git, &work, &["remote", "set-head", "origin", "--delete"]);
+        assert_eq!(start("feature").as_deref(), Some("origin/feature"));
+        run(&git, &work, &["branch", "mine"]);
+        assert_eq!(start("mine").as_deref(), Some("refs/heads/mine"));
+        assert_eq!(start("gone").as_deref(), Some("origin/main"));
     }
 
     #[test]

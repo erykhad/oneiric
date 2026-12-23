@@ -249,14 +249,14 @@ is a later item.
   database's lock file is opened without delete sharing, so it cannot be
   deleted while held (Unix cannot prevent that unlink; a known gap until
   macOS ships).
-- Known gap, for later: when `apply` fails before it has recorded the
-  update, no daemon is restarted, so the daemon-driven flow must exit only
-  after the updater confirms `pending.json` is written.
+- When `apply` fails before it has recorded the update, no daemon is
+  restarted; so the daemon exits only after the updater has confirmed that
+  `pending.json` is written (`apply --report`, ADR 0030).
 - `oneiric-install` holds what the daemon shares with the updater (trial
   handshake files, atomic writes, the per-user state directory), so the
   daemon does not link the updater's network and archive code.
 - No deltas: an update downloads the whole zip (tens of MB).
-- The daemon will decide when to update (quiescing turns first) and spawn
-  the updater; the protocol events and the UI banner are a later slice.
+- When to check, who asks and how the daemon hands over to the updater is
+  ADR 0030.
 - Static hosting means staged rollouts happen client-side, by hashing a
   random per-install id with the version.

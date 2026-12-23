@@ -130,11 +130,12 @@ async fn commands_reach_the_daemon_and_its_replies_come_back() {
             // before it was read is in it.
             Update::Snapshot { threads, .. } => created |= !threads.is_empty(),
             // Every connection watches the daemon's settings, usage,
-            // providers and GitHub.
+            // providers, GitHub and its own updates.
             Update::Settings { .. }
             | Update::Usage(_)
             | Update::Providers(_)
-            | Update::Github(_) => {}
+            | Update::Github(_)
+            | Update::Oneiric(_) => {}
             other => panic!("unexpected update {other:?}"),
         }
     }
@@ -176,8 +177,8 @@ async fn daemon_that_hangs_up_after_a_command() -> (String, tokio::task::JoinHan
             .send(Message::text(serde_json::to_string(&welcome).unwrap()))
             .await
             .unwrap();
-        // Every connection watches the settings, the usage, the providers
-        // and GitHub before it sends a command.
+        // Every connection watches the settings, the usage, the providers,
+        // GitHub and Oneiric's own updates before it sends a command.
         let command = loop {
             let message = socket.next().await.unwrap().unwrap();
             let message: ClientMessage = serde_json::from_str(message.to_text().unwrap()).unwrap();
@@ -187,6 +188,7 @@ async fn daemon_that_hangs_up_after_a_command() -> (String, tokio::task::JoinHan
                     | ClientMessage::WatchUsage
                     | ClientMessage::WatchProviders
                     | ClientMessage::WatchGithub
+                    | ClientMessage::WatchUpdates
             ) {
                 break message;
             }
@@ -262,15 +264,15 @@ async fn welcomed(updates: &mut UnboundedReceiver<Update>) -> bool {
             // A check of the providers (or a read of GitHub) the last
             // connection asked for can end at any time, so its result may
             // still be on its way.
-            Update::Providers(_) | Update::Github(_) => {}
+            Update::Providers(_) | Update::Github(_) | Update::Oneiric(_) => {}
             other => panic!("unexpected update before the welcome: {other:?}"),
         }
     }
 }
 
 /// The threads of the snapshot that must come next (the settings, the
-/// usage, the providers and GitHub, which every connection watches, may
-/// come before it).
+/// usage, the providers, GitHub and Oneiric's own updates, which every
+/// connection watches, may come before it).
 async fn thread_list(updates: &mut UnboundedReceiver<Update>) -> Vec<WireThread> {
     loop {
         match next(updates).await {
@@ -278,7 +280,8 @@ async fn thread_list(updates: &mut UnboundedReceiver<Update>) -> Vec<WireThread>
             Update::Settings { .. }
             | Update::Usage(_)
             | Update::Providers(_)
-            | Update::Github(_) => {}
+            | Update::Github(_)
+            | Update::Oneiric(_) => {}
             other => panic!("expected a snapshot, got {other:?}"),
         }
     }
@@ -299,11 +302,13 @@ async fn create_and_collect(connection: &mut connection::Connection, id: u64) ->
             }
             Update::ThreadUpserted(thread) => ids.push(thread.thread_id),
             // Every connection watches the daemon's settings, usage,
-            // providers and GitHub, again after each reconnect.
+            // providers, GitHub and its own updates, again after each
+            // reconnect.
             Update::Settings { .. }
             | Update::Usage(_)
             | Update::Providers(_)
-            | Update::Github(_) => {}
+            | Update::Github(_)
+            | Update::Oneiric(_) => {}
             other => panic!("unexpected update {other:?}"),
         }
     }
@@ -365,6 +370,7 @@ async fn settings_arrive_and_a_write_is_answered_under_its_own_id() {
     let write = SettingWrite {
         key: "log.level".into(),
         value: Some("trace".into()),
+        project: None,
         expected_version: version,
     };
     connection

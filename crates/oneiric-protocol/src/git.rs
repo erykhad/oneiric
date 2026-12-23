@@ -63,9 +63,10 @@ pub struct WireRepoStatus {
     /// How many more files differ than `files` lists; left out when none.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub omitted: u32,
-    /// The repository's default branch (`origin/HEAD`'s, else `main` or
-    /// `master`), if known: committing on it in the project's own folder
-    /// is worth a second thought.
+    /// The repository's default branch (`origin/HEAD`'s, else the first
+    /// there is of `git.fallbackBranchName`, `main` and `master`), if
+    /// known: committing on it in the project's own folder is worth a
+    /// second thought.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_branch: Option<String>,
     /// Whether there is a remote to push to. Left out while false.

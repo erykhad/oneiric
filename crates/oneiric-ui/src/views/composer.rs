@@ -21,8 +21,7 @@ use gpui::{
     Window, deferred, div, px, relative, svg, uniform_list,
 };
 use gpui_component::input::{
-    Enter, Escape, IndentInline, InlineToken, InputToken, MoveDown, MoveUp, Textarea,
-    TextareaState, ToggleCodeActions,
+    Enter, Escape, IndentInline, InlineToken, InputToken, MoveDown, MoveUp, Textarea, TextareaState,
 };
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_component::progress::ProgressCircle;
@@ -834,11 +833,6 @@ impl WorkspaceView {
                 if !this.enter_in_field(window, cx) {
                     this.send(kind, window, cx);
                 }
-            }))
-            // The field's own meaning for Ctrl+. would come first.
-            .capture_action(cx.listener(|this, _: &ToggleCodeActions, window, cx| {
-                cx.stop_propagation();
-                this.stop_turn(&StopTurn, window, cx);
             }))
             .capture_action(cx.listener(|this, _: &Escape, _, cx| {
                 if this.model.suggestions().is_some() {

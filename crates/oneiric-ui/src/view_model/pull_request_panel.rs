@@ -31,6 +31,7 @@ use oneiric_protocol::pull_requests::{
 
 use self::changes::{DiffFileRow, DiffLineRow, Diffs, LineSelection};
 use self::editing::{EditTarget, Editor, EditorBox, Picker};
+use super::unsent::UnsentComment;
 use super::{CommandOutcome, Tone, age};
 
 pub mod changes;
@@ -1629,6 +1630,25 @@ impl PullRequestPanel {
         {
             self.finish_edit(key, &target);
         }
+    }
+
+    /// The comments not sent, the comment box holding `text`.
+    pub fn unsent_comments(&self, text: &str) -> Vec<UnsentComment> {
+        let taken = self.acts.sent.as_deref() == Some(text.trim());
+        let open = self
+            .acts
+            .boxed
+            .filter(|_| !taken && !text.trim().is_empty())
+            .map(|key| (key, text));
+        let kept = self.acts.drafts.iter();
+        open.into_iter()
+            .chain(kept.map(|(key, text)| (*key, text.as_str())))
+            .map(|((thread_id, number), text)| UnsentComment {
+                thread_id,
+                number,
+                text: text.to_owned(),
+            })
+            .collect()
     }
 
     /// Keep the comment box, which holds `text`, on the pull request open:

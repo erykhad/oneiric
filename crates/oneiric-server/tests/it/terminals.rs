@@ -396,6 +396,57 @@ async fn a_shell_runs_in_the_threads_folder_for_every_client_that_looks() {
         .await;
 }
 
+/// The shell, its variables and its folder are the project's own
+/// (ADR 0028).
+#[tokio::test]
+async fn a_shell_starts_as_its_project_has_it() {
+    let daemon = TestDaemon::start_on_disk().await;
+    let root = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join(".env"), "DOTTED=dotted\n").unwrap();
+    let (shell, arguments) = shell();
+    let file = serde_json::json!({
+        "terminal": {
+            "shell": "program",
+            "program": home.path().join("no-such-shell"),
+            "workingDirectory": "home",
+            "env": { "KEPT": "users", "WON": "users" },
+        },
+        "projects": { root.path().to_str().unwrap(): { "terminal": {
+            "shell": "withArguments",
+            "program": shell,
+            "arguments": arguments,
+            "workingDirectory": "project",
+            "loadDotEnv": false,
+            "env": { "WON": "projects" },
+        } } },
+    });
+    std::fs::write(daemon.settings_file(), file.to_string()).unwrap();
+    daemon
+        .until_settings(|settings| settings.terminal.program.is_some())
+        .await;
+    let mut viewer = Viewer::connect(&daemon).await;
+    viewer.project(root.path()).await;
+    let thread = viewer.thread().await;
+    viewer.watch(thread).await;
+    let id = viewer.opened(thread, SHELL).await;
+    let command = format!(
+        "echo \"<{} {}{}>\"",
+        variable("KEPT"),
+        variable("WON"),
+        variable("DOTTED")
+    );
+    viewer.run(id, &command).await;
+    let drawn = &viewer.drawn[&id];
+    assert!(drawn.contains("<users projects>"), "{drawn:?}");
+    assert_eq!(
+        Path::new(&viewer.terminal(id).unwrap().folder)
+            .canonicalize()
+            .unwrap(),
+        root.path().canonicalize().unwrap()
+    );
+}
+
 #[tokio::test]
 async fn a_script_runs_in_a_terminal_of_its_own_again_and_again() {
     let daemon = daemon().await;

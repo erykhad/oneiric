@@ -1,6 +1,7 @@
 # 0017: The git button runs commit, push and pull as logged actions of a thread
 
-Status: accepted (2026-12-20)
+Status: accepted (2026-12-20; amended 2026-12-23 by ADR 0031: the default
+branch has a fallback the user names)
 
 ## Context
 

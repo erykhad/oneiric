@@ -6,6 +6,8 @@
 mod click_through;
 mod connection;
 mod conversation;
+mod keymap;
 mod settings_window;
 mod terminal;
+mod updates;
 mod usage_meter;

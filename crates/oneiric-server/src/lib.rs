@@ -19,8 +19,9 @@
 //! it ([`StreamingFeed`]), and its tasks (subagents, background commands)
 //! with each change, and the git status of its working folder
 //! ([`git_status`]: read on following, once a turn ends, when its worktree
-//! is ready, and when asked); one that follows a subagent gets its
-//! conversation, then each change. One that asks for a commit message for
+//! is ready, and when asked), which background fetches keep true while it is
+//! watched, if the settings say so ([`auto_fetch`], ADR 0031); one that
+//! follows a subagent gets its conversation, then each change. One that asks for a commit message for
 //! a thread gets it (or why there is none) when the user's `claude` has
 //! drafted it ([`oneiric_provider_claude::CommitDrafter`], ADR 0016), while
 //! everything else keeps arriving. One that asks to watch GitHub gets
@@ -32,8 +33,10 @@
 //! for it alone ([`pull_requests`]: at once, every minute while it follows
 //! them, and when it refreshes), and can comment on one, merge it or close
 //! it (ADR 0023). One that follows a thread's terminals gets their list
-//! and screens, then what they write ([`Terminals`], ADR 0027). The
-//! connection only translates frames; [`wire`] maps
+//! and screens, then what they write ([`Terminals`], ADR 0027). One that
+//! asks to watch the daemon's own updates gets its version and how it
+//! stands with a newer one, and can have that installed ([`updates`], ADR
+//! 0030). The connection only translates frames; [`wire`] maps
 //! domain types to wire types.
 //!
 //! Effects run on [`DaemonExecutor`]: a thread's worktree through the
@@ -55,7 +58,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use oneiric_engine::{EngineError, EngineHandle, TaskChange, TranscriptChange};
-use oneiric_protocol::settings::{ClaudePermissionMode, SettingOverride};
+use oneiric_protocol::settings::{ClaudePermissionMode, SettingOverride, Settings};
 use oneiric_protocol::{ClientMessage, PROTOCOL_VERSION, ServerMessage};
 use oneiric_provider_claude::{
     ClaudeConfig, CommandLister, CommitDrafter, ConfigFeed, PermissionMode, StatusFeed,
@@ -66,13 +69,17 @@ use tokio::net::TcpListener;
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::JoinSet;
 
+use crate::updates::NotInstalled;
+
 mod attachments;
+mod auto_fetch;
 mod claude;
 mod commit;
 mod composer;
 mod git_actions;
 mod git_status;
 mod github;
+mod overrides;
 mod pull_requests;
 mod setup;
 mod start_from;
@@ -80,13 +87,16 @@ mod terminals;
 #[cfg(feature = "test-support")]
 pub mod test_support;
 mod transcript;
+pub mod updates;
 mod wire;
 mod worktrees;
 
+pub use auto_fetch::{AutoFetchServices, Repositories};
 pub use claude::{ClaudeExecutor, IDLE_STOP_AFTER};
 pub use github::{GithubServices, PULL_REQUESTS_INTERVAL};
 pub use terminals::Terminals;
 pub use transcript::{LiveStreaming, StreamingFeed};
+pub use updates::Updates;
 pub use worktrees::DaemonExecutor;
 
 /// What every connection shares: the engine, the settings, the plan usage,
@@ -97,12 +107,15 @@ struct Shared {
     settings: DaemonSettings,
     claude: ClaudeServices,
     github: github::GithubFeed,
+    /// The background fetches of the repositories clients watch.
+    fetcher: auto_fetch::Fetcher,
     /// The user's `gh`, for listing what a worktree may start from.
     gh: std::sync::Arc<dyn oneiric_github::Gh>,
     /// The commands and skills Claude offers, kept for every connection.
     commands: composer::Commands,
     streaming: StreamingFeed,
     terminals: Terminals,
+    updates: Updates,
     /// Becomes `true` when the server shuts down.
     shutdown: watch::Receiver<bool>,
 }
@@ -127,8 +140,8 @@ impl DaemonSettings {
         }
     }
 
-    /// The settings for Claude as they change, for what starts a `claude`:
-    /// followed on the current tokio runtime for as long as anything
+    /// The user's settings for Claude as they change, for what starts a
+    /// `claude` for no project's thread: followed on the current tokio runtime for as long as anything
     /// holds the feed.
     pub fn claude_config(&self) -> ConfigFeed {
         claude_config(self.changes.clone())
@@ -154,11 +167,11 @@ pub struct ClaudeServices {
     pub images: std::path::PathBuf,
 }
 
-/// What the adapter needs of `loaded`: the path the settings give claude
+/// What the adapter needs of `settings`: the path they give claude
 /// (blank: claude is looked for), the model (blank: claude's own default),
-/// the permission mode and auto-resume.
-fn claude_config_of(loaded: &Loaded) -> ClaudeConfig {
-    let claude = &loaded.settings.providers.claude;
+/// the permission mode, auto-resume and auto-compact.
+fn claude_config_of(settings: &Settings) -> ClaudeConfig {
+    let claude = &settings.providers.claude;
     let given = |value: &Option<String>| {
         value
             .as_deref()
@@ -178,13 +191,15 @@ fn claude_config_of(loaded: &Loaded) -> ClaudeConfig {
             ClaudePermissionMode::BypassPermissions => PermissionMode::BypassPermissions,
         },
         auto_resume: claude.auto_resume,
+        auto_compact: claude.auto_compact,
     }
 }
 
 /// Follow `changes` into the settings for Claude, until the feed is
 /// dropped or the settings are no longer followed.
 fn claude_config(mut changes: watch::Receiver<Loaded>) -> ConfigFeed {
-    let (config, feed) = watch::channel(claude_config_of(&changes.borrow_and_update()));
+    let config_of = |loaded: &Loaded| claude_config_of(&loaded.settings);
+    let (config, feed) = watch::channel(config_of(&changes.borrow_and_update()));
     tokio::spawn(async move {
         loop {
             tokio::select! {
@@ -193,7 +208,7 @@ fn claude_config(mut changes: watch::Receiver<Loaded>) -> ConfigFeed {
                     if changed.is_err() {
                         return;
                     }
-                    let next = claude_config_of(&changes.borrow_and_update());
+                    let next = config_of(&changes.borrow_and_update());
                     config.send_if_modified(|current| {
                         let changed = *current != next;
                         *current = next;
@@ -208,15 +223,22 @@ fn claude_config(mut changes: watch::Receiver<Loaded>) -> ConfigFeed {
 
 /// Serve until the listener fails. `streaming` is what the executor's
 /// turns stream ([`ClaudeExecutor::streaming`]); `github` is what reads
-/// the threads' pull requests while clients watch them.
+/// the threads' pull requests while clients watch them; `auto_fetch` what
+/// the background fetches of the repositories they watch need.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each is a service of its own the daemon starts"
+)]
 pub async fn serve(
     listener: TcpListener,
     engine: EngineHandle,
     settings: DaemonSettings,
     claude: ClaudeServices,
     github: GithubServices,
+    auto_fetch: AutoFetchServices,
     streaming: StreamingFeed,
     terminals: Terminals,
+    updates: Updates,
 ) -> std::io::Result<()> {
     serve_until(
         listener,
@@ -224,8 +246,10 @@ pub async fn serve(
         settings,
         claude,
         github,
+        auto_fetch,
         streaming,
         terminals,
+        updates,
         std::future::pending(),
     )
     .await
@@ -244,24 +268,30 @@ pub async fn serve_until(
     settings: DaemonSettings,
     claude: ClaudeServices,
     github: GithubServices,
+    auto_fetch: AutoFetchServices,
     streaming: StreamingFeed,
     terminals: Terminals,
+    updates: Updates,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
     let (closing, closed) = watch::channel(false);
     terminals.follow(engine.clone());
+    overrides::report(settings.changes.clone(), engine.clone());
     let gh = std::sync::Arc::clone(&github.gh);
     let github = github::monitor(github, engine.clone());
+    let fetcher = auto_fetch::start(auto_fetch, settings.changes.clone());
     let commands = composer::Commands::new(std::sync::Arc::clone(&claude.commands));
     let app = Router::new().route("/ws", get(upgrade)).with_state(Shared {
         engine,
         settings,
         claude,
         github,
+        fetcher,
         gh,
         commands,
         streaming,
         terminals,
+        updates,
         shutdown: closed,
     });
     axum::serve(listener, app)
@@ -329,6 +359,8 @@ struct Connection {
     settings_overrides: Vec<(String, SettingOverride)>,
     /// The client asked for the settings and their changes.
     watching_settings: bool,
+    /// The projects whose settings it was last sent.
+    settings_projects: Vec<(oneiric_core::ProjectId, oneiric_core::ProjectRoot)>,
     usage_feed: UsageFeed,
     /// The plan usage and its changes, once the client asked for them.
     usage: Option<watch::Receiver<Option<UsageReport>>>,
@@ -357,6 +389,10 @@ struct Connection {
     subagent: Option<FollowingSubagent>,
     /// Reading the followed thread's git status.
     git: GitReads,
+    fetcher: auto_fetch::Fetcher,
+    /// The folder of that status, while its repository is one background
+    /// fetches keep up to date.
+    fetched: Option<auto_fetch::Watching>,
     drafter: std::sync::Arc<dyn CommitDrafter>,
     /// The user's `gh`, which lists what a worktree may start from.
     github_gh: std::sync::Arc<dyn oneiric_github::Gh>,
@@ -377,6 +413,9 @@ struct Connection {
     terminals: Terminals,
     /// The thread whose terminals the client follows, if any.
     following_terminals: Option<terminals::Following>,
+    updates_feed: Updates,
+    /// How the daemon stands with a newer version, once the client asked.
+    updates: Option<watch::Receiver<oneiric_protocol::updates::WireUpdate>>,
     shutdown: watch::Receiver<bool>,
 }
 
@@ -405,10 +444,17 @@ struct GitReads {
     again: bool,
     /// The folder the followed thread's status was last read from.
     last_folder: Option<oneiric_core::WorkingFolder>,
+    /// The fallback for its default branch it was last read with.
+    last_fallback: Option<git_status::Fallback>,
+    /// How many background fetches had changed something when the read
+    /// that runs, or ran last, began.
+    seen_fetches: u64,
+    /// The settings as they change, for what a status depends on of them.
+    settings: watch::Receiver<Loaded>,
 }
 
 impl GitReads {
-    fn new() -> Self {
+    fn new(settings: watch::Receiver<Loaded>) -> Self {
         let (done, finished) = mpsc::unbounded_channel();
         Self {
             done,
@@ -416,6 +462,9 @@ impl GitReads {
             reading: false,
             again: false,
             last_folder: None,
+            last_fallback: None,
+            seen_fetches: 0,
+            settings,
         }
     }
 }
@@ -436,10 +485,14 @@ impl Connection {
         Self {
             socket,
             engine: shared.engine,
+            git: GitReads::new(shared.settings.changes.clone()),
+            fetcher: shared.fetcher,
+            fetched: None,
             settings: shared.settings.changes,
             settings_writer: shared.settings.writer,
             settings_overrides: shared.settings.overrides,
             watching_settings: false,
+            settings_projects: Vec::new(),
             usage_feed: shared.claude.usage,
             usage: None,
             providers_feed: shared.claude.providers,
@@ -458,13 +511,14 @@ impl Connection {
             streaming_feed: shared.streaming,
             transcript: None,
             subagent: None,
-            git: GitReads::new(),
             drafter: shared.claude.drafter,
             drafts: JoinSet::new(),
             draft_requests: std::collections::HashMap::new(),
             reads: JoinSet::new(),
             terminals: shared.terminals,
             following_terminals: None,
+            updates_feed: shared.updates,
+            updates: None,
             shutdown: shared.shutdown,
         }
     }
@@ -488,7 +542,7 @@ impl Connection {
         let mut shutdown = self.shutdown.clone();
         loop {
             tokio::select! {
-                () = until_closing(&mut shutdown) => return Ok(()),
+                () = until_closing(&mut shutdown) => return self.farewell().await,
                 incoming = self.socket.recv() => {
                     match incoming {
                         Some(Ok(Message::Text(text))) => self.handle_text(text.as_str()).await?,
@@ -504,6 +558,8 @@ impl Connection {
                         Err(_) => self.watching_settings = false,
                     }
                 }
+                Ok(()) = self.git.settings.changed() => self.git_settings_changed(),
+                () = auto_fetch::changed(self.fetched.as_ref()) => self.read_git_status(),
                 changed = changed(&mut self.usage) => {
                     match changed {
                         Ok(()) => self.send_usage().await?,
@@ -523,6 +579,13 @@ impl Connection {
                         Ok(()) => self.send_github().await?,
                         // The monitor stopped.
                         Err(_) => self.github = None,
+                    }
+                }
+                changed = changed(&mut self.updates) => {
+                    match changed {
+                        Ok(()) => self.send_update().await?,
+                        // Nothing tells of updates any more.
+                        Err(_) => self.updates = None,
                     }
                 }
                 followed = transcript_changed(&mut self.transcript) => {
@@ -547,6 +610,11 @@ impl Connection {
                             self.thread_changed(&change);
                             if let oneiric_engine::Change::ThreadUpserted { thread, .. } = &change {
                                 self.terminals_thread_changed(thread.id).await?;
+                            }
+                            if let oneiric_engine::Change::ProjectUpserted { .. }
+                            | oneiric_engine::Change::ProjectRemoved { .. } = &change
+                            {
+                                self.settings_projects_changed().await?;
                             }
                         }
                         None => return Ok(()),
@@ -626,7 +694,21 @@ impl Connection {
                 request_id,
                 command,
             }) => {
-                let command = wire::command(command, &self.settings.borrow());
+                // Whether anything would be interrupted was asked already.
+                if self.updates_feed.installing() && starts_work(&command) {
+                    let reason = "Oneiric is restarting to update".to_owned();
+                    return self
+                        .send(&ServerMessage::Rejected { request_id, reason })
+                        .await;
+                }
+                let project = overrides::project_of(&command, &self.engine)
+                    .await
+                    .map_err(ConnectionError::Engine)?;
+                let command = {
+                    let loaded = self.settings.borrow();
+                    let project = project.as_ref().map(oneiric_core::ProjectRoot::as_str);
+                    wire::command(command, loaded.settings_for(project))
+                };
                 let reply = match self.engine.execute(command).await {
                     Ok(events) => ServerMessage::Accepted {
                         request_id,
@@ -649,27 +731,38 @@ impl Connection {
             }
             Ok(ClientMessage::WriteSetting {
                 request_id,
+                project_id,
                 key,
                 value,
                 expected_version,
             }) => {
-                let writer = self.settings_writer.clone();
-                let written = tokio::task::spawn_blocking(move || {
-                    writer.set(&key, &value, &expected_version)
-                })
-                .await;
-                self.reply_to_write(request_id, written).await
+                self.write_setting(
+                    request_id,
+                    project_id,
+                    move |writer, project| match project {
+                        Some(project) => {
+                            writer.set_for_project(project, &key, &value, &expected_version)
+                        }
+                        None => writer.set(&key, &value, &expected_version),
+                    },
+                )
+                .await
             }
             Ok(ClientMessage::ResetSetting {
                 request_id,
+                project_id,
                 key,
                 expected_version,
             }) => {
-                let writer = self.settings_writer.clone();
-                let written =
-                    tokio::task::spawn_blocking(move || writer.reset(&key, &expected_version))
-                        .await;
-                self.reply_to_write(request_id, written).await
+                self.write_setting(
+                    request_id,
+                    project_id,
+                    move |writer, project| match project {
+                        Some(project) => writer.reset_for_project(project, &key, &expected_version),
+                        None => writer.reset(&key, &expected_version),
+                    },
+                )
+                .await
             }
             Ok(ClientMessage::WatchSettings) => {
                 self.watching_settings = true;
@@ -773,12 +866,15 @@ impl Connection {
             Ok(ClientMessage::WatchTranscript { thread_id }) => match thread_id {
                 Some(thread_id) => {
                     self.git.last_folder = None;
+                    self.git.last_fallback = None;
+                    self.fetched = None;
                     self.follow(wire::thread_from_wire(thread_id)).await?;
                     self.read_git_status();
                     Ok(())
                 }
                 None => {
                     self.transcript = None;
+                    self.fetched = None;
                     Ok(())
                 }
             },
@@ -849,9 +945,10 @@ impl Connection {
             }
             Ok(ClientMessage::ReadChangeSources { thread_id }) => {
                 let engine = self.engine.clone();
+                let settings = self.settings.clone();
                 let thread_id = wire::thread_from_wire(thread_id);
                 self.reads
-                    .spawn(async move { git_status::sources(&engine, thread_id).await });
+                    .spawn(async move { git_status::sources(&engine, &settings, thread_id).await });
                 Ok(())
             }
             Ok(ClientMessage::WatchTerminals { thread_id }) => {
@@ -904,6 +1001,22 @@ impl Connection {
                 terminal_ids,
                 ask,
             }) => self.close_terminals(request_id, terminal_ids, ask).await,
+            Ok(ClientMessage::WatchUpdates) => {
+                self.updates = Some(self.updates_feed.watch());
+                self.send_update().await
+            }
+            Ok(ClientMessage::CheckForUpdates) => {
+                self.updates_feed.check_now();
+                Ok(())
+            }
+            Ok(ClientMessage::InstallUpdate { request_id, ask }) => {
+                let updates = self.updates_feed.clone();
+                let (engine, terminals) = (self.engine.clone(), self.terminals.clone());
+                self.reads.spawn(async move {
+                    install_update(request_id, ask, &updates, &engine, terminals).await
+                });
+                Ok(())
+            }
             Ok(ClientMessage::ReadScripts { thread_id }) => {
                 self.read_scripts(wire::thread_from_wire(thread_id)).await
             }
@@ -926,8 +1039,10 @@ impl Connection {
                     .await
                     .map_err(ConnectionError::Engine)?;
                 let gh = self.github_gh.clone();
+                let fallback = git_status::fallback_branch(&self.settings.borrow(), root.as_ref());
                 let task = self.drafts.spawn(async move {
-                    start_from::reply(request_id, start_from::find(root, kind, query, gh).await)
+                    let found = start_from::find(root, kind, query, fallback, gh).await;
+                    start_from::reply(request_id, found)
                 });
                 self.draft_requests.insert(task.id(), request_id);
                 Ok(())
@@ -1007,6 +1122,36 @@ impl Connection {
         self.send(&reply).await
     }
 
+    /// Write to the settings file with `write`, given the folder of project
+    /// `project_id` if the change is for one, and reply to it.
+    async fn write_setting(
+        &mut self,
+        request_id: u64,
+        project_id: Option<oneiric_protocol::ProjectId>,
+        write: impl FnOnce(&SettingsWriter, Option<&str>) -> Result<(), WriteError> + Send + 'static,
+    ) -> Result<(), ConnectionError> {
+        let project = match project_id {
+            None => None,
+            Some(id) => {
+                let root = self.engine.project_root(wire::project_id_from_wire(id));
+                let Some(root) = root.await.map_err(ConnectionError::Engine)? else {
+                    let reason = "the project does not exist".to_owned();
+                    return self
+                        .send(&ServerMessage::Rejected { request_id, reason })
+                        .await;
+                };
+                Some(root)
+            }
+        };
+        let writer = self.settings_writer.clone();
+        let written = tokio::task::spawn_blocking(move || {
+            let project = project.as_ref().map(oneiric_core::ProjectRoot::as_str);
+            write(&writer, project)
+        })
+        .await;
+        self.reply_to_write(request_id, written).await
+    }
+
     /// Reply to a settings write. A watching client first gets the settings
     /// the write left (changed, or as the file now is after a conflict), so
     /// its next write can name their version as soon as this reply is in.
@@ -1023,8 +1168,27 @@ impl Connection {
 
     /// Send the settings as they now are; a change before this is covered.
     async fn send_settings(&mut self) -> Result<(), ConnectionError> {
-        let message = wire::settings(&self.settings.borrow_and_update(), &self.settings_overrides);
+        let projects = self.engine.project_roots().await;
+        self.settings_projects = projects.map_err(ConnectionError::Engine)?;
+        let message = wire::settings(
+            &self.settings.borrow_and_update(),
+            &self.settings_overrides,
+            &self.settings_projects,
+        );
         self.send(&message).await
+    }
+
+    /// A project was added, changed or removed: the settings go again if
+    /// that makes them another list of projects.
+    async fn settings_projects_changed(&mut self) -> Result<(), ConnectionError> {
+        if !self.watching_settings {
+            return Ok(());
+        }
+        let projects = self.engine.project_roots().await;
+        if projects.map_err(ConnectionError::Engine)? == self.settings_projects {
+            return Ok(());
+        }
+        self.send_settings().await
     }
 
     /// Send the plan usage as it now is, if it has been read; a change
@@ -1051,6 +1215,37 @@ impl Connection {
             Some(message) => self.send(&message).await,
             None => Ok(()),
         }
+    }
+
+    /// Send how the daemon stands with a newer version; a change before
+    /// this is covered.
+    async fn send_update(&mut self) -> Result<(), ConnectionError> {
+        let message = self
+            .updates
+            .as_mut()
+            .map(|updates| ServerMessage::Update(updates.borrow_and_update().clone()));
+        match message {
+            Some(message) => self.send(&message).await,
+            None => Ok(()),
+        }
+    }
+
+    /// What the client must still hear before the daemon closes the
+    /// connection: that it is being updated, which is why.
+    async fn farewell(&mut self) -> Result<(), ConnectionError> {
+        while let Some(done) = self.reads.try_join_next() {
+            if let Ok(reply) = done {
+                self.send(&reply).await?;
+            }
+        }
+        let unsaid = self
+            .updates
+            .as_ref()
+            .is_some_and(|updates| updates.has_changed().unwrap_or(false));
+        if unsaid {
+            self.send_update().await?;
+        }
+        Ok(())
     }
 
     /// Send GitHub as the monitor last read it; a change before this is
@@ -1105,12 +1300,42 @@ impl Connection {
             return;
         }
         self.git.reading = true;
+        self.git.seen_fetches = self.fetcher.changes();
         let engine = self.engine.clone();
+        let settings = self.settings.clone();
         let thread_id = following.thread_id;
         let done = self.git.done.clone();
         tokio::spawn(async move {
-            let _ = done.send(git_status::read(&engine, thread_id).await);
+            let _ = done.send(git_status::read(&engine, &settings, thread_id).await);
         });
+    }
+
+    /// The settings changed: read the followed thread's git status again if
+    /// its default branch now has another fallback.
+    fn git_settings_changed(&mut self) {
+        let stale = {
+            let settings = self.git.settings.borrow_and_update();
+            let last = self.git.last_fallback.as_ref();
+            // With none yet, the read that runs may have begun before.
+            last.is_none_or(|last| last.is_stale(&settings))
+        };
+        if stale {
+            self.read_git_status();
+        }
+    }
+
+    /// Have the repository `read` is of fetched in the background, while
+    /// this client watches it.
+    fn watch_fetches(&mut self, read: &git_status::Read) {
+        let Some(dir) = read.fetchable() else {
+            self.fetched = None;
+            return;
+        };
+        if self.fetched.as_ref().is_some_and(|last| last.is_of(&dir)) {
+            return;
+        }
+        let project = read.fallback.project.clone();
+        self.fetched = Some(self.fetcher.watch(dir, project, self.git.seen_fetches));
     }
 
     /// Read the followed thread's git status again if `change` to its row
@@ -1143,6 +1368,8 @@ impl Connection {
                 .is_some_and(|following| following.thread_id == read.thread_id)
         {
             self.git.last_folder = Some(read.folder.clone());
+            self.git.last_fallback = Some(read.fallback.clone());
+            self.watch_fetches(&read);
             self.send(&git_status::message(read)).await?;
         }
         if std::mem::take(&mut self.git.again) {
@@ -1310,6 +1537,61 @@ async fn changed<T>(
     }
 }
 
+/// Whether `command` starts something a restart would interrupt.
+fn starts_work(command: &oneiric_protocol::WireCommand) -> bool {
+    use oneiric_protocol::WireCommand;
+    matches!(
+        command,
+        WireCommand::CreateThread { .. }
+            | WireCommand::CreateThreadInWorktree { .. }
+            | WireCommand::CreateTerminalThread { .. }
+            | WireCommand::RetryWorktreeSetup { .. }
+            | WireCommand::SkipWorktreeSetup { .. }
+            | WireCommand::RunGitAction { .. }
+            | WireCommand::SendMessage { .. }
+            | WireCommand::SendQueuedMessageNow { .. }
+            | WireCommand::RetryTurn { .. }
+    )
+}
+
+/// Do an `install_update`: with `ask`, only if nothing would be
+/// interrupted by it.
+async fn install_update(
+    request_id: u64,
+    ask: bool,
+    updates: &Updates,
+    engine: &EngineHandle,
+    terminals: Terminals,
+) -> ServerMessage {
+    if ask {
+        let mut working = match engine.working_threads().await {
+            Ok(working) => working,
+            Err(err) => {
+                return ServerMessage::Failed {
+                    request_id,
+                    reason: err.to_string(),
+                };
+            }
+        };
+        let in_terminals = tokio::task::spawn_blocking(move || terminals.working_threads()).await;
+        working.extend(in_terminals.unwrap_or_default());
+        if !working.is_empty() {
+            return ServerMessage::UpdateWouldInterrupt {
+                request_id,
+                threads: working.len() as u64,
+            };
+        }
+    }
+    match updates.install().await {
+        Ok(()) => ServerMessage::Accepted {
+            request_id,
+            created_thread: None,
+        },
+        Err(NotInstalled::Rejected(reason)) => ServerMessage::Rejected { request_id, reason },
+        Err(NotInstalled::Failed(reason)) => ServerMessage::Failed { request_id, reason },
+    }
+}
+
 /// The reply to a settings write or reset: what the writer said, or
 /// `failed` if its blocking task did not finish.
 fn write_reply(
@@ -1343,7 +1625,7 @@ mod tests {
 
     #[test]
     fn a_blank_claude_path_means_look_for_it() {
-        let config = |text: &str| claude_config_of(&oneiric_settings::parse(text)).path;
+        let config = |text: &str| claude_config_of(&oneiric_settings::parse(text).settings).path;
         assert_eq!(config("{}"), None);
         assert_eq!(
             config(r#"{ "providers": { "claude": { "path": "  " } } }"#),
@@ -1359,10 +1641,10 @@ mod tests {
     fn the_model_and_mode_reach_what_starts_claude() {
         let config = claude_config_of(&oneiric_settings::parse(
             r#"{ "providers": { "claude": { "model": " opus ", "permissionMode": "bypassPermissions" } } }"#,
-        ));
+        ).settings);
         assert_eq!(config.model.as_deref(), Some("opus"));
         assert_eq!(config.permission_mode, PermissionMode::BypassPermissions);
-        let unset = claude_config_of(&oneiric_settings::parse("{}"));
+        let unset = claude_config_of(&oneiric_settings::parse("{}").settings);
         assert_eq!(
             (unset.model, unset.permission_mode),
             (None, PermissionMode::Default)

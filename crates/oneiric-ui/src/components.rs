@@ -51,8 +51,8 @@ use std::rc::Rc;
 
 use gpui::{
     Action, AnyElement, App, ClickEvent, Context, Div, ElementId, Hsla, IntoElement, KeyContext,
-    Keystroke, MouseButton, ParentElement, Pixels, RenderOnce, SharedString, Stateful, Styled,
-    Window, WindowControlArea, div, prelude::*, px, relative, svg,
+    MouseButton, ParentElement, Pixels, RenderOnce, SharedString, Stateful, Styled, Window,
+    WindowControlArea, div, prelude::*, px, relative, svg,
 };
 use gpui_component::kbd::Kbd;
 use gpui_component::menu::{ContextMenuExt as _, DropdownMenu, PopupMenu};
@@ -60,6 +60,7 @@ use gpui_component::tooltip::Tooltip;
 use gpui_component::{Icon, Selectable};
 
 use crate::elements::{Accessible as _, Tag};
+use crate::keymap;
 use crate::theme::{
     ActiveColors as _, BarHeight, Color, ControlSize, HEADING_WEIGHT, IconSize, Radius, RowHeight,
     StyledTypography as _, TextSize,
@@ -76,26 +77,14 @@ pub use usage::UsageIndicator;
 
 type ClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
 
-/// How a key cap shows `keystroke`: the platform's own spelling
-/// (gpui-component's, "Ctrl K" or "⌘K"), with a space between keys as the
-/// design draws them, wherever a key is shown (the search box, the add
-/// button, tooltips).
-pub fn key_text(keystroke: &Keystroke) -> SharedString {
-    Kbd::format(keystroke).replace('+', " ").into()
-}
-
 /// The key bound to `action` in the key context `context`, as
-/// [`key_text`] shows it; the first keystroke of the binding that takes
+/// a key cap shows it; the first keystroke of the binding that takes
 /// precedence, as gpui-component's tooltips pick it.
 fn bound_key(action: &dyn Action, context: &str, window: &Window) -> Option<SharedString> {
     let context = KeyContext::parse(context).ok()?;
     let binding = window.highest_precedence_binding_for_action_in_context(action, context)?;
     let key = binding.keystrokes().first()?;
-    Some(key_text(&Keystroke {
-        modifiers: *key.modifiers(),
-        key: key.key().into(),
-        key_char: None,
-    }))
+    Some(keymap::keys(key.modifiers(), key.key()).label().into())
 }
 
 /// A button's click: it goes no further (a row the button sits in does
@@ -146,6 +135,11 @@ const CAPTION_WIDTH: Pixels = px(46.);
 const TITLE_BAR_BUTTON_LEFT: Pixels = px(6.);
 const TITLE_BAR_TEXT_LEFT: Pixels = px(14.);
 const TITLE_BAR_GAP: Pixels = px(6.);
+/// How much sooner than what follows it the title is cut short.
+const TITLE_SHRINK: f32 = 1000.;
+/// How much of the title's space what follows it takes at most, so some of
+/// the title always shows.
+const AFTER_TITLE_MAX: f32 = 0.7;
 /// The insets of the title bar's part over the sidebar, as the canvas's:
 /// 12 on the left, 6 on the right.
 const TITLE_BAR_SIDEBAR_LEFT: Pixels = px(12.);
@@ -249,8 +243,9 @@ impl RenderOnce for Pane {
 /// window, in crust with a 1px edge under it, as the canvas's Page 3
 /// conversation artboards draw it: over the sidebar, a part as wide as the
 /// sidebar on the sidebar's surface (the [`SearchBox`]); then the app's
-/// menu, the title of what the centre shows in empty space that moves the
-/// window (a double-click maximizes it), then actions and (on Windows) the
+/// menu, the title of what the centre shows (and something after it) in
+/// empty space that moves the window (a double-click maximizes it), then
+/// actions and (on Windows) the
 /// caption buttons flush with the right edge. On macOS it leaves room for
 /// the traffic lights.
 #[derive(IntoElement, Default)]
@@ -258,6 +253,7 @@ pub struct TitleBar {
     sidebar: Option<TitleBarSidebar>,
     start: Vec<AnyElement>,
     title: Option<SharedString>,
+    after_title: Option<AnyElement>,
     end: Vec<AnyElement>,
 }
 
@@ -293,6 +289,14 @@ impl TitleBar {
     /// fit.
     pub fn title(mut self, title: impl Into<SharedString>) -> Self {
         self.title = Some(title.into());
+        self
+    }
+
+    /// What follows the title, in the space that moves the window: labels,
+    /// not buttons, whose clicks it would take. The title is cut short
+    /// before it is.
+    pub fn after_title(mut self, element: Option<AnyElement>) -> Self {
+        self.after_title = element;
         self
     }
 
@@ -366,14 +370,23 @@ impl RenderOnce for TitleBar {
                             .h_full()
                             .flex()
                             .items_center()
+                            .gap(TITLE_BAR_GAP)
+                            .overflow_hidden()
                             .window_control_area(WindowControlArea::Drag)
                             .children(self.title.map(|title| {
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .typography(TextSize::Ui, cx)
+                                // Gives way before what follows it does.
+                                let mut text = div().min_w_0().truncate();
+                                text.style().flex_shrink = Some(TITLE_SHRINK);
+                                text.typography(TextSize::Ui, cx)
                                     .text_color(colors.text)
                                     .child(title)
+                            }))
+                            .children(self.after_title.map(|after| {
+                                div()
+                                    .min_w_0()
+                                    .max_w(relative(AFTER_TITLE_MAX))
+                                    .flex()
+                                    .child(after)
                             })),
                     )
                     .child(
@@ -2349,6 +2362,8 @@ pub struct MenuTrigger {
     tone: Option<Tone>,
     /// What a [`TriggerFace::Picker`] shows before its text.
     leading: Option<AnyElement>,
+    /// A small dot over its corner: its menu has something new.
+    dot: bool,
     selected: bool,
 }
 
@@ -2362,8 +2377,16 @@ impl MenuTrigger {
             note: None,
             tone: None,
             leading: None,
+            dot: false,
             selected: false,
         }
+    }
+
+    /// Show a dot in the accent colour over its corner, whatever its face,
+    /// as Zed's user menu has one while an update is ready.
+    pub fn dot(mut self, dot: bool) -> Self {
+        self.dot = dot;
+        self
     }
 
     /// Show `text` on a [`TriggerFace::Picker`] in place of its tag's
@@ -2537,7 +2560,18 @@ impl RenderOnce for MenuTrigger {
                         .child(initial),
                 ),
         };
-        button.tagged(self.tag)
+        let dot = self.dot.then(|| {
+            div()
+                .absolute()
+                .top(px(1.))
+                .right(px(1.))
+                // Set off from the face it overlaps.
+                .p(px(1.5))
+                .rounded_full()
+                .bg(colors.window_background)
+                .child(Dot::new(Tone::Accent))
+        });
+        button.relative().children(dot).tagged(self.tag)
     }
 }
 
@@ -2548,19 +2582,6 @@ mod tests {
     use super::*;
 
     actions!(components_test, [Probe]);
-
-    /// Keys read as the design draws them, "Ctrl K" (not "Ctrl+K"), in
-    /// tooltips as on the search box.
-    #[test]
-    fn a_key_reads_with_a_space_between_keys() {
-        let key = Keystroke::parse("ctrl-shift-g").unwrap();
-        let expected = if cfg!(target_os = "macos") {
-            "⌃⇧G"
-        } else {
-            "Ctrl Shift G"
-        };
-        assert_eq!(key_text(&key), expected);
-    }
 
     /// A tooltip finds the key bound to its action in the workspace, also
     /// one bound only while no text field has focus.

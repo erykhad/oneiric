@@ -6,7 +6,7 @@ use minisign_verify::{PublicKey, Signature};
 /// a minisign `.pub` file). Builds without it refuse every update.
 pub const PUBLIC_KEY_ENV: &str = "ONEIRIC_UPDATE_PUBLIC_KEY";
 
-#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+#[derive(Debug, Clone, thiserror::Error, PartialEq, Eq)]
 pub enum KeyError {
     #[error(
         "this build has no update public key ({PUBLIC_KEY_ENV} was not set when it was built), so it cannot update itself"

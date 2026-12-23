@@ -1,7 +1,7 @@
 //! This app's client preferences: what it keeps on this device apart from
 //! the daemon's settings, which only the daemon reads and writes (ADR 0006:
-//! appearance belongs to the client): the theme, and how terminals look and
-//! behave (ADR 0027).
+//! appearance belongs to the client): the theme, how terminals look and
+//! behave (ADR 0027), and what the title bar and the git panel show.
 //!
 //! They live in [`FILE_NAME`] in the app's local config directory
 //! (`oneiric_install::default_local_config_dir`: `%LOCALAPPDATA%\oneiric`
@@ -9,13 +9,18 @@
 //! machine, and `.dev` in a development build). The file is JSON. A file
 //! that cannot be read or does not parse
 //! leaves every preference at its default and is never overwritten: a
-//! change is then applied but not kept, and says why.
+//! change is then applied but not kept, and says why. A change is written
+//! into the file as it is by then, so another window's, and what this
+//! version does not know, stay.
 
 use std::path::{Path, PathBuf};
 
 use oneiric_ui::view_model::ThemeId;
+use oneiric_ui::view_model::git_panel::GitPanelPreferences;
+use oneiric_ui::view_model::preferences::PreferenceGroup;
 use oneiric_ui::view_model::terminal_preferences::TerminalPreferences;
-use serde::{Deserialize, Serialize};
+use oneiric_ui::view_model::title_bar::TitleBarPreferences;
+use serde::Deserialize;
 use serde_json::{Map, Value};
 
 /// The preferences file's name in the local config directory.
@@ -24,7 +29,7 @@ pub const FILE_NAME: &str = "desktop.json";
 /// Why a change could not be kept.
 #[derive(Debug, thiserror::Error)]
 pub enum SaveError {
-    #[error("{FILE_NAME} could not be read when the app started")]
+    #[error("{FILE_NAME} could not be read")]
     Unreadable,
     #[error("{FILE_NAME} is not valid JSON; fix or delete it")]
     Invalid,
@@ -32,15 +37,36 @@ pub enum SaveError {
     Write(#[from] std::io::Error),
 }
 
+/// The names of what [`PreferencesFile`] holds.
+const THEME: &str = "theme";
+const TERMINAL: &str = "terminal";
+const TITLE_BAR: &str = "titleBar";
+const GIT_PANEL: &str = "gitPanel";
+
 /// What [`FILE_NAME`] holds.
-#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 struct PreferencesFile {
     /// A [`ThemeId::id`].
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     theme: Option<String>,
     /// What of [`TerminalPreferences`] is not at its default, by name.
-    #[serde(default, skip_serializing_if = "Map::is_empty")]
     terminal: Map<String, Value>,
+    /// The same of [`TitleBarPreferences`] and [`GitPanelPreferences`].
+    title_bar: Map<String, Value>,
+    git_panel: Map<String, Value>,
+}
+
+/// Say in the log what of `kept`, a file's preferences of group `T`, cannot
+/// be used.
+fn check<T: PreferenceGroup>(kept: &Map<String, Value>) {
+    let (_, unusable) = T::from_changed(kept);
+    if !unusable.is_empty() {
+        tracing::warn!(
+            ?unusable,
+            "unusable preferences {}* in {FILE_NAME}; using their defaults",
+            T::PREFIX
+        );
+    }
 }
 
 /// What became of reading the file at start.
@@ -60,21 +86,36 @@ pub struct Preferences {
     loaded: Loaded,
 }
 
-/// A write of the file, to run off the UI thread ([`Save::run`]).
+/// A change to write into the file, off the UI thread ([`Save::run`]).
 #[derive(Debug)]
 #[must_use = "a save does nothing until it runs"]
 pub struct Save {
     path: PathBuf,
-    bytes: Vec<u8>,
+    name: &'static str,
+    /// `None` removes it.
+    value: Option<Value>,
 }
 
 impl Save {
-    /// Write the file atomically, creating its directory.
+    /// Read the file and write it with the change, atomically, creating its
+    /// directory.
     pub fn run(self) -> Result<(), SaveError> {
+        let mut file: Map<String, Value> = match std::fs::read(&self.path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| SaveError::Invalid)?,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Map::new(),
+            Err(_) => return Err(SaveError::Unreadable),
+        };
+        match self.value {
+            Some(value) => file.insert(self.name.to_owned(), value),
+            None => file.remove(self.name),
+        };
+        let mut bytes = serde_json::to_vec_pretty(&file)
+            .map_err(|err| SaveError::Write(std::io::Error::other(err)))?;
+        bytes.push(b'\n');
         if let Some(dir) = self.path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        oneiric_install::write_atomic(&self.path, &self.bytes)?;
+        oneiric_install::write_atomic(&self.path, &bytes)?;
         Ok(())
     }
 }
@@ -108,13 +149,9 @@ impl Preferences {
                 "unknown theme in {FILE_NAME}; using the default"
             );
         }
-        let (_, unusable) = TerminalPreferences::from_changed(&file.terminal);
-        if !unusable.is_empty() {
-            tracing::warn!(
-                ?unusable,
-                "unusable preferences about terminals in {FILE_NAME}; using their defaults"
-            );
-        }
+        check::<TerminalPreferences>(&file.terminal);
+        check::<TitleBarPreferences>(&file.title_bar);
+        check::<GitPanelPreferences>(&file.git_panel);
         Self { path, file, loaded }
     }
 
@@ -125,7 +162,36 @@ impl Preferences {
 
     /// Choose `terminal`, returning the write that keeps it.
     pub fn set_terminal(&mut self, terminal: &TerminalPreferences) -> Result<Save, SaveError> {
-        self.change(|file| file.terminal = terminal.changed())
+        let changed = terminal.changed();
+        let save = self.save(TERMINAL, group(&changed))?;
+        self.file.terminal = changed;
+        Ok(save)
+    }
+
+    /// What the title bar shows.
+    pub fn title_bar(&self) -> TitleBarPreferences {
+        TitleBarPreferences::from_changed(&self.file.title_bar).0
+    }
+
+    /// Choose `title_bar`, returning the write that keeps it.
+    pub fn set_title_bar(&mut self, title_bar: &TitleBarPreferences) -> Result<Save, SaveError> {
+        let changed = title_bar.changed();
+        let save = self.save(TITLE_BAR, group(&changed))?;
+        self.file.title_bar = changed;
+        Ok(save)
+    }
+
+    /// How the git panel shows.
+    pub fn git_panel(&self) -> GitPanelPreferences {
+        GitPanelPreferences::from_changed(&self.file.git_panel).0
+    }
+
+    /// Choose `git_panel`, returning the write that keeps it.
+    pub fn set_git_panel(&mut self, git_panel: &GitPanelPreferences) -> Result<Save, SaveError> {
+        let changed = git_panel.changed();
+        let save = self.save(GIT_PANEL, group(&changed))?;
+        self.file.git_panel = changed;
+        Ok(save)
     }
 
     /// The theme chosen, or the default when none is (or an unknown one).
@@ -140,31 +206,36 @@ impl Preferences {
     /// Choose `theme`, returning the write that keeps it. The default is
     /// kept by removing the key, so a later default applies.
     pub fn set_theme(&mut self, theme: ThemeId) -> Result<Save, SaveError> {
-        self.change(|file| {
-            file.theme = (theme != ThemeId::default()).then(|| theme.id().to_owned());
-        })
+        let chosen = (theme != ThemeId::default()).then(|| theme.id().to_owned());
+        let save = self.save(THEME, chosen.clone().map(Value::String))?;
+        self.file.theme = chosen;
+        Ok(save)
     }
 
-    /// Change the file with `change`, returning the write that keeps it.
-    fn change(&mut self, change: impl FnOnce(&mut PreferencesFile)) -> Result<Save, SaveError> {
+    /// The write that makes `name` in the file `value`.
+    fn save(&self, name: &'static str, value: Option<Value>) -> Result<Save, SaveError> {
         match self.loaded {
-            Loaded::Usable => {}
-            Loaded::Unreadable => return Err(SaveError::Unreadable),
-            Loaded::Invalid => return Err(SaveError::Invalid),
+            Loaded::Usable => Ok(Save {
+                path: self.path.clone(),
+                name,
+                value,
+            }),
+            Loaded::Unreadable => Err(SaveError::Unreadable),
+            Loaded::Invalid => Err(SaveError::Invalid),
         }
-        change(&mut self.file);
-        let mut bytes = serde_json::to_vec_pretty(&self.file)
-            .map_err(|err| SaveError::Write(std::io::Error::other(err)))?;
-        bytes.push(b'\n');
-        Ok(Save {
-            path: self.path.clone(),
-            bytes,
-        })
     }
+}
+
+/// A group's preferences in the file: nothing when all are at their
+/// defaults.
+fn group(changed: &Map<String, Value>) -> Option<Value> {
+    (!changed.is_empty()).then(|| Value::Object(changed.clone()))
 }
 
 #[cfg(test)]
 mod tests {
+    use oneiric_ui::view_model::git_panel::{DateFormat, FileView};
+
     use super::*;
 
     /// Choose `theme` and keep it, or panic.
@@ -212,6 +283,68 @@ mod tests {
         std::fs::write(dir.path().join(FILE_NAME), file).unwrap();
         let read = Preferences::load(dir.path());
         assert_eq!((read.theme(), read.terminal()), (ThemeId::Graphite, larger));
+    }
+
+    #[test]
+    fn the_title_bars_and_the_git_panels_are_kept_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut preferences = Preferences::load(dir.path());
+        let title_bar = TitleBarPreferences {
+            show_branch_name: false,
+            ..TitleBarPreferences::default()
+        };
+        let git_panel = GitPanelPreferences {
+            view: FileView::Tree,
+            date_format: DateFormat::Iso,
+            ..GitPanelPreferences::default()
+        };
+        preferences
+            .set_title_bar(&title_bar)
+            .unwrap()
+            .run()
+            .unwrap();
+        preferences
+            .set_git_panel(&git_panel)
+            .unwrap()
+            .run()
+            .unwrap();
+        assert_eq!(
+            written(dir.path()),
+            serde_json::json!({
+                "titleBar": { "showBranchName": false },
+                "gitPanel": { "view": "tree", "dateFormat": "iso" },
+            })
+        );
+        let read = Preferences::load(dir.path());
+        assert_eq!((read.title_bar(), read.git_panel()), (title_bar, git_panel));
+    }
+
+    /// Two windows, each its own process: neither undoes the other's
+    /// choice, nor what a newer version keeps there.
+    #[test]
+    fn a_change_leaves_the_rest_of_the_file_as_it_is_by_then() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(FILE_NAME), r#"{"later":[1]}"#).unwrap();
+        let mut one = Preferences::load(dir.path());
+        let mut two = Preferences::load(dir.path());
+        keep(&mut one, ThemeId::Graphite);
+        let tree = GitPanelPreferences {
+            view: FileView::Tree,
+            ..GitPanelPreferences::default()
+        };
+        two.set_git_panel(&tree).unwrap().run().unwrap();
+        assert_eq!(
+            written(dir.path()),
+            serde_json::json!({
+                "later": [1],
+                "theme": "graphite",
+                "gitPanel": { "view": "tree" },
+            })
+        );
+        // Broken by hand since it was read: still not overwritten.
+        std::fs::write(dir.path().join(FILE_NAME), "{").unwrap();
+        let err = one.set_theme(ThemeId::Delta).unwrap().run().unwrap_err();
+        assert!(matches!(err, SaveError::Invalid), "{err}");
     }
 
     #[test]

@@ -51,6 +51,7 @@ pub use resume::{Change, Opened, ResumeStream};
 pub use tasks::{SubagentPage, TaskChange, TaskList};
 pub use transcripts::{PAGE_TURNS, TranscriptChange, TranscriptPage, TurnHeader};
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -211,6 +212,14 @@ impl EngineHandle {
         self.call(Request::GitFolder { thread_id, reply }, rx).await
     }
 
+    /// The threads that stopping the engine would interrupt: those doing
+    /// something ([`oneiric_core::State::working_threads`]), and those with
+    /// a background task running.
+    pub async fn working_threads(&self) -> Result<BTreeSet<ThreadId>, EngineError> {
+        let (reply, rx) = oneshot::channel();
+        self.call(Request::WorkingThreads { reply }, rx).await
+    }
+
     /// The working folder of each thread in a project that neither it
     /// nor its project is archived ([`oneiric_core::State::project_folders`]),
     /// as the projection now says: what the daemon looks up pull requests
@@ -229,6 +238,25 @@ impl EngineHandle {
         let (reply, rx) = oneshot::channel();
         self.call(Request::ProjectRoot { project_id, reply }, rx)
             .await
+    }
+
+    /// The folder of the project `thread_id` is in, as the projection now
+    /// says; `None` for a thread in none, or that does not exist.
+    pub async fn project_root_of(
+        &self,
+        thread_id: ThreadId,
+    ) -> Result<Option<oneiric_core::ProjectRoot>, EngineError> {
+        let (reply, rx) = oneshot::channel();
+        self.call(Request::ProjectRootOf { thread_id, reply }, rx)
+            .await
+    }
+
+    /// Every project's folder, archived or not, as the projection now says.
+    pub async fn project_roots(
+        &self,
+    ) -> Result<Vec<(oneiric_core::ProjectId, oneiric_core::ProjectRoot)>, EngineError> {
+        let (reply, rx) = oneshot::channel();
+        self.call(Request::ProjectRoots { reply }, rx).await
     }
 
     pub(crate) async fn latest_seq(&self) -> Result<u64, EngineError> {
@@ -465,6 +493,25 @@ mod tests {
         );
         let missing = oneiric_core::ProjectId::new(2);
         assert_eq!(engine.project_root(missing).await.unwrap(), None);
+        // Every project's, and that of a thread's project.
+        let all = engine.project_roots().await.unwrap();
+        assert_eq!(all, [(project, found.clone())]);
+        for (thread, project_id, expected) in [(1, Some(project), Some(found)), (2, None, None)] {
+            engine
+                .execute(Command::CreateThread {
+                    setup: Default::default(),
+                    issue: None,
+                    model: None,
+                    title: "t".into(),
+                    project_id,
+                })
+                .await
+                .unwrap();
+            let thread = ThreadId::new(thread);
+            assert_eq!(engine.project_root_of(thread).await.unwrap(), expected);
+        }
+        let missing = engine.project_root_of(ThreadId::new(3)).await.unwrap();
+        assert_eq!(missing, None);
     }
 
     #[tokio::test]

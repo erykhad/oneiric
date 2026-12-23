@@ -70,8 +70,9 @@
 //! ([`ServerMessage::TaskChanged`]), and the git status of its working
 //! folder ([`ServerMessage::GitStatus`]), again after each turn ends, when
 //! its worktree becomes ready, when the client sends
-//! [`ClientMessage::RefreshGitStatus`], and after
-//! [`ClientMessage::StageFiles`]. A client that sends
+//! [`ClientMessage::RefreshGitStatus`], after
+//! [`ClientMessage::StageFiles`], and when a background fetch or a setting
+//! changed what it says. A client that sends
 //! [`ClientMessage::WatchSubagent`] gets that task's subagent's
 //! conversation ([`ServerMessage::SubagentTranscript`]), then each change
 //! to it ([`ServerMessage::SubagentChanged`]), until it watches another or
@@ -113,6 +114,13 @@
 //! branches, or its open pull requests or issues on GitHub, searched as
 //! the user types ([`ServerMessage::StartPoints`]).
 //!
+//! A client that sends [`ClientMessage::WatchUpdates`] gets the daemon's
+//! version and how it stands with a newer one ([`ServerMessage::Update`]) at
+//! once and again whenever that changes. It can ask for a check
+//! ([`ClientMessage::CheckForUpdates`]) and, once a version is ready, for
+//! it to be installed ([`ClientMessage::InstallUpdate`]), which replaces the
+//! daemon: the client reconnects at the same address ([`updates`]).
+//!
 //! A client that sends [`ClientMessage::WatchTerminals`] gets a thread's
 //! terminals and what they show, then what they write ([`terminal`]).
 //!
@@ -133,6 +141,7 @@ pub mod settings;
 pub mod start;
 pub mod terminal;
 pub mod transcript;
+pub mod updates;
 pub mod usage;
 
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -262,10 +271,15 @@ pub enum ClientMessage {
     },
     /// Set one setting in the daemon's settings file. The reply is
     /// `accepted`, `conflict` (the file changed since `expected_version`),
-    /// `rejected` (no such setting, a value it cannot take, or a file that
-    /// must be fixed by hand) or `failed` (the file could not be written).
+    /// `rejected` (no such setting or project, a setting no project can
+    /// override, a value it cannot take, or a file that must be fixed by
+    /// hand) or `failed` (the file could not be written).
     WriteSetting {
         request_id: u64,
+        /// The project to override it for (ADR 0028), which only some
+        /// settings allow; left out, it is the user's own setting.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project_id: Option<ProjectId>,
         /// The setting, as a dotted path (`log.level`).
         key: String,
         value: serde_json::Value,
@@ -278,6 +292,10 @@ pub enum ClientMessage {
     /// `write_setting` is.
     ResetSetting {
         request_id: u64,
+        /// The project whose override to remove, so it follows the user's
+        /// setting again; left out, it is the user's own setting.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project_id: Option<ProjectId>,
         /// The setting, as a dotted path (`log.level`).
         key: String,
         /// The `version` of the settings the client saw, as for
@@ -367,6 +385,26 @@ pub enum ClientMessage {
     CloseTerminals {
         request_id: u64,
         terminal_ids: Vec<terminal::TerminalId>,
+        /// Left out while false.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        ask: bool,
+    },
+    /// Send the daemon's version and how it stands with a newer one now and
+    /// whenever that changes (`update`). Sending it again sends it again.
+    WatchUpdates,
+    /// Check for a newer version now, and download it if there is one,
+    /// whatever `updates.auto` says. Watching clients get the result as it
+    /// changes. Nothing else replies; it does nothing while a check runs,
+    /// while one is being installed, or where updates are unavailable.
+    CheckForUpdates,
+    /// Switch to the version that is ready. With `ask`, only if no thread is
+    /// working (a turn, a background task or a terminal runs), since that
+    /// is interrupted; else the reply is `update_would_interrupt`. It is
+    /// `accepted` once the updater has taken over (or already had): the
+    /// daemon then exits. `rejected` if no version is ready, `failed` if
+    /// the updater did not take over; the daemon then runs on.
+    InstallUpdate {
+        request_id: u64,
         /// Left out while false.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         ask: bool,
@@ -494,7 +532,8 @@ pub enum ServerMessage {
     /// default, or, when the whole file could not be used, every setting is
     /// as it last was).
     Settings {
-        settings: settings::Settings,
+        // Boxed: far larger than most messages.
+        settings: Box<settings::Settings>,
         /// Which contents of the settings file these are; a write names it
         /// as its `expected_version`. Empty when there is no file.
         version: String,
@@ -504,6 +543,10 @@ pub enum ServerMessage {
         /// What concerns the whole file rather than one setting (it does
         /// not parse, cannot be read, or is not watched), for people.
         problems: Vec<String>,
+        /// Each project's settings, the user's with what the file overrides
+        /// for it (ADR 0028). Sent again when a project is added or
+        /// removed.
+        projects: Vec<settings::ProjectSettings>,
     },
     /// One provider's plan usage as it now is, to a client watching it:
     /// it replaces what the client knew of that provider's usage.
@@ -514,6 +557,12 @@ pub enum ServerMessage {
     Providers {
         providers: Vec<providers::WireProviderStatus>,
     },
+    /// The daemon's version and how it now stands with a newer one, to a
+    /// client watching it. Observed, not logged, so it carries no `seq`.
+    Update(updates::WireUpdate),
+    /// The reply to an `install_update` that asked: `threads` threads are
+    /// working, so nothing was done.
+    UpdateWouldInterrupt { request_id: u64, threads: u64 },
     /// GitHub as the daemon last read it through the user's `gh`, to a
     /// client watching it: it replaces what the client knew. Observed, not
     /// logged, so it carries no `seq`.
@@ -2347,6 +2396,78 @@ mod tests {
             serde_json::from_str::<ServerMessage>(json).unwrap(),
             message
         );
+    }
+
+    /// Updates are watched and checked for with bare messages; the state
+    /// arrives beside the version, tagged by what it is.
+    #[test]
+    fn updates_wire_format_is_stable() {
+        for (message, json) in [
+            (ClientMessage::WatchUpdates, r#"{"type":"watch_updates"}"#),
+            (
+                ClientMessage::CheckForUpdates,
+                r#"{"type":"check_for_updates"}"#,
+            ),
+            (
+                ClientMessage::InstallUpdate {
+                    request_id: 3,
+                    ask: false,
+                },
+                r#"{"type":"install_update","request_id":3}"#,
+            ),
+            (
+                ClientMessage::InstallUpdate {
+                    request_id: 3,
+                    ask: true,
+                },
+                r#"{"type":"install_update","request_id":3,"ask":true}"#,
+            ),
+        ] {
+            assert_eq!(serde_json::to_string(&message).unwrap(), json);
+            assert_eq!(
+                serde_json::from_str::<ClientMessage>(json).unwrap(),
+                message
+            );
+        }
+        let update = |state| {
+            ServerMessage::Update(updates::WireUpdate {
+                version: "0.1.0".into(),
+                state,
+            })
+        };
+        for (message, json) in [
+            (
+                update(updates::WireUpdateState::Unavailable {
+                    reason: updates::WireNoUpdates::Development,
+                }),
+                r#"{"type":"update","version":"0.1.0","state":{"state":"unavailable","reason":{"reason":"development"}}}"#,
+            ),
+            (
+                update(updates::WireUpdateState::UpToDate {
+                    checked_at_ms: 1_000,
+                }),
+                r#"{"type":"update","version":"0.1.0","state":{"state":"up_to_date","checked_at_ms":1000}}"#,
+            ),
+            (
+                update(updates::WireUpdateState::Ready {
+                    version: "0.2.0".into(),
+                }),
+                r#"{"type":"update","version":"0.1.0","state":{"state":"ready","version":"0.2.0"}}"#,
+            ),
+            (
+                ServerMessage::UpdateWouldInterrupt {
+                    request_id: 3,
+                    threads: 2,
+                },
+                r#"{"type":"update_would_interrupt","request_id":3,"threads":2}"#,
+            ),
+        ] {
+            assert_eq!(serde_json::to_string(&message).unwrap(), json);
+            assert_eq!(
+                serde_json::from_str::<ServerMessage>(json).unwrap(),
+                message
+            );
+        }
     }
 
     /// Providers are watched and checked with bare messages; a status

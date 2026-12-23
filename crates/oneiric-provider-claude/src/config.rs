@@ -24,6 +24,9 @@ pub struct ClaudeConfig {
     /// goes on (Claude's own `autoContinueAtUsageLimit`), for threads that
     /// follow the setting. On by default.
     pub auto_resume: bool,
+    /// Whether a thread's conversation is summarized before its context is
+    /// full (Claude's own `autoCompactEnabled`). On by default.
+    pub auto_compact: bool,
 }
 
 impl Default for ClaudeConfig {
@@ -33,6 +36,7 @@ impl Default for ClaudeConfig {
             model: None,
             permission_mode: PermissionMode::default(),
             auto_resume: true,
+            auto_compact: true,
         }
     }
 }

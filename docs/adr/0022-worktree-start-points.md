@@ -1,6 +1,7 @@
 # 0022: A thread starts from the default branch's latest, another branch, a pull request or an issue
 
-Status: accepted (2026-12-20)
+Status: accepted (2026-12-20; amended 2026-12-23 by ADR 0031: where
+`origin` cannot say its default branch, the user's fallback is it)
 
 ## Context
 

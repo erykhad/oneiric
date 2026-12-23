@@ -208,6 +208,13 @@ impl State {
         Some(crate::decide::working_folder(self, thread))
     }
 
+    /// The folder of the project thread `thread_id` is in; `None` for a
+    /// thread in none, or that does not exist.
+    pub fn project_root_of(&self, thread_id: ThreadId) -> Option<&ProjectRoot> {
+        let project = self.threads.get(&thread_id)?.project_id?;
+        Some(&self.projects.get(&project)?.root)
+    }
+
     /// Where thread `thread_id`'s terminals open, or why they cannot: it
     /// does not exist, it is archived, or its worktree is not there.
     pub fn terminal_place(&self, thread_id: ThreadId) -> Result<TerminalPlace, DecideError> {
@@ -230,6 +237,28 @@ impl State {
                     .is_some_and(|project| project.archived_at.is_none())
             })
             .map(|thread| (thread.id, crate::decide::working_folder(self, thread)))
+            .collect()
+    }
+
+    /// The threads that are doing something the daemon's end would cut
+    /// off: a turn (also one that waits for an approval or a usage limit),
+    /// a git action, or its worktree being made.
+    pub fn working_threads(&self) -> Vec<ThreadId> {
+        self.threads
+            .values()
+            .filter(|thread| {
+                thread.turn.is_some()
+                    || thread.git.as_ref().is_some_and(GitRun::running)
+                    || thread.worktree.as_ref().is_some_and(|worktree| {
+                        matches!(
+                            worktree.state,
+                            WorktreeState::Creating
+                                | WorktreeState::Copying { .. }
+                                | WorktreeState::SettingUp { .. }
+                        )
+                    })
+            })
+            .map(|thread| thread.id)
             .collect()
     }
 

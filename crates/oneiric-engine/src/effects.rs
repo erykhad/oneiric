@@ -16,7 +16,7 @@ use std::panic::{self, AssertUnwindSafe};
 use std::pin::Pin;
 use std::sync::Arc;
 
-use oneiric_core::{Command, Effect};
+use oneiric_core::{Command, Effect, ProjectRoot, ThreadId};
 use oneiric_store::EffectId;
 use tokio::runtime::Handle;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -96,6 +96,20 @@ impl EffectContext {
         rx.await.map_err(|_| EngineError::Stopped)?
     }
 
+    /// The folder of the project `thread_id` is in, as the projection now
+    /// says; `None` for a thread in none.
+    pub async fn project_root_of(
+        &self,
+        thread_id: ThreadId,
+    ) -> Result<Option<ProjectRoot>, EngineError> {
+        let (reply, rx) = oneshot::channel();
+        self.internal
+            .send(Internal::ProjectRootOf { thread_id, reply })
+            .await
+            .map_err(|_| EngineError::Stopped)?;
+        rx.await.map_err(|_| EngineError::Stopped)
+    }
+
     /// Completes once the engine is stopping (at once if it is already).
     pub async fn stopping(&self) {
         let mut stopping = self.stopping.clone();
@@ -114,6 +128,11 @@ pub(crate) enum Internal {
     Report {
         command: Command,
         reply: oneshot::Sender<Result<Vec<CommittedEvent>, EngineError>>,
+    },
+    /// An effect asks which project a thread is in.
+    ProjectRootOf {
+        thread_id: ThreadId,
+        reply: oneshot::Sender<Option<ProjectRoot>>,
     },
     /// The effect `id` ended with this result.
     Finished {
@@ -520,6 +539,30 @@ mod tests {
         drop(run.finish);
         engine.shutdown().await;
         assert_eq!(pending(dir.path()), vec![]);
+    }
+
+    #[tokio::test]
+    async fn an_effect_can_ask_which_project_its_thread_is_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, mut started) = engine(dir.path());
+        let root = dir.path().to_string_lossy().into_owned();
+        let project = Command::CreateProject { root, name: None };
+        engine.execute(project).await.unwrap();
+        let thread = Command::CreateThread {
+            setup: Default::default(),
+            issue: None,
+            model: None,
+            title: "t".into(),
+            project_id: Some(oneiric_core::ProjectId::new(1)),
+        };
+        engine.execute(thread).await.unwrap();
+        engine.execute(send()).await.unwrap();
+        let run = started.recv().await.unwrap();
+        let asked = |id| run.ctx.project_root_of(ThreadId::new(id));
+        let known = engine.project_root_of(ThreadId::new(1)).await.unwrap();
+        assert!(known.is_some());
+        assert_eq!(asked(1).await.unwrap(), known);
+        assert_eq!(asked(2).await.unwrap(), None);
     }
 
     #[tokio::test]

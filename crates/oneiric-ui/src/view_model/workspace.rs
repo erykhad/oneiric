@@ -39,7 +39,6 @@ use oneiric_protocol::composer::{WireAttachment, WirePlace, WireThreadSetup, Wir
 use oneiric_protocol::git::{WireChangesSource, WireGitAction, WireGitRun, WireGitStatus};
 use oneiric_protocol::github::{WireGithub, WirePullRequest};
 use oneiric_protocol::providers::{WireModel, WireProviderStatus};
-use oneiric_protocol::settings::ClaudePermissionMode;
 use oneiric_protocol::usage::{WireProvider, WireUsage};
 use oneiric_protocol::{
     ProjectId, ThreadId, WireApproval, WireApprovalDecision, WireCommand, WireContextUse,
@@ -55,6 +54,7 @@ use super::changes::{ChangesModel, ChangesRequest};
 use super::commits;
 use super::composer::{Chosen, ComposerList, ComposerModel, MentionSearch, Suggestions};
 use super::context_meter::ContextMeter;
+use super::git_panel::DateFormat;
 use super::mode_choice::{self, ModeChoice};
 use super::model_choice::{self, ModelChoice};
 use super::pull_request_panel::{Followed, PullRequestPanel};
@@ -64,6 +64,7 @@ use super::start_from::{
 use super::subagents::SubagentsModel;
 use super::terminals::{Excerpt, TerminalsModel, message_with};
 use super::transcript::{Actions, CreatedThread, Row as TranscriptRow, TranscriptModel};
+use super::updates::UpdateNews;
 use super::usage::UsageMeter;
 use super::{CommandOutcome, ConnectionStatus, NOT_CONNECTED, SubmissionId, composer_ready};
 
@@ -87,14 +88,18 @@ pub use self::fixtures::{
     PULL_REQUESTS_FIXTURES, SUBAGENTS_FIXTURES, TERMINAL_FIXTURES, TerminalFixture,
 };
 mod queue;
+mod settings;
 mod setup;
 mod sidebar;
 mod status;
 mod submissions;
 mod tasks;
+mod title_bar;
+mod unsent;
 
 pub use self::approvals::{ALLOW_ALL_EDITS_LABEL, ALWAYS_ALLOW_LABEL, AlwaysButton, ApprovalCard};
 pub use self::queue::{QUEUE_PLACEHOLDER, QueueEntry, QueueList};
+use self::settings::ThreadSettings;
 pub use self::setup::{
     RETRY_SETUP_LABEL, SKIP_SETUP_LABEL, SetupStepRow, SetupSteps, StepError, StepState,
 };
@@ -475,11 +480,9 @@ pub struct WorkspaceModel {
     /// The models the provider's program offers, as the daemon last sent
     /// them.
     models: Vec<WireModel>,
-    /// The user's `providers.claude.model`, as the daemon last sent it.
-    model_setting: Option<String>,
-    /// The user's `providers.claude.permissionMode`, as the daemon last
-    /// sent it.
-    mode_setting: ClaudePermissionMode,
+    /// What the daemon's settings say for threads with no choice of their
+    /// own, by project.
+    settings: ThreadSettings,
     /// The row whose name is being edited, if any: one at a time.
     renaming: Option<Target>,
     /// A thread this window created, to select when its row arrives (the
@@ -503,6 +506,9 @@ pub struct WorkspaceModel {
     entries: Vec<SidebarEntry>,
     status: ConnectionStatus,
     notice: Option<CommandOutcome>,
+    /// Oneiric's own updates: what the account menu offers, and how one
+    /// the user started goes.
+    updates: UpdateNews,
     submissions: Submissions,
     /// Where the daemon runs, as it last said.
     machine: Option<WireMachine>,
@@ -511,12 +517,6 @@ pub struct WorkspaceModel {
     /// Each thread's pull request, as the daemon last read it through the
     /// user's `gh` (ADR 0020).
     pull_requests: HashMap<ThreadId, WirePullRequest>,
-    /// `providers.claude.autoResume` as the daemon last sent it, for what
-    /// following the setting means.
-    auto_resume_setting: Option<bool>,
-    /// The `git.confirmDefaultBranchCommit` setting: whether the git
-    /// button asks before committing on the default branch.
-    commit_guard_setting: bool,
     /// The time the sidebar's and the History tab's ages are worked out
     /// at, in milliseconds since the Unix epoch, as the view last said
     /// ([`Self::set_now`]).
@@ -573,8 +573,7 @@ impl Default for WorkspaceModel {
             composer: ComposerModel::default(),
             last_draft: Some(Selection::Draft(Group::NoProject)),
             models: Vec::new(),
-            model_setting: None,
-            mode_setting: ClaudePermissionMode::Default,
+            settings: ThreadSettings::default(),
             renaming: None,
             opening: None,
             opened: None,
@@ -587,12 +586,11 @@ impl Default for WorkspaceModel {
             entries: Vec::new(),
             status: ConnectionStatus::Connecting,
             notice: None,
+            updates: UpdateNews::default(),
             submissions: Submissions::default(),
             machine: None,
             usage: None,
             pull_requests: HashMap::new(),
-            auto_resume_setting: None,
-            commit_guard_setting: true,
             now_ms: 0,
             utc_offset_ms: 0,
             asked_opened: approvals::Opened::default(),
@@ -740,10 +738,15 @@ impl WorkspaceModel {
         commits::body(self.changes.status())
     }
 
-    /// The History tab's rows, local commits then remote ones, ages as
-    /// of [`Self::now_ms`].
-    pub fn commit_rows(&self) -> Vec<commits::CommitRow> {
-        commits::rows(self.changes.status(), self.now_ms, self.utc_offset_ms)
+    /// The History tab's rows, local commits then remote ones, dates in
+    /// `format`, ages as of [`Self::now_ms`].
+    pub fn commit_rows(&self, format: DateFormat) -> Vec<commits::CommitRow> {
+        commits::rows(
+            self.changes.status(),
+            self.now_ms,
+            self.utc_offset_ms,
+            format,
+        )
     }
 
     /// Show the changes of the History tab's commit `short_sha` in the
@@ -977,6 +980,7 @@ impl WorkspaceModel {
     /// next daemon sends its own.
     pub fn set_status(&mut self, status: ConnectionStatus) {
         if status != ConnectionStatus::Connected {
+            self.updates.disconnected();
             self.usage = None;
             if !self.pull_requests.is_empty() {
                 self.pull_requests.clear();
@@ -990,7 +994,10 @@ impl WorkspaceModel {
 
     /// Text for the status line.
     pub fn status_label(&self) -> String {
-        status::status_label(&self.status, self.notice.as_ref(), self.threads.len())
+        match self.updates.updating() {
+            Some(updating) => updating.title,
+            None => status::status_label(&self.status, self.notice.as_ref(), self.threads.len()),
+        }
     }
 
     /// What the status line says about the last command, until the next
@@ -1003,7 +1010,19 @@ impl WorkspaceModel {
     /// daemon is out of reach, or the last command did not go through.
     /// While connected with nothing to report there is none.
     pub fn banner(&self) -> Option<Banner> {
-        status::banner(&self.status, self.notice.as_ref())
+        self.updates
+            .updating()
+            .or_else(|| status::banner(&self.status, self.notice.as_ref()))
+            .or_else(|| self.updates.failure())
+    }
+
+    /// Oneiric's own updates, as this window follows them.
+    pub fn updates(&self) -> &UpdateNews {
+        &self.updates
+    }
+
+    pub fn updates_mut(&mut self) -> &mut UpdateNews {
+        &mut self.updates
     }
 
     /// What the sidebar shows: the list, or, with nothing in it, the
@@ -1601,12 +1620,6 @@ impl WorkspaceModel {
             .unwrap_or_default();
     }
 
-    /// The model a thread without one of its own runs: the user's
-    /// setting, as the daemon last sent it.
-    pub fn set_model_setting(&mut self, model: Option<String>) {
-        self.model_setting = model.filter(|model| !model.trim().is_empty());
-    }
-
     /// The composer's model picker, for the selected thread or the draft;
     /// `None` while no models are known.
     pub fn model_choice(&self) -> Option<ModelChoice> {
@@ -1617,7 +1630,8 @@ impl WorkspaceModel {
                 (thread.model.as_deref(), thread.effort.as_deref())
             }
         };
-        model_choice::choice(&self.models, own, self.model_setting.as_deref(), effort)
+        let setting = self.selected_settings().model.as_deref();
+        model_choice::choice(&self.models, own, setting, effort)
     }
 
     /// Choose how hard the model thinks (`None`: as Claude has it by
@@ -1641,12 +1655,6 @@ impl WorkspaceModel {
         }
     }
 
-    /// The permission mode a thread without one of its own starts in: the
-    /// user's setting, as the daemon last sent it.
-    pub fn set_mode_setting(&mut self, mode: ClaudePermissionMode) {
-        self.mode_setting = mode;
-    }
-
     /// The composer's permission mode picker, for the selected thread or
     /// the draft.
     pub fn mode_choice(&self) -> ModeChoice {
@@ -1654,7 +1662,7 @@ impl WorkspaceModel {
             Selection::Draft(_) => self.draft_mode,
             Selection::Thread(id) => self.thread(id).and_then(|thread| thread.permission_mode),
         };
-        mode_choice::choice(own, self.mode_setting)
+        mode_choice::choice(own, self.selected_settings().mode)
     }
 
     /// Choose permission mode `mode`: the draft keeps it for its thread;
@@ -2466,6 +2474,7 @@ impl WorkspaceModel {
             return None;
         }
         self.notice = None;
+        self.updates.dismiss();
         Some((self.submissions.start(pending), command))
     }
 
@@ -2592,22 +2601,12 @@ impl WorkspaceModel {
             .map(|meter| meter.with_waiting_threads(waiting))
     }
 
-    /// The setting a thread with no choice of its own follows
-    /// (`providers.claude.autoResume`), as the daemon last sent it.
-    /// The `git.confirmDefaultBranchCommit` setting, as the daemon sent it.
-    pub fn set_commit_guard_setting(&mut self, on: bool) {
-        self.commit_guard_setting = on;
-    }
-
-    pub fn set_auto_resume_setting(&mut self, on: Option<bool>) {
-        self.auto_resume_setting = on;
-    }
-
     /// Thread `thread_id`'s auto-resume choices, its own checked; none for
     /// a thread the daemon has not sent.
     pub fn auto_resume_options(&self, thread_id: ThreadId) -> Vec<AutoResumeOption> {
         self.thread(thread_id).map_or_else(Vec::new, |thread| {
-            auto_resume::options(thread.auto_resume, self.auto_resume_setting)
+            let setting = self.settings.of(thread.project_id).auto_resume;
+            auto_resume::options(thread.auto_resume, setting)
         })
     }
 
@@ -2938,6 +2937,7 @@ fn has_worktree(thread: &ThreadRow) -> bool {
 }
 #[cfg(test)]
 mod tests {
+    use oneiric_protocol::settings::{ClaudePermissionMode, Settings};
     use oneiric_protocol::{
         WireSetupFailure, WireSetupStep, WireSetupStepKind, WireSetupStepState, WireWorktreeSetup,
     };
@@ -3568,7 +3568,9 @@ mod tests {
         assert_eq!(model.model_choice(), None, "no models known yet");
         model.set_providers(&[claude_with_models()]);
         assert_eq!(model.model_choice().unwrap().label, "Default");
-        model.set_model_setting(Some("opus".into()));
+        let mut settings = Settings::default();
+        settings.providers.claude.model = Some("opus".into());
+        model.set_settings(&settings, &[]);
         assert_eq!(model.model_choice().unwrap().label, "Opus");
         assert_eq!(model.choose_model("default"), None, "kept for the thread");
         assert_eq!(model.model_choice().unwrap().label, "Default");
@@ -4118,7 +4120,9 @@ mod tests {
     fn a_threads_own_mode_shows_on_its_composer() {
         let mut model = selected_thread_with(WireThreadStatus::Idle);
         assert_eq!(model.mode_choice().label, "Supervised");
-        model.set_mode_setting(ClaudePermissionMode::Plan);
+        let mut settings = Settings::default();
+        settings.providers.claude.permission_mode = ClaudePermissionMode::Plan;
+        model.set_settings(&settings, &[]);
         assert_eq!(model.mode_choice().label, "Plan");
         let mut model = WorkspaceModel::fixture(0);
         model.show_snapshot(
@@ -4676,7 +4680,9 @@ mod tests {
                 .clone()
         };
         assert_eq!(follow(&model), "As Settings → Providers → Claude says.");
-        model.set_auto_resume_setting(Some(false));
+        let mut settings = Settings::default();
+        settings.providers.claude.auto_resume = false;
+        model.set_settings(&settings, &[]);
         assert_eq!(
             follow(&model),
             "Off in Settings, so the turn stops at the limit."
@@ -5250,7 +5256,7 @@ mod tests {
         assert_eq!(model.right_tab(), RightTab::History);
         assert_eq!(model.commits_body(), CommitsBody::Commits);
         let who: Vec<String> = model
-            .commit_rows()
+            .commit_rows(DateFormat::Relative)
             .into_iter()
             .filter_map(|row| match row {
                 CommitRow::Commit(line) => Some(line.who),
@@ -5258,7 +5264,10 @@ mod tests {
             })
             .collect();
         assert_eq!(who, ["Claude", "You", "You", "ada lovelace"]);
-        assert_eq!(model.commit_rows()[0], CommitRow::Group(LOCAL_TITLE));
+        assert_eq!(
+            model.commit_rows(DateFormat::Relative)[0],
+            CommitRow::Group(LOCAL_TITLE)
+        );
     }
 
     /// A History commit opens its changes in the Changes tab, as Zed's
@@ -5375,6 +5384,47 @@ mod tests {
             WorkspaceModel::default().banner().map(|b| b.title),
             Some("Connecting to oneiricd".into())
         );
+    }
+
+    /// An update takes the banner from the moment it starts; why it failed
+    /// waits behind a lost connection and a command's problem.
+    #[test]
+    fn the_banner_follows_an_update() {
+        use oneiric_protocol::updates::{WireUpdate, WireUpdateState};
+        let update = |state| WireUpdate {
+            version: "0.1.0".into(),
+            state,
+        };
+        let title = |model: &WorkspaceModel| model.banner().map(|banner| banner.title);
+        let mut model = WorkspaceModel::fixture_with_projects();
+        model
+            .updates_mut()
+            .show(&update(WireUpdateState::Installing {
+                version: "0.2.0".into(),
+            }));
+        let updating = Some("Updating Oneiric to 0.2.0".to_owned());
+        assert_eq!(title(&model), updating);
+        model.set_status(ConnectionStatus::Disconnected("closed".into()));
+        assert_eq!(title(&model), updating);
+        assert_eq!(Some(model.status_label()), updating);
+        model.connected(false);
+        model
+            .updates_mut()
+            .show(&update(WireUpdateState::InstallFailed {
+                version: "0.2.0".into(),
+                reason: "it exited".into(),
+            }));
+        let failed = Some("Oneiric 0.2.0 was not installed".to_owned());
+        assert_eq!(title(&model), failed);
+        // Until the user goes on to something else.
+        model.select_thread(ThreadId::new(4));
+        assert_eq!(title(&model), failed);
+        assert!(
+            model
+                .submit_archive(Target::Thread(ThreadId::new(4)))
+                .is_some()
+        );
+        assert_eq!(title(&model), None);
     }
 
     /// The sidebar names a rename: what it renames, from its row's menu or

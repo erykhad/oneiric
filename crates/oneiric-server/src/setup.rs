@@ -1,5 +1,5 @@
-//! A new worktree's setup script (ADR 0021): the user's `git.setupScript`
-//! setting, read when the thread is made (and again when the user retries
+//! A new worktree's setup script (ADR 0021): the `git.setupScript` setting
+//! as its project has it (ADR 0028), read when the thread is made (and again when the user retries
 //! it), run once the worktree has been made and its `.worktreeinclude`
 //! files copied in, there, by the platform's shell
 //! through `oneiric-process` ([`Script`]), in a process tree, for at most
@@ -18,7 +18,7 @@ use std::time::Duration;
 use oneiric_core::{Command, SetupFailure, ThreadId};
 use oneiric_engine::EffectContext;
 use oneiric_process::{Script, ScriptEnd};
-use oneiric_settings::Loaded;
+use oneiric_protocol::settings::Settings;
 
 /// The longest a setup script runs before it is stopped.
 pub(crate) const SETUP_LIMIT: Duration = Duration::from_secs(15 * 60);
@@ -70,10 +70,9 @@ impl Cancels {
     }
 }
 
-/// The setup script `loaded` gives, if any (blank is none).
-pub(crate) fn script(loaded: &Loaded) -> Option<String> {
-    loaded
-        .settings
+/// The setup script `settings` (a project's) give, if any (blank is none).
+pub(crate) fn script(settings: &Settings) -> Option<String> {
+    settings
         .git
         .setup_script
         .as_deref()

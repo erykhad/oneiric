@@ -14,7 +14,8 @@
 //!   and shows every menu's name while one is open, as Zed's title bar does
 //!   ([`MenuBar`]); the title of what the centre shows; the account
 //!   ([`crate::view_model::Account`]: who and where the daemon runs, whose
-//!   menu opens the settings), and Windows' caption buttons
+//!   menu opens the settings and, with a dot over it while a new version is
+//!   ready, starts with "Restart to update"), and Windows' caption buttons
 //!   ([`crate::components::WindowCaptions`]); its empty space moves the
 //!   window, and on macOS it leaves room for the traffic lights. The
 //!   canvas's Git and Help menus and its panel buttons are left out.
@@ -82,16 +83,19 @@ use crate::view_model::pull_request_panel::{
 mod setup;
 mod subagents;
 pub(crate) mod terminals;
+mod title_bar;
+mod unsent;
+pub mod updates;
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use gpui::{
     Action, Anchor, AnyElement, App, AppContext as _, Context, DismissEvent, Entity, EventEmitter,
     ExternalPaths, FocusHandle, Focusable, FollowMode, InteractiveElement as _, IntoElement,
-    KeyBinding, Keystroke, ListAlignment, ListState, Menu, MenuItem, OsAction, OwnedMenu,
-    OwnedMenuItem, ParentElement, PathPromptOptions, Pixels, Render, Role, SharedString, Size,
-    StatefulInteractiveElement as _, Styled, Subscription, Task, UniformListScrollHandle,
-    WeakEntity, Window, actions, div, prelude::FluentBuilder as _, px, size,
+    ListAlignment, ListState, Menu, MenuItem, OsAction, OwnedMenu, OwnedMenuItem, ParentElement,
+    PathPromptOptions, Pixels, Render, Role, SharedString, Size, StatefulInteractiveElement as _,
+    Styled, Subscription, Task, UniformListScrollHandle, WeakEntity, Window, actions, div,
+    prelude::FluentBuilder as _, px, size,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::command::{Command, CommandGroup, CommandItem, CommandState};
@@ -108,7 +112,7 @@ use gpui_component::{
 };
 use oneiric_protocol::composer::{WireFoundFile, WirePlace, WireSlashCommand};
 use oneiric_protocol::providers::WireProviderStatus;
-use oneiric_protocol::settings::ClaudePermissionMode;
+use oneiric_protocol::settings::{ProjectSettings, Settings};
 use oneiric_protocol::transcript::{
     TranscriptChange, WireEntry, WireEntryAt, WireStreaming, WireTask, WireTurn,
 };
@@ -123,16 +127,22 @@ use crate::clock::{unix_now_ms, utc_offset_ms};
 use crate::components::{
     ActionButton, AgentMark, Approval, Bar, Dot, EmptyState, IconButton, ListRow, MenuTrigger,
     Notice, Pane, PanelTabs, PlaceholderRow, SearchBox, StatusBar, TitleBar, TriggerFace,
-    UsageIndicator, key_text,
+    UsageIndicator,
 };
 use crate::elements::{Accessible as _, Tag, selector};
+use crate::keymap;
+use crate::preferences::preferences;
 use crate::theme::{
     ActiveColors as _, Color, ControlSize, HEADING_WEIGHT, IconSize, RowHeight,
     StyledTypography as _, TextSize,
 };
 use crate::view_model::cards::{PendingAsk, plan_answer};
+use crate::view_model::git_panel::GitPanelPreferences;
+use crate::view_model::keymap::commands;
 use crate::view_model::start_from::{NoStartPoints, StartPoints};
+use crate::view_model::title_bar::{AccountButton, TitleBarPreferences};
 use crate::view_model::transcript::Row as TranscriptRow;
+use crate::view_model::updates::RESTART_TO_UPDATE;
 use crate::view_model::{
     ApprovalCard, Center, CommandOutcome, ConnectionStatus, DELETE_THREAD_LABEL, DeletePrompt,
     EDIT_MENU, FullScreenToggle, Group, MESSAGE_PLACEHOLDER, MenuBar, NEW_THREAD_LABEL, QueueList,
@@ -157,6 +167,10 @@ pub enum WorkspaceEvent {
     /// `before`: the conversation is scrolled to its earliest row. It
     /// arrives through [`WorkspaceView::transcript_page`].
     ReadTranscript { thread_id: ThreadId, before: u64 },
+    /// The user changed how the git panel shows in its View Options menu:
+    /// put these preferences in effect and keep them, as the settings
+    /// window's.
+    ChangeGitPanel(GitPanelPreferences),
     /// Stage (or, with `staged` false, unstage) `paths` in `thread_id`'s
     /// working folder (a checkbox or Stage All); its status follows.
     StageFiles {
@@ -221,29 +235,29 @@ pub enum WorkspaceEvent {
     /// Do this with a terminal; what is answered arrives through
     /// [`WorkspaceView::terminal_reply`].
     Terminal(crate::view_model::terminals::TerminalRequest),
+    /// Restart to update. If agents work, the owner asks first
+    /// ([`updates::confirm_restart`]); that it did not start arrives through
+    /// [`WorkspaceView::update_not_started`].
+    InstallUpdate,
 }
 
 actions!(
     workspace,
     [
         /// Rename what is selected: the thread shown, or the project a new
-        /// thread is being written in. Bound to F2.
+        /// thread is being written in.
         Rename,
         /// Rename the thread shown (Thread › Rename); available only while
         /// a thread is selected.
         RenameThread,
         /// Delete the thread shown, after asking; available only while a
         /// thread is selected (a project is deleted from its row's menu).
-        /// Bound to Del, and to Ctrl+Backspace (Cmd+Shift+Backspace on
-        /// macOS) as in Zed's sidebar.
         Delete,
         /// Archive the thread shown (Thread › Archive thread); available
-        /// only while a thread is selected. Bound to Shift+Backspace, as in
-        /// Zed's sidebar.
+        /// only while a thread is selected.
         ArchiveThread,
         /// Show the archive in the sidebar, or the projects again, as the
-        /// clock in its footer does. Bound to Ctrl+G (Cmd+G on macOS), as
-        /// Zed's thread history is.
+        /// clock in its footer does.
         ToggleArchive,
         /// Start a new thread where the selection is
         /// ([`WorkspaceModel::current_group`]).
@@ -254,83 +268,19 @@ actions!(
         ToggleSidebar,
         /// Show or hide the right pane.
         ToggleRightPanel,
-        /// Open the command palette. Bound to Ctrl+K (Cmd+K on macOS).
+        /// Open the command palette.
         CommandPalette,
         /// Stop the selected thread's running turn, as its Stop button
-        /// does. Bound to Ctrl+. (Cmd+. on macOS).
+        /// does.
         StopTurn,
         /// Quit the app; the app handles it.
         Quit
     ]
 );
 
-/// The key context of the workspace, for its bindings.
+/// The key context of the workspace, for its bindings
+/// ([`crate::view_model::keymap::Context`]).
 pub const KEY_CONTEXT: &str = "Workspace";
-/// Where the keys that archive or delete a row act: the workspace, but
-/// never while a text field (gpui-component's `Input`, anywhere in the
-/// focus path) has focus, so Backspace with a modifier only ever edits
-/// text there, on every platform.
-const ROW_KEY_CONTEXT: &str = "Workspace && !Input && !Terminal";
-/// Where the workspace's other keys act: anywhere but in a terminal, whose
-/// program may know them.
-const SHORTCUT_CONTEXT: &str = "Workspace && !Terminal";
-
-/// A keystroke with the platform's main modifier: Cmd on macOS, Ctrl
-/// elsewhere.
-macro_rules! secondary {
-    ($key:literal) => {
-        if cfg!(target_os = "macos") {
-            concat!("cmd-", $key)
-        } else {
-            concat!("ctrl-", $key)
-        }
-    };
-}
-
-/// The keystroke that opens the command palette (Ctrl+K, Cmd+K on macOS).
-const COMMAND_PALETTE_KEY: &str = secondary!("k");
-/// The keystroke that adds a project (Ctrl+O, Cmd+O on macOS).
-const ADD_PROJECT_KEY: &str = secondary!("o");
-/// The keystroke that stops the selected thread's turn (Ctrl+., Cmd+. on
-/// macOS), as the design's Stop button names it.
-const STOP_TURN_KEY: &str = secondary!(".");
-/// Zed's sidebar keys: Ctrl+G (Cmd+G) shows or hides the thread history,
-/// Shift+Backspace archives the thread shown, and Ctrl+Backspace
-/// (Cmd+Shift+Backspace on macOS) deletes it.
-const TOGGLE_ARCHIVE_KEY: &str = secondary!("g");
-const ARCHIVE_THREAD_KEY: &str = "shift-backspace";
-const DELETE_THREAD_KEY: &str = if cfg!(target_os = "macos") {
-    "cmd-shift-backspace"
-} else {
-    "ctrl-backspace"
-};
-
-/// How a key cap shows `keys` ([`crate::components::key_text`]).
-fn key_label(keys: &'static str) -> SharedString {
-    Keystroke::parse(keys).map_or_else(|_| keys.into(), |keystroke| key_text(&keystroke))
-}
-
-/// The workspace's keys: F2 renames what is selected, Del or
-/// Ctrl+Backspace deletes it (after asking), Shift+Backspace archives it,
-/// Ctrl+G shows or hides the archive, Ctrl+K opens the command palette,
-/// Ctrl+O adds a project, Ctrl+. stops the selected thread's turn, and
-/// Ctrl+` shows or hides its terminals. A field that has focus takes Del
-/// and Backspace first, and a terminal every key but its panel's.
-pub fn key_bindings() -> Vec<KeyBinding> {
-    let mut bindings = vec![
-        KeyBinding::new("f2", Rename, Some(SHORTCUT_CONTEXT)),
-        KeyBinding::new("delete", Delete, Some(SHORTCUT_CONTEXT)),
-        KeyBinding::new(DELETE_THREAD_KEY, Delete, Some(ROW_KEY_CONTEXT)),
-        KeyBinding::new(ARCHIVE_THREAD_KEY, ArchiveThread, Some(ROW_KEY_CONTEXT)),
-        KeyBinding::new(TOGGLE_ARCHIVE_KEY, ToggleArchive, Some(SHORTCUT_CONTEXT)),
-        KeyBinding::new(COMMAND_PALETTE_KEY, CommandPalette, Some(SHORTCUT_CONTEXT)),
-        KeyBinding::new(ADD_PROJECT_KEY, AddProject, Some(SHORTCUT_CONTEXT)),
-        KeyBinding::new(STOP_TURN_KEY, StopTurn, Some(SHORTCUT_CONTEXT)),
-    ];
-    bindings.extend(terminals::key_bindings());
-    bindings
-}
-
 /// The app's menus, for `cx.set_menus`: the title bar draws them on
 /// Windows behind its hamburger (as Zed's does), macOS shows them in its
 /// menu bar. Each item is
@@ -410,6 +360,38 @@ pub fn app_menus() -> Vec<Menu> {
     menus
 }
 
+/// The account menu's first item while a new version is ready: in the
+/// accent colour, a download arrow at its end, as Zed's user menu has it.
+fn restart_to_update_item(view: WeakEntity<WorkspaceView>) -> PopupMenuItem {
+    PopupMenuItem::element(|_, cx| {
+        let accent = cx.colors().tone(crate::view_model::Tone::Accent);
+        div()
+            .w_full()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .text_color(accent)
+            .child(RESTART_TO_UPDATE)
+            .child(
+                Icon::empty()
+                    .path(DOWNLOAD_ICON)
+                    .size(IconSize::Small.px())
+                    .text_color(accent),
+            )
+            .tagged(Tag::new(
+                selector::UPDATE_RESTART,
+                Role::MenuItem,
+                RESTART_TO_UPDATE,
+            ))
+            // The tag's wrapper is what the menu lays out.
+            .w_full()
+    })
+    .on_click(move |_, _, cx| {
+        let _ = view.update(cx, |_, cx| cx.emit(WorkspaceEvent::InstallUpdate));
+    })
+}
+
 /// The commands the palette offers after the threads, as
 /// [`crate::view_model::palette_commands`] picks them from the menus.
 fn palette_commands() -> Vec<(SharedString, Box<dyn Action>)> {
@@ -444,6 +426,7 @@ const DELETE_DIALOG_WIDTH: Pixels = px(420.);
 const ARCHIVED_LABEL: &str = "Archived";
 /// The account menu's item that opens the settings window.
 const SETTINGS_ITEM: &str = "Settings…";
+const DOWNLOAD_ICON: &str = "icons/download.svg";
 /// The button that tries the daemon again at once.
 const RETRY_NOW_LABEL: &str = "Retry now";
 const SEND_MESSAGE_LABEL: &str = "Send message";
@@ -1159,10 +1142,15 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    /// The permission mode a thread with none of its own starts in: the
-    /// daemon's `providers.claude.permissionMode`, as it last sent it.
-    pub fn set_mode_setting(&mut self, mode: ClaudePermissionMode, cx: &mut Context<Self>) {
-        self.model.set_mode_setting(mode);
+    /// What threads with no choice of their own follow: the daemon's
+    /// settings, as it last sent them, and as each of `projects` has them.
+    pub fn set_settings(
+        &mut self,
+        users: &Settings,
+        projects: &[ProjectSettings],
+        cx: &mut Context<Self>,
+    ) {
+        self.model.set_settings(users, projects);
         cx.notify();
     }
 
@@ -1170,13 +1158,6 @@ impl WorkspaceView {
     /// model picker.
     pub fn set_providers(&mut self, providers: &[WireProviderStatus], cx: &mut Context<Self>) {
         self.model.set_providers(providers);
-        cx.notify();
-    }
-
-    /// What a thread with no model of its own runs: the daemon's
-    /// `providers.claude.model`, as it last sent it.
-    pub fn set_model_setting(&mut self, model: Option<String>, cx: &mut Context<Self>) {
-        self.model.set_model_setting(model);
         cx.notify();
     }
 
@@ -1318,20 +1299,6 @@ impl WorkspaceView {
     ) {
         let submitted = self.model.submit_auto_resume(thread_id, choice);
         self.emit_submitted(submitted, cx);
-    }
-
-    /// What a thread with no auto-resume of its own follows: the
-    /// daemon's `providers.claude.autoResume`, as it last sent it.
-    pub fn set_auto_resume_setting(&mut self, on: Option<bool>, cx: &mut Context<Self>) {
-        self.model.set_auto_resume_setting(on);
-        cx.notify();
-    }
-
-    /// Whether the git button asks before committing on the default
-    /// branch: the daemon's `git.confirmDefaultBranchCommit`.
-    pub fn set_commit_guard_setting(&mut self, on: bool, cx: &mut Context<Self>) {
-        self.model.set_commit_guard_setting(on);
-        cx.notify();
     }
 
     /// Hand submitted commands (none if they may not be sent) to whoever
@@ -1655,7 +1622,8 @@ impl WorkspaceView {
             .into_iter()
             .fold(TitleBar::new(), TitleBar::start)
             .title(self.model.title())
-            .end(self.render_account());
+            .after_title(self.render_checkout(cx))
+            .end(self.render_account(cx));
         // The sidebar's width as last laid out, which is zero on the frame
         // it comes back on (the model then remembers the width it had).
         let measured = self
@@ -1776,21 +1744,58 @@ impl WorkspaceView {
         });
     }
 
-    /// The account: an avatar whose menu says who and where the daemon
-    /// runs and opens the settings ([`OpenSettings`], which the app
-    /// handles).
-    fn render_account(&self) -> impl IntoElement {
+    /// The account: an avatar, or Zed's chevron, whose menu says who and
+    /// where the daemon runs and opens the settings ([`OpenSettings`],
+    /// which the app handles).
+    fn render_account(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let account = self.model.account();
         let (label, heading) = (account.label(), account.heading());
+        let face = match preferences::<TitleBarPreferences>(cx).account_button {
+            AccountButton::Avatar => TriggerFace::Avatar(account.initial.into()),
+            AccountButton::Chevron => {
+                TriggerFace::Icon(Box::new(Icon::empty().path(CHEVRON_DOWN_ICON)))
+            }
+        };
+        let update_ready = self.model.updates().ready().is_some();
+        let view = cx.entity().downgrade();
         MenuTrigger::new(
             Tag::new(selector::ACCOUNT_BUTTON, Role::Button, label),
-            TriggerFace::Avatar(account.initial.into()),
+            face,
         )
+        .dot(update_ready)
         .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+            let menu = if update_ready {
+                menu.item(restart_to_update_item(view.clone())).separator()
+            } else {
+                menu
+            };
             menu.label(heading.clone())
                 .separator()
                 .menu(SETTINGS_ITEM, Box::new(OpenSettings))
         })
+    }
+
+    /// How the daemon stands with a newer version of Oneiric.
+    pub fn show_update(
+        &mut self,
+        update: &oneiric_protocol::updates::WireUpdate,
+        cx: &mut Context<Self>,
+    ) {
+        self.model.updates_mut().show(update);
+        cx.notify();
+    }
+
+    /// The update asked for here did not start, for `reason`.
+    pub fn update_not_started(&mut self, reason: &str, cx: &mut Context<Self>) {
+        self.model.updates_mut().not_started(reason);
+        cx.notify();
+    }
+
+    /// The new version is installed, but the app could not be started again
+    /// in it, for `reason`.
+    pub fn not_restarted(&mut self, reason: &str, cx: &mut Context<Self>) {
+        self.model.updates_mut().not_restarted(reason);
+        cx.notify();
     }
 
     /// The status bar's button that shows the right pane's review (or
@@ -1872,7 +1877,7 @@ impl WorkspaceView {
                         ADD_PROJECT_LABEL,
                     ))
                     .subtle()
-                    .keys(key_label(ADD_PROJECT_KEY))
+                    .when_some(keymap::label(commands::ADD_PROJECT, cx), ActionButton::keys)
                     .full_width()
                     .on_click(
                         cx.listener(|this, _, window, cx| this.pick_project_folder(window, cx)),
@@ -1984,7 +1989,9 @@ impl WorkspaceView {
                 banner.title,
                 banner.detail,
             );
-            let lost = matches!(self.model.status(), ConnectionStatus::Disconnected(_));
+            // Away for an update it comes back by itself, later.
+            let lost = matches!(self.model.status(), ConnectionStatus::Disconnected(_))
+                && self.model.updates().installing().is_none();
             let notice = if lost {
                 notice.action(
                     ActionButton::new(Tag::new(selector::RETRY_NOW, Role::Button, RETRY_NOW_LABEL))

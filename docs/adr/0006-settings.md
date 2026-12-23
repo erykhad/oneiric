@@ -1,6 +1,6 @@
 # 0006: Settings live in a JSONC file that only the daemon reads and writes
 
-Status: accepted (2026-12-17)
+Status: accepted (2026-12-17; amended 2026-12-23 by ADR 0028: projects)
 
 ## Context
 
@@ -58,11 +58,13 @@ edit. Warp went the other way and moved to a file as the source of truth.
   these from it rather than writing them out again, and only arrange
   settings into sections.
 - **Layers, lowest first:** built-in defaults, then the user file, then
-  overrides from outside the file (today only `RUST_LOG`, which outranks
-  `log.level`). Clients see them through a setting's status: whether the
-  file sets it, and what outranks the file. When project settings (which
-  need folder trust first), command-line overrides or an admin-managed
-  layer arrive, the layers become an ordered list, each with a source and a
+  what that file overrides for a project (its `projects` key, ADR 0028),
+  then overrides from outside the file (today only `RUST_LOG`, which
+  outranks `log.level`). Clients see them through a setting's status,
+  once for the user and once for each project: whether the file sets it,
+  and what outranks the file. When settings from a repository (which need
+  folder trust first), command-line overrides or an admin-managed layer
+  arrive, the layers become an ordered list, each with a source and a
   read-only flag, and the status names the layer that set each setting.
 - **Settings are not events.** When a decision first needs a setting, the
   core gets the few values its decisions use as its own small struct in
@@ -81,7 +83,8 @@ edit. Warp went the other way and moved to a file as the source of truth.
   per-user config directory that stays on the machine
   (`%LOCALAPPDATA%\oneiric` on Windows, which a roaming profile does not
   carry; `.dev` in a development build). Only the app reads and writes it.
-  (Added 2026-12-18, when the theme became the first client preference.)
+  (Added 2026-12-18, when the theme became the first client preference;
+  since 2026-12-23 what the title bar and the git panel show are too.)
 - **No secrets in the file.** The daemon keeps credentials in the OS
   credential store.
 

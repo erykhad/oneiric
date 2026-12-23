@@ -14,7 +14,9 @@
 //!    as a manual backup until the next update. Only that one is checked; an
 //!    older committed id may be used again, because the next commit pruned
 //!    what it left, and the run token means nothing an earlier run of the
-//!    id left behind is trusted.
+//!    id left behind is trusted. Once it is recorded, tell the daemon so
+//!    ([`ApplyRequest::report`]): it exits only then, so a daemon never
+//!    stops for an update that nothing will finish.
 //! 3. Wait for the old daemon (the PID it passed in) to exit, then take the
 //!    database lock ([`DbLock`]). Every `oneiricd` holds that
 //!    lock for its whole life, so holding it proves no daemon uses the
@@ -80,6 +82,7 @@ use oneiric_install::custody::{self, CustodyError, DbLock, Fence, Fencing, Role,
 use oneiric_install::launch::{self, DaemonLaunch, TrialLaunch};
 use oneiric_install::run::RunToken;
 use oneiric_install::trial::{Ready, TrialDir};
+use oneiric_install::updater::ApplyReport;
 use oneiric_store::StoreError;
 use semver::Version;
 
@@ -103,6 +106,11 @@ pub use self::budget::{
 pub use self::host::{FreeSpace, Host, SystemHost};
 pub use self::recover::{RecoverOptions, Recovered, recover};
 
+/// How long a daemon that was told the update is recorded has to exit, at
+/// least: it is on its way out, and nothing but this update starts one
+/// again.
+const TOLD_EXIT_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
 #[derive(Debug, Clone)]
 pub struct ApplyRequest {
     /// Names the snapshot, the trial directory and the records.
@@ -120,11 +128,16 @@ pub struct ApplyRequest {
     pub config_dir: Option<PathBuf>,
     /// The daemon's `--listen`, if not the default.
     pub listen: Option<String>,
-    /// How long to wait for the old daemon to exit and release the state.
+    /// How long to wait for the old daemon to exit and release the state;
+    /// one that is told through `report` gets ten minutes to exit at least.
     pub exit_timeout: Duration,
     /// How long the trial has to report ready; `None` for
     /// [`default_ready_timeout`] of the database's size.
     pub ready_timeout: Option<Duration>,
+    /// Where to write [`ApplyReport::Recorded`] once the update is durably
+    /// pending, for the daemon that waits for it before it exits. An
+    /// absolute path.
+    pub report: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -269,7 +282,11 @@ pub fn apply<H: Host>(
     if !is_plain_file_name(&request.update_id) {
         return Err(ApplyError::BadId(request.update_id.clone()));
     }
-    for path in [root.path(), request.state_dir.as_path()] {
+    let report = request.report.as_deref();
+    for path in [root.path(), request.state_dir.as_path()]
+        .into_iter()
+        .chain(report)
+    {
         if !path.is_absolute() {
             return Err(ApplyError::RelativePath(path.to_owned()));
         }
@@ -328,6 +345,15 @@ pub fn apply<H: Host>(
         journal,
     };
     run.save()?;
+    if let Some(report) = &request.report {
+        let recorded = ApplyReport::Recorded {
+            update_id: request.update_id.clone(),
+        };
+        // The daemon would never exit: give up now, nothing changed.
+        if let Err(err) = recorded.write(report) {
+            return run.abort(format!("telling the daemon: {err}"), None);
+        }
+    }
     run.execute()
 }
 
@@ -349,13 +375,15 @@ impl<H: Host> Run<'_, H> {
     fn execute(&mut self) -> Result<ApplyOutcome, ApplyError> {
         let mut notes = Vec::new();
         if let Some(pid) = self.request.old_daemon_pid {
-            match self.host.wait_for_exit(pid, self.request.exit_timeout) {
+            let timeout = match self.request.report {
+                Some(_) => self.request.exit_timeout.max(TOLD_EXIT_TIMEOUT),
+                None => self.request.exit_timeout,
+            };
+            match self.host.wait_for_exit(pid, timeout) {
                 Ok(true) => {}
                 Ok(false) => {
-                    let reason = format!(
-                        "the running daemon (pid {pid}) did not exit within {:?}",
-                        self.request.exit_timeout
-                    );
+                    let reason =
+                        format!("the running daemon (pid {pid}) did not exit within {timeout:?}");
                     return self.abort(reason, None);
                 }
                 // Not proof either way; the state lock decides.
