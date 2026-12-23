@@ -4,7 +4,8 @@
 //! settings, writes a change into the daemon's `settings.json`, resets one,
 //! and closes with Esc, or with the main window. Its theme is the app's
 //! own: chosen there, it applies to every window and is kept in the app's
-//! preferences for the next start.
+//! preferences for the next start, as those about the title bar and the git
+//! panel are.
 
 // Integration tests may start a real daemon (clippy.toml, disallowed-types).
 #![allow(clippy::disallowed_types)]
@@ -19,12 +20,16 @@ use oneiric::app::OPEN_SETTINGS_KEY;
 use oneiric::preferences::FILE_NAME;
 use oneiric::test_support::{Daemon, click, open_root, wait_for_app};
 use oneiric_ui::elements::selector;
+use oneiric_ui::preferences::preferences;
 use oneiric_ui::theme::{self, ActiveColors as _};
 use oneiric_ui::view_model::ThemeId;
+use oneiric_ui::view_model::git_panel::{FileView, GitPanelPreferences};
 use oneiric_ui::view_model::settings::card::CardList;
 use oneiric_ui::view_model::settings::{
     ClientPreferences, RowControl, SectionId, SettingsChange, THEME_KEY,
 };
+use oneiric_ui::view_model::title_bar::TitleBarPreferences;
+use oneiric_ui::views::WorkspaceEvent;
 use oneiric_ui::views::settings::{SettingsEvent, SettingsView};
 
 /// The setting these tests change: a switch, on by default.
@@ -240,6 +245,62 @@ fn a_theme_that_cannot_be_kept_still_applies_and_says_why(cx: &mut TestAppContex
                 .is_some_and(|notice| notice.contains("not valid JSON"))
     });
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "{ broken");
+}
+
+/// The Window & Layout page's preferences, and the Changes tab's View
+/// Options menu, change the same values: in effect at once in every window,
+/// and kept.
+#[gpui::test]
+fn the_git_panel_is_changed_from_the_settings_and_from_its_menu(cx: &mut TestAppContext) {
+    let daemon = Daemon::start();
+    let file = preferences_file(&daemon);
+    std::fs::write(&file, r#"{ "titleBar": { "accountButton": "chevron" } }"#).unwrap();
+    let (app, cx) = open_root(cx, &daemon);
+    let kept = |cx: &mut VisualTestContext, what: &str, expected: serde_json::Value| {
+        wait_for_app(cx, &app, what, |_, _| {
+            let text = std::fs::read_to_string(&file).unwrap_or_default();
+            serde_json::from_str::<serde_json::Value>(&text).is_ok_and(|now| now == expected)
+        });
+    };
+    // The chevron opens the same menu.
+    click(cx, selector::ACCOUNT_BUTTON);
+    cx.simulate_keystrokes("down enter");
+    cx.run_until_parked();
+    let mut settings = settings_window(cx, &app);
+    click(
+        &mut settings,
+        leak(selector::settings_section(SectionId::WindowLayout.as_str())),
+    );
+    click(
+        &mut settings,
+        leak(selector::settings_switch("titleBar.showBranchName")),
+    );
+    kept(
+        cx,
+        "the switch to be kept",
+        serde_json::json!({ "titleBar": { "accountButton": "chevron", "showBranchName": false } }),
+    );
+
+    let tree = GitPanelPreferences {
+        view: FileView::Tree,
+        ..GitPanelPreferences::default()
+    };
+    cx.update(|_, cx| {
+        let workspace = app.read(cx).workspace().clone();
+        workspace.update(cx, |_, cx| cx.emit(WorkspaceEvent::ChangeGitPanel(tree)));
+    });
+    kept(
+        cx,
+        "the menu's choice to be kept",
+        serde_json::json!({
+            "titleBar": { "accountButton": "chevron", "showBranchName": false },
+            "gitPanel": { "view": "tree" },
+        }),
+    );
+    cx.update(|_, cx| {
+        assert_eq!(preferences::<GitPanelPreferences>(cx), tree);
+        assert!(!preferences::<TitleBarPreferences>(cx).show_branch_name);
+    });
 }
 
 #[gpui::test]

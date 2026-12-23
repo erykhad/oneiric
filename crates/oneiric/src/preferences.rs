@@ -1,7 +1,7 @@
 //! This app's client preferences: what it keeps on this device apart from
 //! the daemon's settings, which only the daemon reads and writes (ADR 0006:
-//! appearance belongs to the client): the theme, and how terminals look and
-//! behave (ADR 0027).
+//! appearance belongs to the client): the theme, how terminals look and
+//! behave (ADR 0027), and what the title bar and the git panel show.
 //!
 //! They live in [`FILE_NAME`] in the app's local config directory
 //! (`oneiric_install::default_local_config_dir`: `%LOCALAPPDATA%\oneiric`
@@ -14,7 +14,10 @@
 use std::path::{Path, PathBuf};
 
 use oneiric_ui::view_model::ThemeId;
+use oneiric_ui::view_model::git_panel::GitPanelPreferences;
+use oneiric_ui::view_model::preferences::PreferenceGroup;
 use oneiric_ui::view_model::terminal_preferences::TerminalPreferences;
+use oneiric_ui::view_model::title_bar::TitleBarPreferences;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -41,6 +44,24 @@ struct PreferencesFile {
     /// What of [`TerminalPreferences`] is not at its default, by name.
     #[serde(default, skip_serializing_if = "Map::is_empty")]
     terminal: Map<String, Value>,
+    /// The same of [`TitleBarPreferences`] and [`GitPanelPreferences`].
+    #[serde(default, rename = "titleBar", skip_serializing_if = "Map::is_empty")]
+    title_bar: Map<String, Value>,
+    #[serde(default, rename = "gitPanel", skip_serializing_if = "Map::is_empty")]
+    git_panel: Map<String, Value>,
+}
+
+/// Say in the log what of `kept`, a file's preferences of group `T`, cannot
+/// be used.
+fn check<T: PreferenceGroup>(kept: &Map<String, Value>) {
+    let (_, unusable) = T::from_changed(kept);
+    if !unusable.is_empty() {
+        tracing::warn!(
+            ?unusable,
+            "unusable preferences {}* in {FILE_NAME}; using their defaults",
+            T::PREFIX
+        );
+    }
 }
 
 /// What became of reading the file at start.
@@ -108,13 +129,9 @@ impl Preferences {
                 "unknown theme in {FILE_NAME}; using the default"
             );
         }
-        let (_, unusable) = TerminalPreferences::from_changed(&file.terminal);
-        if !unusable.is_empty() {
-            tracing::warn!(
-                ?unusable,
-                "unusable preferences about terminals in {FILE_NAME}; using their defaults"
-            );
-        }
+        check::<TerminalPreferences>(&file.terminal);
+        check::<TitleBarPreferences>(&file.title_bar);
+        check::<GitPanelPreferences>(&file.git_panel);
         Self { path, file, loaded }
     }
 
@@ -126,6 +143,26 @@ impl Preferences {
     /// Choose `terminal`, returning the write that keeps it.
     pub fn set_terminal(&mut self, terminal: &TerminalPreferences) -> Result<Save, SaveError> {
         self.change(|file| file.terminal = terminal.changed())
+    }
+
+    /// What the title bar shows.
+    pub fn title_bar(&self) -> TitleBarPreferences {
+        TitleBarPreferences::from_changed(&self.file.title_bar).0
+    }
+
+    /// Choose `title_bar`, returning the write that keeps it.
+    pub fn set_title_bar(&mut self, title_bar: &TitleBarPreferences) -> Result<Save, SaveError> {
+        self.change(|file| file.title_bar = title_bar.changed())
+    }
+
+    /// How the git panel shows.
+    pub fn git_panel(&self) -> GitPanelPreferences {
+        GitPanelPreferences::from_changed(&self.file.git_panel).0
+    }
+
+    /// Choose `git_panel`, returning the write that keeps it.
+    pub fn set_git_panel(&mut self, git_panel: &GitPanelPreferences) -> Result<Save, SaveError> {
+        self.change(|file| file.git_panel = git_panel.changed())
     }
 
     /// The theme chosen, or the default when none is (or an unknown one).
@@ -165,6 +202,8 @@ impl Preferences {
 
 #[cfg(test)]
 mod tests {
+    use oneiric_ui::view_model::git_panel::{DateFormat, FileView};
+
     use super::*;
 
     /// Choose `theme` and keep it, or panic.
@@ -212,6 +251,40 @@ mod tests {
         std::fs::write(dir.path().join(FILE_NAME), file).unwrap();
         let read = Preferences::load(dir.path());
         assert_eq!((read.theme(), read.terminal()), (ThemeId::Graphite, larger));
+    }
+
+    #[test]
+    fn the_title_bars_and_the_git_panels_are_kept_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut preferences = Preferences::load(dir.path());
+        let title_bar = TitleBarPreferences {
+            show_branch_name: false,
+            ..TitleBarPreferences::default()
+        };
+        let git_panel = GitPanelPreferences {
+            view: FileView::Tree,
+            date_format: DateFormat::Iso,
+            ..GitPanelPreferences::default()
+        };
+        preferences
+            .set_title_bar(&title_bar)
+            .unwrap()
+            .run()
+            .unwrap();
+        preferences
+            .set_git_panel(&git_panel)
+            .unwrap()
+            .run()
+            .unwrap();
+        assert_eq!(
+            written(dir.path()),
+            serde_json::json!({
+                "titleBar": { "showBranchName": false },
+                "gitPanel": { "view": "tree", "dateFormat": "iso" },
+            })
+        );
+        let read = Preferences::load(dir.path());
+        assert_eq!((read.title_bar(), read.git_panel()), (title_bar, git_panel));
     }
 
     #[test]

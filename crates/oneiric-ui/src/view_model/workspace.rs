@@ -55,6 +55,7 @@ use super::changes::{ChangesModel, ChangesRequest};
 use super::commits;
 use super::composer::{Chosen, ComposerList, ComposerModel, MentionSearch, Suggestions};
 use super::context_meter::ContextMeter;
+use super::git_panel::DateFormat;
 use super::mode_choice::{self, ModeChoice};
 use super::model_choice::{self, ModelChoice};
 use super::pull_request_panel::{Followed, PullRequestPanel};
@@ -92,6 +93,7 @@ mod sidebar;
 mod status;
 mod submissions;
 mod tasks;
+mod title_bar;
 
 pub use self::approvals::{ALLOW_ALL_EDITS_LABEL, ALWAYS_ALLOW_LABEL, AlwaysButton, ApprovalCard};
 pub use self::queue::{QUEUE_PLACEHOLDER, QueueEntry, QueueList};
@@ -740,10 +742,15 @@ impl WorkspaceModel {
         commits::body(self.changes.status())
     }
 
-    /// The History tab's rows, local commits then remote ones, ages as
-    /// of [`Self::now_ms`].
-    pub fn commit_rows(&self) -> Vec<commits::CommitRow> {
-        commits::rows(self.changes.status(), self.now_ms, self.utc_offset_ms)
+    /// The History tab's rows, local commits then remote ones, dates in
+    /// `format`, ages as of [`Self::now_ms`].
+    pub fn commit_rows(&self, format: DateFormat) -> Vec<commits::CommitRow> {
+        commits::rows(
+            self.changes.status(),
+            self.now_ms,
+            self.utc_offset_ms,
+            format,
+        )
     }
 
     /// Show the changes of the History tab's commit `short_sha` in the
@@ -5250,7 +5257,7 @@ mod tests {
         assert_eq!(model.right_tab(), RightTab::History);
         assert_eq!(model.commits_body(), CommitsBody::Commits);
         let who: Vec<String> = model
-            .commit_rows()
+            .commit_rows(DateFormat::Relative)
             .into_iter()
             .filter_map(|row| match row {
                 CommitRow::Commit(line) => Some(line.who),
@@ -5258,7 +5265,10 @@ mod tests {
             })
             .collect();
         assert_eq!(who, ["Claude", "You", "You", "ada lovelace"]);
-        assert_eq!(model.commit_rows()[0], CommitRow::Group(LOCAL_TITLE));
+        assert_eq!(
+            model.commit_rows(DateFormat::Relative)[0],
+            CommitRow::Group(LOCAL_TITLE)
+        );
     }
 
     /// A History commit opens its changes in the Changes tab, as Zed's

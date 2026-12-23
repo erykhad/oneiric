@@ -28,6 +28,7 @@ use oneiric_protocol::git::WireChangesSource;
 use super::{WorkspaceEvent, WorkspaceView};
 use crate::components::{Checkbox, EmptyState, MenuTrigger, SplitButton, TriggerFace};
 use crate::elements::{Accessible as _, Tag, selector};
+use crate::preferences::preferences;
 use crate::theme::{
     ActiveColors as _, BarHeight, Color, IconSize, StyledTypography as _, TextSize,
 };
@@ -35,6 +36,7 @@ use crate::view_model::changes::{
     Badge, COMMIT_SOURCE_LABEL, COMPARE_LABEL, ChangeRow, ChangesBody, ChangesRequest, CheckState,
     FileRow, ModeChoice, ModeMenu, Section, Stage, TURN_SOURCE_LABEL, VIEW_OPTIONS_LABEL,
 };
+use crate::view_model::git_panel::{GitPanelPreferences, ViewChoice};
 
 const PLUS_ICON: &str = "icons/plus.svg";
 const MINUS_ICON: &str = "icons/minus.svg";
@@ -95,8 +97,9 @@ impl WorkspaceView {
         let colors = cx.colors().clone();
         let busy = self.git_busy();
         let changes = self.model.changes();
+        let git_panel: GitPanelPreferences = preferences(cx);
         let mode = self.render_mode_menu(cx);
-        let diff_stat = changes.diff_stat().map(|(added, removed)| {
+        let diff_stat = changes.diff_stat(&git_panel).map(|(added, removed)| {
             div()
                 .flex_none()
                 .flex()
@@ -141,7 +144,7 @@ impl WorkspaceView {
                 }))
         });
         let view = cx.entity().downgrade();
-        let menu_view = changes.view_menu();
+        let menu_view = git_panel.view_menu();
         let view_options = MenuTrigger::new(
             Tag::new(selector::VIEW_OPTIONS, Role::Button, VIEW_OPTIONS_LABEL),
             TriggerFace::Icon(Box::new(Icon::empty().path(VIEW_OPTIONS_ICON))),
@@ -156,10 +159,7 @@ impl WorkspaceView {
                     let view = view.clone();
                     menu = menu.item(PopupMenuItem::new(choice.label()).checked(chosen).on_click(
                         move |_, _, cx| {
-                            let _ = view.update(cx, |this, cx| {
-                                this.model.changes_mut().choose(choice);
-                                cx.notify();
-                            });
+                            let _ = view.update(cx, |_, cx| choose_view(choice, cx));
                         },
                     ));
                 }
@@ -262,7 +262,7 @@ impl WorkspaceView {
 
     /// The files, sections and folders and all, in a virtualized list.
     fn render_change_rows(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let count = self.model.changes().rows().len();
+        let count = self.model.changes().rows(&preferences(cx)).len();
         let sizes = std::rc::Rc::new(vec![size(px(0.), ROW_HEIGHT); count]);
         div()
             .flex_1()
@@ -275,7 +275,7 @@ impl WorkspaceView {
                     "change-rows",
                     sizes,
                     move |this, range: std::ops::Range<usize>, _window, cx| {
-                        let rows = this.model.changes().rows();
+                        let rows = this.model.changes().rows(&preferences(cx));
                         let busy = this.git_busy();
                         range
                             .filter_map(|index| {
@@ -302,6 +302,16 @@ impl WorkspaceView {
             .flex()
             .flex_col()
             .into_any_element()
+    }
+}
+
+/// The user picked `choice` in the View Options menu: ask for the
+/// preference it is, unless it is in effect. The app puts it there.
+fn choose_view(choice: ViewChoice, cx: &mut Context<WorkspaceView>) {
+    let now: GitPanelPreferences = preferences(cx);
+    let chosen = now.chosen(choice);
+    if chosen != now {
+        cx.emit(WorkspaceEvent::ChangeGitPanel(chosen));
     }
 }
 

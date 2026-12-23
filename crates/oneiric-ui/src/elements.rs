@@ -99,8 +99,11 @@ pub mod selector {
     /// The title bar's hamburger button, which opens the first of the
     /// app's menus and shows the others' names.
     pub const APP_MENU: &str = "app-menu";
-    /// The title bar's avatar, whose menu names the account and opens the
-    /// settings.
+    /// The thread's worktree and branch, after its title in the title bar.
+    pub const TITLE_BAR_WORKTREE: &str = "title-bar-worktree";
+    pub const TITLE_BAR_BRANCH: &str = "title-bar-branch";
+    /// The title bar's avatar (or chevron), whose menu names the account
+    /// and opens the settings.
     pub const ACCOUNT_BUTTON: &str = "account-button";
     /// The wait notice's button that opens the thread's auto-resume menu.
     pub const AUTO_RESUME_BUTTON: &str = "auto-resume-button";
@@ -123,6 +126,8 @@ pub mod selector {
     /// asks for a drafted message.
     pub const COMMIT_MESSAGE_INPUT: &str = "commit-message-input";
     pub const COMMIT_EXPAND: &str = "commit-expand";
+    /// Hides the commit editor, or shows it.
+    pub const COMMIT_EDITOR_TOGGLE: &str = "commit-editor-toggle";
     pub const COMMIT_GENERATE: &str = "commit-generate";
     /// The commit checked out, the Changes tab's last row.
     pub const LAST_COMMIT: &str = "last-commit";

@@ -4,7 +4,7 @@
 //! has under "Remote" (no chevron, no count: they do not fold). Each commit
 //! is Zed's two-line row: its subject, with an arrow when it is not
 //! pushed; under it its maker's mark (Claude's spark, or a person's
-//! initial for Zed's avatar), who made it, how long ago and its short
+//! initial for Zed's avatar), who made it, when and its short
 //! hash, muted and split by dots; a click opens its changes in the
 //! Changes tab. Or one line saying why there is
 //! nothing to list, as Zed's placeholder does.
@@ -22,11 +22,13 @@ use gpui_component::v_virtual_list;
 use super::WorkspaceView;
 use crate::components::{AgentMark, EmptyState};
 use crate::elements::{Accessible as _, Tag, selector};
+use crate::preferences::preferences;
 use crate::theme::{
     ActiveColors as _, Color, HEADING_WEIGHT, IconSize, StyledTypography as _, TextSize,
 };
 use crate::view_model::AgentKind;
 use crate::view_model::commits::{AuthorMark, CommitLine, CommitRow, CommitsBody};
+use crate::view_model::git_panel::GitPanelPreferences;
 
 const ARROW_UP_ICON: &str = "icons/arrow-up.svg";
 /// A group's header: Zed's list header height.
@@ -63,8 +65,9 @@ impl WorkspaceView {
 
     /// The commits under their groups' headers, in a virtualized list.
     fn render_commit_rows(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let git_panel: GitPanelPreferences = preferences(cx);
         // Built once a render, for the sizes and the rows drawn.
-        let rows = std::rc::Rc::new(self.model.commit_rows());
+        let rows = std::rc::Rc::new(self.model.commit_rows(git_panel.date_format));
         let sizes = rows
             .iter()
             .map(|row| {
@@ -119,8 +122,8 @@ impl WorkspaceView {
 }
 
 /// A commit's row, as Zed's History tab draws it: its subject and, when
-/// it is not pushed, an arrow; under them its maker's mark, who, how long
-/// ago and its short hash. Its subject and hash in a tooltip; a click
+/// it is not pushed, an arrow; under them its maker's mark, who, when and
+/// its short hash. Its subject, date and hash in a tooltip; a click
 /// opens its changes in the Changes tab, as Zed's opens its diff.
 fn commit_row(index: usize, line: CommitLine, cx: &mut Context<WorkspaceView>) -> AnyElement {
     let sha = line.short_sha.clone();
@@ -188,10 +191,11 @@ fn commit_row(index: usize, line: CommitLine, cx: &mut Context<WorkspaceView>) -
         .child(div().flex_none().size(AVATAR).flex().child(mark))
         .child(div().min_w_0().truncate().child(line.who.clone()))
         .child(dot())
-        .child(div().flex_none().child(line.age.clone()))
+        .child(div().flex_none().child(line.date.clone()))
         .child(dot())
         .child(div().flex_none().child(line.short_sha.clone()));
-    let (title, detail) = (line.subject.clone(), line.detail.clone());
+    let title = line.subject.clone();
+    let details = [line.made_at.clone(), line.detail.clone()];
     div()
         .id(("commit", index))
         .h(COMMIT_HEIGHT)
@@ -206,8 +210,8 @@ fn commit_row(index: usize, line: CommitLine, cx: &mut Context<WorkspaceView>) -
         .hover(|style| style.bg(colors.element_hover))
         .on_click(open)
         .tooltip(move |window, cx| {
-            let (title, detail) = (title.clone(), detail.clone());
-            Tooltip::element(move |_, cx| commit_tooltip(&title, &detail, cx)).build(window, cx)
+            let (title, details) = (title.clone(), details.clone());
+            Tooltip::element(move |_, cx| commit_tooltip(&title, &details, cx)).build(window, cx)
         })
         .child(subject)
         .child(meta)
@@ -220,8 +224,8 @@ fn commit_row(index: usize, line: CommitLine, cx: &mut Context<WorkspaceView>) -
 }
 
 /// A commit's tooltip, as Zed's with its meta line: the subject, then
-/// its hash (and whether it is pushed), muted.
-fn commit_tooltip(title: &str, detail: &str, cx: &App) -> gpui::Div {
+/// when it was made and its hash (and whether it is pushed), muted.
+fn commit_tooltip(title: &str, details: &[String; 2], cx: &App) -> gpui::Div {
     let colors = cx.colors();
     div()
         .flex()
@@ -234,12 +238,12 @@ fn commit_tooltip(title: &str, detail: &str, cx: &App) -> gpui::Div {
                 .text_color(colors.text)
                 .child(title.to_owned()),
         )
-        .child(
+        .children(details.iter().map(|detail| {
             div()
                 .typography(TextSize::Meta, cx)
                 .text_color(colors.color(Color::Muted))
-                .child(detail.to_owned()),
-        )
+                .child(detail.clone())
+        }))
 }
 
 /// A group's title, muted: "Local", "Remote".

@@ -32,8 +32,10 @@ pub mod commits;
 pub mod composer;
 pub mod context_meter;
 pub mod git_bar;
+pub mod git_panel;
 pub mod mode_choice;
 pub mod model_choice;
+pub mod preferences;
 pub mod pull_request;
 pub mod pull_request_panel;
 pub mod settings;
@@ -41,6 +43,7 @@ pub mod start_from;
 pub mod subagents;
 pub mod terminal_preferences;
 pub mod terminals;
+pub mod title_bar;
 pub mod transcript;
 pub mod usage;
 

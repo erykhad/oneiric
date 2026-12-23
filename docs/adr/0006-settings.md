@@ -81,7 +81,8 @@ edit. Warp went the other way and moved to a file as the source of truth.
   per-user config directory that stays on the machine
   (`%LOCALAPPDATA%\oneiric` on Windows, which a roaming profile does not
   carry; `.dev` in a development build). Only the app reads and writes it.
-  (Added 2026-12-18, when the theme became the first client preference.)
+  (Added 2026-12-18, when the theme became the first client preference;
+  since 2026-12-23 what the title bar and the git panel show are too.)
 - **No secrets in the file.** The daemon keeps credentials in the OS
   credential store.
 

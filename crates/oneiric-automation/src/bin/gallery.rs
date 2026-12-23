@@ -42,7 +42,11 @@
 //!             pull-request-commits, pull-request-changes, pull-request-reviewing,
 //!             pull-request-editing, pull-request-replying, pull-request-merged,
 //!             pull-requests-not-on-github,
-//!             pull-requests-loading
+//!             pull-requests-loading,
+//!             settings-window-layout, title-bar-worktree, title-bar-chevron,
+//!             title-bar-names-hidden, title-bar-long, title-bar-tooltip,
+//!             changes-no-diff-stats, changes-commit-collapsed,
+//!             history-absolute, history-iso, history-tooltip
 //! ```
 //!
 //! The `conversation-*` components are the selected thread's conversation
@@ -59,6 +63,11 @@
 //! tab over the thread's commits (`WorkspaceModel::fixture_history`); the
 //! `pull-request*` ones its Pull requests panel, as the Git & GitHub page's
 //! boards 5 and 6 draw it (`WorkspaceModel::fixture_pull_requests`).
+//!
+//! The `title-bar-*` components, and `changes-*` and `history-*` ones named
+//! by a preference, are a thread under the client preferences about the
+//! title bar and the git panel ([`window_layout`]); a `*-tooltip` has the
+//! pointer over what it is of.
 //!
 //! `tokens` is the theme's token sheet (`oneiric_ui::theme::preview`);
 //! `usage-meter` is the status bar's usage meter in every state, each
@@ -78,6 +87,7 @@ use gpui::{
 };
 use gpui_component::Root;
 use oneiric_automation::driver;
+use oneiric_protocol::git::WireGitStatus;
 use oneiric_protocol::settings::LogLevel;
 use oneiric_protocol::start::{WireIssueRef, WireStartKind, WireStartPoint};
 use oneiric_protocol::usage::WireUsageStatus;
@@ -87,10 +97,14 @@ use oneiric_protocol::{
 };
 use oneiric_ui::clock::unix_now_ms;
 use oneiric_ui::elements::{frame_root, selector};
+use oneiric_ui::preferences::set_preferences;
+use oneiric_ui::view_model::changes::fixture_status;
+use oneiric_ui::view_model::git_panel::{CommitEditor, DateFormat, FileView, GitPanelPreferences};
 use oneiric_ui::view_model::settings::{
     ClientPreferences, SETTINGS_CHANGED, SectionId, SettingsChange, SettingsModel,
 };
 use oneiric_ui::view_model::start_from::{StartList, StartPick, StartPoints};
+use oneiric_ui::view_model::title_bar::{AccountButton, TitleBarPreferences};
 use oneiric_ui::view_model::usage;
 use oneiric_ui::view_model::{
     CommandOutcome, ConnectionStatus, Group, Target, TerminalFixture, WorkspaceModel,
@@ -144,7 +158,97 @@ const COMPONENTS: &str = "workspace, workspace-empty, first-run, project-without
                           pull-requests-list, pull-request-open, pull-request-ready, \
                           pull-request-commits, pull-request-changes, pull-request-reviewing, \
                           pull-request-editing, pull-request-replying, pull-request-merged, \
-                          pull-requests-not-on-github, pull-requests-loading";
+                          pull-requests-not-on-github, pull-requests-loading, \
+                          settings-window-layout, title-bar-worktree, title-bar-chevron, \
+                          title-bar-names-hidden, title-bar-long, title-bar-tooltip, \
+                          changes-no-diff-stats, changes-commit-collapsed, \
+                          history-absolute, history-iso, history-tooltip";
+
+/// The client preferences about the title bar and the git panel a
+/// component is drawn with: the defaults, but for what its name says.
+fn window_layout(component: &str) -> (TitleBarPreferences, GitPanelPreferences) {
+    let title_bar = TitleBarPreferences::default();
+    let git_panel = GitPanelPreferences::default();
+    match component {
+        "title-bar-chevron" => (
+            TitleBarPreferences {
+                account_button: AccountButton::Chevron,
+                ..title_bar
+            },
+            git_panel,
+        ),
+        "title-bar-names-hidden" => (
+            TitleBarPreferences {
+                show_worktree_name: false,
+                show_branch_name: false,
+                ..title_bar
+            },
+            git_panel,
+        ),
+        "changes-tree" => (
+            title_bar,
+            GitPanelPreferences {
+                view: FileView::Tree,
+                ..git_panel
+            },
+        ),
+        "changes-no-diff-stats" => (
+            title_bar,
+            GitPanelPreferences {
+                diff_stats: false,
+                ..git_panel
+            },
+        ),
+        "changes-commit-collapsed" => (
+            title_bar,
+            GitPanelPreferences {
+                commit_editor: CommitEditor::Collapsed,
+                ..git_panel
+            },
+        ),
+        "history-absolute" | "history-iso" => (
+            title_bar,
+            GitPanelPreferences {
+                date_format: if component == "history-iso" {
+                    DateFormat::Iso
+                } else {
+                    DateFormat::Absolute
+                },
+                ..git_panel
+            },
+        ),
+        _ => (title_bar, git_panel),
+    }
+}
+
+/// A thread in a worktree of its own, called `title`, on `branch`.
+fn in_worktree(title: &str, branch: &str) -> Option<WorkspaceModel> {
+    let mut model = WorkspaceModel::fixture_changes("changes-list")?;
+    let thread_id = model.selected_thread()?;
+    let WireGitStatus::Repository(mut repo) = fixture_status() else {
+        return None;
+    };
+    repo.branch = Some(branch.into());
+    model
+        .changes_mut()
+        .set(thread_id, WireGitStatus::Repository(repo));
+    model.upsert_thread(&WireThread {
+        thread_id,
+        project_id: Some(ProjectId::new(1)),
+        title: title.into(),
+        created_at_ms: unix_now_ms() - 60_000,
+        worktree: Some(Box::new(oneiric_protocol::WireWorktree {
+            setup: None,
+            setup_failure: None,
+            branch: branch.into(),
+            status: WireWorktreeStatus::Ready {
+                path: r"C:\Users\you\AppData\Local\Oneiric\worktrees\app\thread-4".into(),
+            },
+        })),
+        ..WireThread::default()
+    });
+    Some(model)
+}
 
 /// The Source Control section (its settings, git and GitHub as the daemon
 /// found them) in `component`'s state.
@@ -342,6 +446,33 @@ fn component(name: &str) -> Option<Component> {
             Box::new(WorkspaceModel::fixture_with_projects()),
             Target::Thread(ThreadId::new(3)),
         )),
+        "settings-window-layout" => Some(Component::Settings(
+            Box::new(SettingsModel::fixture(LogLevel::Info)),
+            "",
+            Some(SectionId::WindowLayout),
+        )),
+        "title-bar-chevron"
+        | "title-bar-names-hidden"
+        | "changes-no-diff-stats"
+        | "changes-commit-collapsed" => component("changes-list"),
+        "history-absolute" | "history-iso" => component("history-commits"),
+        "history-tooltip" => WorkspaceModel::fixture_history("history-commits")
+            .map(|model| Component::Pointing(Box::new(model), selector::commit(1))),
+        "title-bar-worktree" | "title-bar-tooltip" => {
+            let model = in_worktree("Rate-limit the exports", "oneiric/rate-limit-exports")?;
+            Some(if name == "title-bar-tooltip" {
+                let branch = selector::TITLE_BAR_BRANCH.to_owned();
+                Component::Pointing(Box::new(model), branch)
+            } else {
+                Component::Workspace(Box::new(model), "")
+            })
+        }
+        "title-bar-long" => in_worktree(
+            "Rate-limit the exports, retry the ones that failed with a backoff, and tell the \
+             client in the response how long it has to wait before it may ask again",
+            "oneiric/rate-limit-the-exports-and-retry-the-ones-that-failed",
+        )
+        .map(|model| Component::Workspace(Box::new(model), "")),
         _ => fixture(name).map(|(model, text)| Component::Workspace(Box::new(model), text)),
     }
 }
@@ -1053,12 +1184,16 @@ fn main() {
     };
     let tall = name.starts_with("pull-request-");
     let replying = name == "pull-request-replying";
+    let tooltip = name.ends_with("-tooltip");
     gpui_platform::application()
         .with_assets(oneiric_ui::assets::Assets)
         .run(move |cx: &mut App| {
             if let Err(err) = oneiric_ui::init(cx) {
                 exit_with(&format!("cannot start the UI: {err}"));
             }
+            let (title_bar, git_panel) = window_layout(&name);
+            set_preferences(title_bar, cx);
+            set_preferences(git_panel, cx);
             // As the app sets them, so the title bar shows its menus.
             cx.set_menus(oneiric_ui::views::app_menus());
             let window_size = match component {
@@ -1076,6 +1211,9 @@ fn main() {
                 // Tall enough for its settings and both lists.
                 Component::Settings(_, _, Some(SectionId::SourceControl)) => {
                     size(SETTINGS_WINDOW.width, px(1000.0))
+                }
+                Component::Settings(_, _, Some(SectionId::WindowLayout)) => {
+                    size(SETTINGS_WINDOW.width, px(1060.0))
                 }
                 Component::Settings(..) => SETTINGS_WINDOW,
                 Component::TerminalSettings(..) => size(px(960.0), px(980.0)),
@@ -1113,6 +1251,9 @@ fn main() {
                                     cx.background_executor().timer(DIALOG_SETTLE).await;
                                     if let Err(err) = point_at(&selector, handle, cx).await {
                                         exit_with(&err);
+                                    }
+                                    if tooltip {
+                                        cx.background_executor().timer(TOOLTIP_DELAY).await;
                                     }
                                     let _ = cx.update(|window, _| {
                                         schedule_capture(window, path);
@@ -1292,6 +1433,9 @@ async fn point_at(
 
 /// How long a dialog takes to slide in, and then some.
 const DIALOG_SETTLE: std::time::Duration = std::time::Duration::from_millis(600);
+
+/// How long the pointer rests before a tooltip shows, and then some.
+const TOOLTIP_DELAY: std::time::Duration = std::time::Duration::from_millis(1200);
 
 /// Capture two frames from now, so layout and text have settled.
 fn schedule_capture(window: &mut gpui::Window, path: PathBuf) {

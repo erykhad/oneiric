@@ -44,6 +44,8 @@ SOFTWARE.
 
 ---
 
+git-worktree.svg is Lucide's split, turned by a quarter.
+
 brand-git.svg and brand-github.svg are the Git and GitHub marks from
 Simple Icons (https://simpleicons.org, simple-icons 13.21.0), released under
 CC0 1.0 Universal. The marks themselves remain trademarks of their owners.
