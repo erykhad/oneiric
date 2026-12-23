@@ -90,14 +90,13 @@ impl WorkspaceModel {
         };
         let thread_id = thread.id;
         let in_worktree = thread.worktree.is_some();
+        let guarded = self.settings.of(thread.project_id).commit_guard;
         let message = choice
             .commits()
             .then(|| message.trim())
             .filter(|message| !message.is_empty())
             .map(str::to_owned);
-        if let Some(branch) =
-            guards(choice, self.git_status(), in_worktree).filter(|_| self.commit_guard_setting)
-        {
+        if let Some(branch) = guards(choice, self.git_status(), in_worktree).filter(|_| guarded) {
             self.git_guard = Some(GitGuard {
                 thread_id,
                 choice,
@@ -265,6 +264,7 @@ impl WorkspaceModel {
 #[cfg(test)]
 mod tests {
     use oneiric_protocol::git::{WireChangeKind, WireChangedFile, WireGitAction, WireRepoStatus};
+    use oneiric_protocol::settings::Settings;
 
     use super::*;
     use crate::view_model::ConnectionStatus;
@@ -391,7 +391,12 @@ mod tests {
     #[test]
     fn the_guard_can_be_turned_off_in_the_settings() {
         let mut model = on_branch("main");
-        model.set_commit_guard_setting(false);
+        let set = |model: &mut WorkspaceModel, on| {
+            let mut settings = Settings::default();
+            settings.git.confirm_default_branch_commit = on;
+            model.set_settings(&settings, &[]);
+        };
+        set(&mut model, false);
         assert!(matches!(
             sent(model.click_git(GitChoice::Commit, "Add x")),
             WireCommand::RunGitAction {
@@ -400,7 +405,7 @@ mod tests {
             }
         ));
         assert_eq!(model.git_guard(), None);
-        model.set_commit_guard_setting(true);
+        set(&mut model, true);
         assert_eq!(
             model.click_git(GitChoice::Commit, "Add x"),
             GitClick::Nothing

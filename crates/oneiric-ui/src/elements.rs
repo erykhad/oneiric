@@ -193,6 +193,10 @@ pub mod selector {
     pub const SETTINGS_STATUS: &str = "settings-status";
     pub const SETTINGS_PROBLEMS: &str = "settings-problems";
     pub const SETTINGS_NOTICE: &str = "settings-notice";
+    /// The menu that chooses whom the settings are for.
+    pub const SETTINGS_SCOPE: &str = "settings-scope";
+    /// That nothing on the page can be changed for the project chosen.
+    pub const SETTINGS_PAGE_NOTE: &str = "settings-page-note";
     /// What the Providers section says when it has no list.
     pub const SETTINGS_PROVIDERS: &str = "settings-providers";
     /// The Source Control section's version control list, while it waits
@@ -613,6 +617,11 @@ pub mod selector {
     /// The note that something outranks the setting at dotted `key`.
     pub fn settings_overridden(key: &str) -> String {
         format!("settings-overridden-{key}")
+    }
+
+    /// What the row at dotted `key` says of the projects it reaches.
+    pub fn settings_reach(key: &str) -> String {
+        format!("settings-reach-{key}")
     }
 
     /// The Reset button of the setting at dotted `key`.

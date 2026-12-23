@@ -108,7 +108,7 @@ use gpui_component::{
 };
 use oneiric_protocol::composer::{WireFoundFile, WirePlace, WireSlashCommand};
 use oneiric_protocol::providers::WireProviderStatus;
-use oneiric_protocol::settings::ClaudePermissionMode;
+use oneiric_protocol::settings::{ProjectSettings, Settings};
 use oneiric_protocol::transcript::{
     TranscriptChange, WireEntry, WireEntryAt, WireStreaming, WireTask, WireTurn,
 };
@@ -1159,10 +1159,15 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    /// The permission mode a thread with none of its own starts in: the
-    /// daemon's `providers.claude.permissionMode`, as it last sent it.
-    pub fn set_mode_setting(&mut self, mode: ClaudePermissionMode, cx: &mut Context<Self>) {
-        self.model.set_mode_setting(mode);
+    /// What threads with no choice of their own follow: the daemon's
+    /// settings, as it last sent them, and as each of `projects` has them.
+    pub fn set_settings(
+        &mut self,
+        users: &Settings,
+        projects: &[ProjectSettings],
+        cx: &mut Context<Self>,
+    ) {
+        self.model.set_settings(users, projects);
         cx.notify();
     }
 
@@ -1170,13 +1175,6 @@ impl WorkspaceView {
     /// model picker.
     pub fn set_providers(&mut self, providers: &[WireProviderStatus], cx: &mut Context<Self>) {
         self.model.set_providers(providers);
-        cx.notify();
-    }
-
-    /// What a thread with no model of its own runs: the daemon's
-    /// `providers.claude.model`, as it last sent it.
-    pub fn set_model_setting(&mut self, model: Option<String>, cx: &mut Context<Self>) {
-        self.model.set_model_setting(model);
         cx.notify();
     }
 
@@ -1318,20 +1316,6 @@ impl WorkspaceView {
     ) {
         let submitted = self.model.submit_auto_resume(thread_id, choice);
         self.emit_submitted(submitted, cx);
-    }
-
-    /// What a thread with no auto-resume of its own follows: the
-    /// daemon's `providers.claude.autoResume`, as it last sent it.
-    pub fn set_auto_resume_setting(&mut self, on: Option<bool>, cx: &mut Context<Self>) {
-        self.model.set_auto_resume_setting(on);
-        cx.notify();
-    }
-
-    /// Whether the git button asks before committing on the default
-    /// branch: the daemon's `git.confirmDefaultBranchCommit`.
-    pub fn set_commit_guard_setting(&mut self, on: bool, cx: &mut Context<Self>) {
-        self.model.set_commit_guard_setting(on);
-        cx.notify();
     }
 
     /// Hand submitted commands (none if they may not be sent) to whoever
