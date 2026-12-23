@@ -177,9 +177,7 @@ fn update_fixture(component: &str) -> Option<WireUpdate> {
             WireUpdateState::Ready { version: version() }
         }
         "settings-general-check-failed" => WireUpdateState::CheckFailed {
-            reason: "github.com could not be reached (io: failed to lookup address \
-                     information)"
-                .into(),
+            reason: "could not reach github.com (io: failed to lookup address information)".into(),
         },
         "settings-general-failed" | "update-failed" => WireUpdateState::InstallFailed {
             version: version(),

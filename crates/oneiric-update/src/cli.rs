@@ -460,8 +460,10 @@ fn for_people(err: &anyhow::Error) -> String {
         .and_then(|(_, rest)| rest.split('/').next())
         .unwrap_or(url);
     match source {
-        ureq::Error::StatusCode(status) => format!("{server} answered with status {status}"),
-        source => format!("{server} could not be reached ({source})"),
+        ureq::Error::StatusCode(status) => {
+            format!("the server {server} answered with status {status}")
+        }
+        source => format!("could not reach {server} ({source})"),
     }
 }
 
@@ -861,14 +863,11 @@ mod tests {
         let missing = failed(ureq::Error::StatusCode(404));
         assert_eq!(
             for_people(&anyhow::Error::from(missing)),
-            "github.com answered with status 404"
+            "the server github.com answered with status 404"
         );
         let offline = UpdateError::from(failed(ureq::Error::HostNotFound));
         let said = for_people(&anyhow::Error::from(offline));
-        assert!(
-            said.starts_with("github.com could not be reached ("),
-            "{said}"
-        );
+        assert!(said.starts_with("could not reach github.com ("), "{said}");
         assert_eq!(for_people(&anyhow::anyhow!("other")), "other");
     }
 
