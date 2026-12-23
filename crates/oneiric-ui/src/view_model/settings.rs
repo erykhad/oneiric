@@ -160,6 +160,14 @@ pub const CLAUDE: &str = "Claude";
 pub const VERSION_CONTROL: &str = "Version control";
 pub const SOURCE_CONTROL_PROVIDERS: &str = "Source control providers";
 
+/// The sections whose intro says that they are this device's, so their rows
+/// need not each.
+const SAY_THIS_DEVICE: &[SectionId] = &[
+    SectionId::Appearance,
+    SectionId::Keymap,
+    SectionId::WindowLayout,
+];
+
 /// The settings the window leaves out: only `settings.json` sets them.
 /// What the daemon could not use for one shows with the problems about the
 /// whole file.
@@ -192,7 +200,7 @@ pub const SECTIONS: &[SectionDef] = &[
     SectionDef {
         id: SectionId::WindowLayout,
         label: "Window & Layout",
-        intro: "What this app’s window shows, and how.",
+        intro: "What this app’s window shows on this device, and how.",
         keys: &[
             "titleBar.accountButton",
             "titleBar.showWorktreeName",
@@ -217,6 +225,7 @@ pub const SECTIONS: &[SectionDef] = &[
             "providers.claude.path",
             "providers.claude.model",
             "providers.claude.permissionMode",
+            "providers.claude.autoCompact",
             "providers.claude.autoResume",
         ],
         groups: &[(CLAUDE, None)],
@@ -358,6 +367,7 @@ impl ClientPreference {
             section,
             group: None,
             card: None,
+            chip: RowScope::ClientPreference.label(),
             under: self.key() == CUSTOM_LINE_HEIGHT,
             modified,
             overridden: None,
@@ -543,6 +553,8 @@ pub struct Row {
     pub section: Option<&'static str>,
     /// The heading over it, if it is the first under one.
     pub group: Option<&'static str>,
+    /// What says where it applies, unless its page's intro does.
+    pub chip: Option<&'static str>,
     /// The card it is in, by its id, on a page that has cards.
     pub card: Option<&'static str>,
     /// It says more of the row before it, which it is drawn under.
@@ -997,6 +1009,9 @@ impl SettingsModel {
                         .find(|(_, first)| *first == Some(*key));
                     let mut row = self.row(key, None, &current)?;
                     row.group = group.map(|(group, _)| *group);
+                    let said = SAY_THIS_DEVICE.contains(&section.id)
+                        && row.scope == RowScope::ClientPreference;
+                    row.chip = row.chip.filter(|_| !said);
                     row.card = CARD_SETTINGS
                         .iter()
                         .find(|(_, start)| key.starts_with(start))
@@ -1197,6 +1212,7 @@ impl SettingsModel {
             section,
             group: None,
             card: None,
+            chip: RowScope::from(def.scope).label(),
             under: def.under.is_some(),
             modified: status.is_some_and(|status| status.set_in_file),
             overridden: status
@@ -1637,6 +1653,10 @@ impl SettingsModel {
                 claude.permission_mode != defaults.permission_mode,
             ),
             (
+                "providers.claude.autoCompact",
+                claude.auto_compact != defaults.auto_compact,
+            ),
+            (
                 "providers.claude.autoResume",
                 claude.auto_resume != defaults.auto_resume,
             ),
@@ -1918,6 +1938,25 @@ mod tests {
         // Blank and not set: nothing to do.
         let mut model = SettingsModel::fixture_with_git(GitSettings::default());
         assert_eq!(model.set_text("git.setupScript", ""), None);
+    }
+
+    /// Where a row applies is said once: by its page's intro, or by the row.
+    #[test]
+    fn a_page_that_is_this_devices_says_so_once() {
+        let model = SettingsModel::fixture(LogLevel::Info);
+        let chips = |section, query| -> Vec<Option<&'static str>> {
+            let rows = page(&model, section, query).rows;
+            rows.iter().map(|row| row.chip).collect()
+        };
+        for id in SAY_THIS_DEVICE {
+            let section = SECTIONS.iter().find(|section| section.id == *id).unwrap();
+            assert!(section.intro.contains("on this device"), "{id:?}");
+            assert!(chips(*id, "").iter().all(Option::is_none), "{id:?}");
+        }
+        assert_eq!(chips(SectionId::General, "theme"), [Some("This device")]);
+        let terminal = chips(SectionId::Terminal, "");
+        assert!(terminal.contains(&Some("This machine")));
+        assert!(terminal.contains(&Some("This device")));
     }
 
     /// A provider's settings are in its card, and so is what is git's own;
@@ -2347,7 +2386,7 @@ mod tests {
         let page = page(&model, SectionId::Providers, "");
         assert_eq!(page.title, "Providers");
         assert_eq!(headlines(&page), ["Ready · Claude Pro"]);
-        assert_eq!(page.rows.len(), 4);
+        assert_eq!(page.rows.len(), 5);
     }
 
     #[test]
@@ -2534,7 +2573,7 @@ mod tests {
     const CLAUDE_AUTO_RESUME: &str = "providers.claude.autoResume";
 
     #[test]
-    fn the_providers_section_holds_claudes_path_model_mode_and_auto_resume() {
+    fn the_providers_section_holds_claudes_settings() {
         let model = with_claude(ClaudeSettings::default());
         let keys: Vec<String> = page(&model, SectionId::Providers, "")
             .rows
@@ -2543,7 +2582,13 @@ mod tests {
             .collect();
         assert_eq!(
             keys,
-            [CLAUDE_PATH, CLAUDE_MODEL, CLAUDE_MODE, CLAUDE_AUTO_RESUME]
+            [
+                CLAUDE_PATH,
+                CLAUDE_MODEL,
+                CLAUDE_MODE,
+                "providers.claude.autoCompact",
+                CLAUDE_AUTO_RESUME
+            ]
         );
     }
 

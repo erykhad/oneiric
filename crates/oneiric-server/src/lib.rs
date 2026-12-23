@@ -179,6 +179,7 @@ fn claude_config_of(settings: &Settings) -> ClaudeConfig {
             ClaudePermissionMode::BypassPermissions => PermissionMode::BypassPermissions,
         },
         auto_resume: claude.auto_resume,
+        auto_compact: claude.auto_compact,
     }
 }
 

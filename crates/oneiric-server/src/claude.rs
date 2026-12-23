@@ -482,6 +482,7 @@ impl ClaudeExecutor {
             streamed_at: None,
             auto_resume: None,
             told_auto_resume: true,
+            told_auto_compact: true,
             told_model: None,
             told_effort: None,
             told_mode: None,
@@ -517,6 +518,7 @@ impl Inner {
             effort: message.effort.clone(),
             permission_mode: message.permission_mode.unwrap_or(config.permission_mode),
             auto_resume: Some(message.auto_resume.unwrap_or(config.auto_resume)),
+            auto_compact: Some(config.auto_compact),
             creates_threads: true,
             ..RunOptions::default()
         }
@@ -585,6 +587,8 @@ struct Owner {
     auto_resume: Option<bool>,
     /// What `claude` was last told of auto-resume.
     told_auto_resume: bool,
+    /// What `claude` was last told of auto-compact.
+    told_auto_compact: bool,
     /// The model `claude` runs: the one it started with, or was last
     /// switched to; `None` while that is not known (it did not answer a
     /// switch).
@@ -691,6 +695,7 @@ impl Owner {
                         return self.give_up_reopened(run).await;
                     } else {
                         self.tell_auto_resume(&mut run).await;
+                        self.tell_auto_compact(&mut run).await;
                     }
                 }
                 inbox = messages.recv() => {
@@ -836,6 +841,7 @@ impl Owner {
     /// `claude` starts with `options`: what it need not be told again.
     fn starts_with(&mut self, options: &RunOptions) {
         self.told_auto_resume = options.auto_resume.unwrap_or(true);
+        self.told_auto_compact = options.auto_compact.unwrap_or(true);
         self.told_model = Some(running_model(options.model.as_deref()));
         self.told_effort = Some(options.effort.clone());
         self.told_mode = Some(options.permission_mode);
@@ -863,6 +869,25 @@ impl Owner {
             }
             Err(_) => {
                 tracing::warn!(thread = %self.thread_id, on, "claude did not answer the auto-resume change");
+            }
+        }
+    }
+
+    /// Tell `claude` the setting of auto-compact as it is now, if that is
+    /// not what it was last told; a change it did not take is tried again
+    /// at the next one.
+    async fn tell_auto_compact(&mut self, run: &mut Run) {
+        let on = self.inner.config(self.project.as_ref()).auto_compact;
+        if on == self.told_auto_compact {
+            return;
+        }
+        match tokio::time::timeout(TURN_END_GRACE, run.set_auto_compact(on)).await {
+            Ok(Ok(())) => self.told_auto_compact = on,
+            Ok(Err(err)) => {
+                tracing::warn!(thread = %self.thread_id, on, %err, "claude refused the auto-compact change");
+            }
+            Err(_) => {
+                tracing::warn!(thread = %self.thread_id, on, "claude did not answer the auto-compact change");
             }
         }
     }

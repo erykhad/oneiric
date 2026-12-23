@@ -119,6 +119,12 @@ pub const USAGE_LIMIT_ERROR_PREFIXES: [&str; 12] = [
 /// `--settings` object at start, and with `apply_flag_settings` after.
 pub const AUTO_CONTINUE_SETTING: &str = "autoContinueAtUsageLimit";
 
+/// Claude's own setting for summarizing a conversation before its context
+/// is full, passed as [`AUTO_CONTINUE_SETTING`] is. `claude` 2.1.352 takes
+/// it both ways, at start and while it runs (its `get_context_usage` then
+/// says `isAutoCompactEnabled`).
+pub const AUTO_COMPACT_SETTING: &str = "autoCompactEnabled";
+
 /// The variable that has a resumed `claude` re-run its session's
 /// interrupted turn by itself (`resume_reason: "interrupted_turn"` on what
 /// it then sends).
@@ -133,11 +139,15 @@ pub struct RunOptions {
     /// The provider session to resume (`--resume`), if the thread has one.
     pub resume: Option<String>,
     /// Passed as the one `--settings` JSON object, with
-    /// [`AUTO_CONTINUE_SETTING`] added from `auto_resume`. Empty is fine.
+    /// [`AUTO_CONTINUE_SETTING`] added from `auto_resume` and
+    /// [`AUTO_COMPACT_SETTING`] from `auto_compact`. Empty is fine.
     pub settings: Map<String, Value>,
     /// Whether a turn a plan's usage limit stops waits for the reset and
     /// goes on (Claude's own wait); `None` leaves it to `claude`.
     pub auto_resume: Option<bool>,
+    /// Whether the conversation is summarized before its context is full;
+    /// `None` leaves it to `claude`.
+    pub auto_compact: Option<bool>,
     /// Re-run the session's interrupted turn by itself
     /// ([`RESUME_INTERRUPTED_TURN`]): the turn was waiting for a usage
     /// limit when the last `claude` for it ended (with the daemon). Only
@@ -176,6 +186,9 @@ impl RunOptions {
         let mut settings = self.settings.clone();
         if let Some(on) = self.auto_resume {
             settings.insert(AUTO_CONTINUE_SETTING.to_owned(), Value::Bool(on));
+        }
+        if let Some(on) = self.auto_compact {
+            settings.insert(AUTO_COMPACT_SETTING.to_owned(), Value::Bool(on));
         }
         args.push(Value::Object(settings).to_string().into());
         if self.creates_threads {
@@ -1366,6 +1379,17 @@ impl Run {
         applied
     }
 
+    /// Tell `claude` whether to summarize the conversation before its
+    /// context is full (`apply_flag_settings` with
+    /// [`AUTO_COMPACT_SETTING`]).
+    pub async fn set_auto_compact(&mut self, on: bool) -> Result<(), ControlError> {
+        self.session
+            .request(json!({"subtype": "apply_flag_settings",
+                            "settings": {AUTO_COMPACT_SETTING: on}}))
+            .await
+            .map(|_| ())
+    }
+
     /// Switch `claude` to `model`, by the name it lists it under, for its
     /// next turns (`set_model`).
     pub async fn set_model(&mut self, model: &str) -> Result<(), ControlError> {
@@ -2387,12 +2411,13 @@ mod tests {
     }
 
     #[test]
-    fn auto_resume_goes_in_the_one_settings_object() {
+    fn auto_resume_and_auto_compact_go_in_the_one_settings_object() {
         let mut settings = Map::new();
         settings.insert("other".into(), json!(1));
         let options = RunOptions {
             settings,
             auto_resume: Some(false),
+            auto_compact: Some(true),
             ..RunOptions::default()
         };
         let args: Vec<String> = options
@@ -2405,7 +2430,7 @@ mod tests {
         let given: Value = serde_json::from_str(&args[at + 1]).unwrap();
         assert_eq!(
             given,
-            json!({"other": 1, "autoContinueAtUsageLimit": false})
+            json!({"other": 1, "autoContinueAtUsageLimit": false, "autoCompactEnabled": true})
         );
     }
 

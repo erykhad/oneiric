@@ -168,7 +168,11 @@ async fn claude_waits_for_a_limit_as_the_setting_says_unless_the_thread_chooses(
         .iter()
         .map(|arg| arg.to_string_lossy().into_owned())
         .collect();
-    assert!(args.contains(&r#"{"autoContinueAtUsageLimit":false}"#.to_owned()));
+    assert!(
+        args.contains(
+            &r#"{"autoContinueAtUsageLimit":false,"autoCompactEnabled":true}"#.to_owned()
+        )
+    );
 }
 
 /// A daemon that stops while a turn waits for the limit leaves the turn

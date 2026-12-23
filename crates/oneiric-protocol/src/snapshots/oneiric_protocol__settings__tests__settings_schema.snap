@@ -48,6 +48,14 @@ expression: json_schema()
     },
     "ClaudeSettings": {
       "properties": {
+        "autoCompact": {
+          "default": true,
+          "description": "Claude summarizes a long conversation before its context is full, and\ngoes on. Off, a thread stops once it is full.",
+          "title": "Auto-compact",
+          "type": "boolean",
+          "x-oneiric-project": true,
+          "x-oneiric-scope": "user"
+        },
         "autoResume": {
           "default": true,
           "description": "When your plan's usage limit stops a turn, Claude goes on by itself\nonce the limit resets. A thread can choose for itself.",
@@ -143,6 +151,7 @@ expression: json_schema()
         "claude": {
           "$ref": "#/$defs/ClaudeSettings",
           "default": {
+            "autoCompact": true,
             "autoResume": true,
             "model": null,
             "path": null,
@@ -342,6 +351,9 @@ expression: json_schema()
             "properties": {
               "claude": {
                 "properties": {
+                  "autoCompact": {
+                    "$ref": "#/$defs/ClaudeSettings/properties/autoCompact"
+                  },
                   "autoResume": {
                     "$ref": "#/$defs/ClaudeSettings/properties/autoResume"
                   },
@@ -393,6 +405,7 @@ expression: json_schema()
       "$ref": "#/$defs/ProvidersSettings",
       "default": {
         "claude": {
+          "autoCompact": true,
           "autoResume": true,
           "model": null,
           "path": null,

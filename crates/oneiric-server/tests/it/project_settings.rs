@@ -200,6 +200,36 @@ async fn a_projects_changed_model_reaches_a_running_claude() {
     assert_eq!(claude.launches().len(), 1);
 }
 
+/// Auto-compact is Claude's own, told as it starts and, once it changes, to
+/// a `claude` that already runs, each project's as its settings say.
+#[tokio::test]
+async fn auto_compact_is_told_at_start_and_as_it_changes() {
+    let folder = tempfile::tempdir().unwrap();
+    let claude = FakeClaude::playing([Recorded::new("synthetic", "set-model-when-idle", 0)]);
+    let daemon = TestDaemon::start_on_disk_with_claude(claude.clone()).await;
+    let mut client = connect(&daemon).await;
+    project(&mut client, folder.path()).await;
+    let id = thread(&mut client, Some(PROJECT)).await;
+    say(&mut client, id, "Reply with exactly the word: one").await;
+    until_turns_ended(&daemon, 1).await;
+    assert_eq!(claude.launches()[0].auto_compact, Some(true));
+
+    settings(
+        &daemon,
+        json!({}),
+        folder.path(),
+        json!({ "providers": { "claude": { "autoCompact": false } } }),
+    )
+    .await;
+    let told =
+        json!({ "subtype": "apply_flag_settings", "settings": { "autoCompactEnabled": false } });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !claude.written().iter().any(|line| line["request"] == told) {
+        assert!(std::time::Instant::now() < deadline, "claude was not told");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
 fn git(dir: &Path, args: &[&str]) {
     let finished = Spawn::background(resolve_program("git").unwrap())
         .current_dir(dir)

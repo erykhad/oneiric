@@ -1563,9 +1563,7 @@ fn about(
         .items_center()
         .gap_2()
         .child(div().typography(TextSize::Ui, cx).child(row.title.clone()))
-        .when_some(row.scope.label(), |name, label| {
-            name.child(chip(label, colors, cx))
-        })
+        .when_some(row.chip, |name, label| name.child(chip(label, colors, cx)))
         .when(row.modified, |name| name.child(dot(colors.accent)));
     div()
         .flex_1()

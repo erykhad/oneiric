@@ -553,6 +553,7 @@ mod tests {
                 "git.confirmDefaultBranchCommit",
                 "git.setupScript",
                 "log.level",
+                "providers.claude.autoCompact",
                 "providers.claude.autoResume",
                 "providers.claude.model",
                 "providers.claude.path",

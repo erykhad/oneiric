@@ -224,6 +224,13 @@ pub struct ClaudeSettings {
         extend("x-oneiric-scope" = "user", "x-oneiric-project" = true)
     )]
     pub auto_resume: bool,
+    /// Claude summarizes a long conversation before its context is full, and
+    /// goes on. Off, a thread stops once it is full.
+    #[schemars(
+        title = "Auto-compact",
+        extend("x-oneiric-scope" = "user", "x-oneiric-project" = true)
+    )]
+    pub auto_compact: bool,
 }
 
 impl Default for ClaudeSettings {
@@ -233,6 +240,7 @@ impl Default for ClaudeSettings {
             model: None,
             permission_mode: ClaudePermissionMode::default(),
             auto_resume: true,
+            auto_compact: true,
         }
     }
 }
@@ -648,6 +656,7 @@ mod tests {
                 "git.confirmDefaultBranchCommit",
                 "git.setupScript",
                 "log.level",
+                "providers.claude.autoCompact",
                 "providers.claude.autoResume",
                 "providers.claude.model",
                 "providers.claude.path",
@@ -693,7 +702,7 @@ mod tests {
                 under: None,
             }
         );
-        let auto_resume = &definitions[3];
+        let auto_resume = &definitions[4];
         assert_eq!(
             (
                 auto_resume.title.as_str(),
@@ -706,12 +715,12 @@ mod tests {
                 SettingControl::Switch
             )
         );
-        let model = &definitions[4];
+        let model = &definitions[5];
         assert_eq!(model.title, "Default model");
         assert_eq!(model.scope, Scope::User);
         assert_eq!(model.control, SettingControl::Model);
         assert!(model.choices.is_empty());
-        let path = &definitions[5];
+        let path = &definitions[6];
         assert_eq!(
             (path.title.as_str(), path.scope, path.control.clone()),
             ("Claude path", Scope::Machine, SettingControl::Program)
@@ -847,7 +856,10 @@ mod tests {
         let claude = claude.unwrap().as_object().unwrap();
         let mut keys: Vec<&str> = claude.keys().map(String::as_str).collect();
         keys.sort_unstable();
-        assert_eq!(keys, ["autoResume", "model", "permissionMode"]);
+        assert_eq!(
+            keys,
+            ["autoCompact", "autoResume", "model", "permissionMode"]
+        );
         let script = project.pointer("/git/properties/setupScript").unwrap();
         assert_eq!(resolve(&schema, script)["title"], "Setup script");
         assert!(project.get("log").is_none());
