@@ -1,8 +1,8 @@
 //! The foot of the Changes tab (ADR 0017), as the design canvas's board 0
 //! and Zed's git panel draw it: the branch row with its Push or Pull split
 //! button; what a running action has done and why the last one stopped;
-//! the commit box (its message, its expand and draft buttons, its Commit
-//! split button); and the commit checked out. Also "Commit straight to
+//! the commit box (its message, its expand, hide and draft buttons, its
+//! Commit split button); and the commit checked out. Also "Commit straight to
 //! main?" (board 2's guard).
 //!
 //! What each part says comes from [`crate::view_model::git_bar`] and the
@@ -27,9 +27,11 @@ use oneiric_protocol::ThreadId;
 use super::{WorkspaceEvent, WorkspaceView};
 use crate::components::{IconButton, MenuTrigger, SplitButton, TriggerFace};
 use crate::elements::{Accessible as _, Tag, selector};
+use crate::preferences::preferences;
 use crate::theme::{ActiveColors as _, Color, IconSize, StyledTypography as _, TextSize};
 use crate::view_model::Tone;
 use crate::view_model::git_bar::{CommitButton, GitChoice, RemoteIcon, SyncArrow};
+use crate::view_model::git_panel::{CommitEditorLayout, GitPanelPreferences};
 use crate::view_model::{GitClick, GuardAnswer};
 
 const GIT_BRANCH_ICON: &str = "icons/git-branch.svg";
@@ -54,12 +56,16 @@ const DRAFTING_PLACEHOLDER: &str = "Drafting a message…";
 const GENERATE_LABEL: &str = "Generate commit message";
 const EXPAND_LABEL: &str = "Expand commit editor";
 const COLLAPSE_LABEL: &str = "Collapse commit editor";
+const SHOW_LABEL: &str = "Show commit editor";
+const HIDE_LABEL: &str = "Hide commit editor";
+const CHEVRON_UP_ICON: &str = "icons/chevron-up.svg";
+const CHEVRON_DOWN_ICON: &str = "icons/chevron-down.svg";
 
 /// The commit box's field, and what it is showing.
 pub(super) struct CommitBox {
     input: Entity<TextareaState>,
     placeholder: &'static str,
-    expanded: bool,
+    layout: CommitEditorLayout,
 }
 
 impl CommitBox {
@@ -71,7 +77,7 @@ impl CommitBox {
                     .placeholder(COMMIT_PLACEHOLDER)
             }),
             placeholder: COMMIT_PLACEHOLDER,
-            expanded: false,
+            layout: CommitEditorLayout::default(),
         }
     }
 
@@ -218,7 +224,7 @@ impl WorkspaceView {
                     commit.subject,
                 ))
         });
-        let expanded = self.commit_box.expanded;
+        let expanded = self.commit_box.layout.is_filling();
         let foot = div()
             .flex_none()
             .flex()
@@ -239,8 +245,9 @@ impl WorkspaceView {
     }
 
     /// Zed's commit editor and footer: the field (12px code type, six
-    /// lines) with the expand button beside it; a draft's problem; then
-    /// the draft button and the Commit split button.
+    /// lines) with the expand button beside it, unless it is hidden; a
+    /// draft's problem; then the button that hides or shows it, the draft
+    /// button and the Commit split button.
     fn render_commit_box(
         &self,
         commit: &CommitButton,
@@ -248,7 +255,8 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let colors = cx.colors().clone();
-        let expanded = self.commit_box.expanded;
+        let expanded = self.commit_box.layout.is_filling();
+        let hidden = self.commit_box.layout.is_hidden();
         let can_generate = !self.model.commit_drafting() && commit.enabled;
         let field = div()
             .size_full()
@@ -285,7 +293,23 @@ impl WorkspaceView {
             }),
         )
         .on_click(cx.listener(|this, _, _window, cx| {
-            this.commit_box.expanded = !this.commit_box.expanded;
+            this.commit_box.layout.toggle_filling();
+            cx.notify();
+        }));
+        let toggle = IconButton::new(
+            Tag::new(
+                selector::COMMIT_EDITOR_TOGGLE,
+                Role::Button,
+                if hidden { SHOW_LABEL } else { HIDE_LABEL },
+            ),
+            Icon::empty().path(if hidden {
+                CHEVRON_UP_ICON
+            } else {
+                CHEVRON_DOWN_ICON
+            }),
+        )
+        .on_click(cx.listener(|this, _, _window, cx| {
+            this.commit_box.layout.toggle_hidden();
             cx.notify();
         }));
         let generate = IconButton::new(
@@ -302,6 +326,8 @@ impl WorkspaceView {
         .disabled(!can_generate)
         .on_click(cx.listener(|this, _, _window, cx| {
             if let GitClick::Draft(thread_id) = this.model.generate_commit_message() {
+                // It is written there.
+                this.commit_box.layout.show();
                 cx.emit(WorkspaceEvent::DraftCommitMessage { thread_id });
             }
             cx.notify();
@@ -344,7 +370,7 @@ impl WorkspaceView {
             .bg(colors.surface_raised)
             .border_t_1()
             .border_color(colors.border)
-            .child(editor)
+            .when(!hidden, |container| container.child(editor))
             .children(problem)
             .child(
                 // Zed's commit footer: p_1p5.
@@ -354,7 +380,14 @@ impl WorkspaceView {
                     .items_center()
                     .justify_between()
                     .p_1p5()
-                    .child(generate)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_0p5()
+                            .child(toggle)
+                            .child(generate),
+                    )
                     .child(commit_button),
             )
             .into_any_element()
@@ -391,6 +424,8 @@ impl WorkspaceView {
     /// for another thread or once its commit landed; its placeholder says
     /// while a draft is on its way.
     pub(super) fn follow_commit_box(&mut self, window: &mut Window, cx: &mut App) {
+        let git_panel: GitPanelPreferences = preferences(cx);
+        self.commit_box.layout.follow(git_panel.commit_editor);
         if self.model.commit_box_clears() {
             self.commit_box.set_text("", window, cx);
         }

@@ -82,6 +82,7 @@ use crate::view_model::pull_request_panel::{
 mod setup;
 mod subagents;
 pub(crate) mod terminals;
+mod title_bar;
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
@@ -126,12 +127,15 @@ use crate::components::{
     UsageIndicator, key_text,
 };
 use crate::elements::{Accessible as _, Tag, selector};
+use crate::preferences::preferences;
 use crate::theme::{
     ActiveColors as _, Color, ControlSize, HEADING_WEIGHT, IconSize, RowHeight,
     StyledTypography as _, TextSize,
 };
 use crate::view_model::cards::{PendingAsk, plan_answer};
+use crate::view_model::git_panel::GitPanelPreferences;
 use crate::view_model::start_from::{NoStartPoints, StartPoints};
+use crate::view_model::title_bar::{AccountButton, TitleBarPreferences};
 use crate::view_model::transcript::Row as TranscriptRow;
 use crate::view_model::{
     ApprovalCard, Center, CommandOutcome, ConnectionStatus, DELETE_THREAD_LABEL, DeletePrompt,
@@ -157,6 +161,10 @@ pub enum WorkspaceEvent {
     /// `before`: the conversation is scrolled to its earliest row. It
     /// arrives through [`WorkspaceView::transcript_page`].
     ReadTranscript { thread_id: ThreadId, before: u64 },
+    /// The user changed how the git panel shows in its View Options menu:
+    /// put these preferences in effect and keep them, as the settings
+    /// window's.
+    ChangeGitPanel(GitPanelPreferences),
     /// Stage (or, with `staged` false, unstage) `paths` in `thread_id`'s
     /// working folder (a checkbox or Stage All); its status follows.
     StageFiles {
@@ -1655,7 +1663,8 @@ impl WorkspaceView {
             .into_iter()
             .fold(TitleBar::new(), TitleBar::start)
             .title(self.model.title())
-            .end(self.render_account());
+            .after_title(self.render_checkout(cx))
+            .end(self.render_account(cx));
         // The sidebar's width as last laid out, which is zero on the frame
         // it comes back on (the model then remembers the width it had).
         let measured = self
@@ -1776,15 +1785,21 @@ impl WorkspaceView {
         });
     }
 
-    /// The account: an avatar whose menu says who and where the daemon
-    /// runs and opens the settings ([`OpenSettings`], which the app
-    /// handles).
-    fn render_account(&self) -> impl IntoElement {
+    /// The account: an avatar, or Zed's chevron, whose menu says who and
+    /// where the daemon runs and opens the settings ([`OpenSettings`],
+    /// which the app handles).
+    fn render_account(&self, cx: &App) -> impl IntoElement {
         let account = self.model.account();
         let (label, heading) = (account.label(), account.heading());
+        let face = match preferences::<TitleBarPreferences>(cx).account_button {
+            AccountButton::Avatar => TriggerFace::Avatar(account.initial.into()),
+            AccountButton::Chevron => {
+                TriggerFace::Icon(Box::new(Icon::empty().path(CHEVRON_DOWN_ICON)))
+            }
+        };
         MenuTrigger::new(
             Tag::new(selector::ACCOUNT_BUTTON, Role::Button, label),
-            TriggerFace::Avatar(account.initial.into()),
+            face,
         )
         .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
             menu.label(heading.clone())

@@ -13,7 +13,7 @@ mod links;
 mod mouse;
 mod view;
 
-use gpui::{App, Global, KeyBinding, actions};
+use gpui::{App, KeyBinding, actions};
 
 pub use emulator::{Emulator, GridSize};
 pub use links::Target;
@@ -87,19 +87,12 @@ pub fn key_bindings() -> Vec<KeyBinding> {
     bindings
 }
 
-struct Preferences(TerminalPreferences);
-
-impl Global for Preferences {}
-
 /// How terminals look and behave now.
 pub fn preferences(cx: &App) -> TerminalPreferences {
-    cx.try_global::<Preferences>()
-        .map(|preferences| preferences.0.clone())
-        .unwrap_or_default()
+    crate::preferences::preferences(cx)
 }
 
 /// Apply `preferences` to every terminal, and redraw.
 pub fn set_preferences(preferences: TerminalPreferences, cx: &mut App) {
-    cx.set_global(Preferences(preferences));
-    cx.refresh_windows();
+    crate::preferences::set_preferences(preferences, cx);
 }

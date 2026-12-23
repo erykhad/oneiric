@@ -742,13 +742,16 @@ while it shows it; the subagents' says how many run. The Changes tab
 thread's `git_status` as Zed's git panel does: a header with Zed's mode
 menu ("Uncommitted", or a branch's, a commit's or a turn's changes read
 with `read_changes`, ADR 0018), the lines changed, its view options menu (list or
-tree, by path or name, grouped as tracked and untracked or not) and
-Stage All; the files
+tree, by path or name, grouped as tracked and untracked or not; the same
+client preferences as the settings window's, so `WorkspaceEvent::ChangeGitPanel`
+asks the app for a change) and Stage All; the files
 under their titles and counts, each with its kind's mark, its name, its
 folder and its line counts, or under their folders in the tree, in a
 virtualized list, the sections folding but no file or folder, each with
 a checkbox that stages it; then the git foot (`view_model::git_bar`,
-`views::git`): the branch, the commit editor, and the last commit. "No changes" when
+`views::git`): the branch, the commit editor, which hides as Zed's does
+and leaves its buttons (`view_model::git_panel::CommitEditorLayout`), and
+the last commit. "No changes" when
 clean, and a line saying why when there is no repository. The subagents pane
 (`view_model::subagents::SubagentsModel`, `views::subagents`) lists the
 selected thread's tasks as the daemon sends them with its transcript:
@@ -904,8 +907,12 @@ The main window's (`TitleBar`) runs across all three panes, as tall as
 Zed's (32px on Windows): over the sidebar, and as wide as it (it follows
 the sidebar's drag through the panel group's `ResizableState`), the
 search box; then the app's menu, the title of what the centre shows (the
-centre has no header of its own), then the account. Its empty space,
-title included, moves the window (a double-click maximizes it) through
+centre has no header of its own), after it the thread's worktree ("main"
+in the project's own folder) and branch as Zed's title bar draws them, once
+its git status is known (`WorkspaceModel::checkout`, `views::title_bar`),
+then the account. The title is cut short before those are. They are labels
+with tooltips, not buttons: the bar's empty space, the title and they
+included, moves the window (a double-click maximizes it) through
 GPUI's window control areas; buttons stay outside the drag area, since
 on Windows a drag area under a button would take its clicks.
 On Windows it ends with the caption buttons (`WindowCaptions`, shared with
@@ -927,8 +934,8 @@ The search box, or Ctrl+K, opens a command palette (gpui-component's
 commands; a command chosen there is dispatched from the workspace, as a
 menu item is.
 
-The account is an avatar with the initial of the user the daemon runs as;
-its gpui-component dropdown menu names that user and the machine, as
+The account is an avatar with the initial of the user the daemon runs as,
+or Zed's chevron if the user prefers it; its gpui-component dropdown menu names that user and the machine, as
 `welcome.machine` says (`oneiricd` reads them from the system; it is not an
 account), and its item dispatches `OpenSettings`, which `AppView` handles.
 Under the centre and right panes, the status bar starts, while the sidebar
@@ -1123,11 +1130,17 @@ setting's `x-oneiric-scope` (`machine` or `user`), is snapshot-tested like
 the protocol's.
 
 The desktop app's client preferences are not settings (ADR 0006:
-appearance belongs to the client). Today there is one, the theme: the
+appearance belongs to the client). One is the theme: the
 settings window's Appearance section chooses one of the bundled themes (the
 design canvas's palettes, all in `assets/themes/oneiric.json`), which
-`oneiric_ui::theme::set_theme` applies to every window at once. The app
-keeps it in `desktop.json` in the per-user config directory that stays on
+`oneiric_ui::theme::set_theme` applies to every window at once. The others
+come in groups (`view_model::preferences::PreferenceGroup`): a struct with
+its defaults, and a row per field that says how the settings window shows
+it. They are the terminal's (`terminal.*`, ADR 0027), the title bar's
+(`titleBar.*`) and the git panel's (`gitPanel.*`), the last two on the
+Window & Layout page. Views read a group in effect with
+`oneiric_ui::preferences::preferences`, and `set_preferences` applies one to
+every window. The app keeps what is not at its default in `desktop.json` in the per-user config directory that stays on
 the machine (`oneiric_install::default_local_config_dir`:
 `%LOCALAPPDATA%\oneiric` when installed, `.dev` in a development build),
 not with `settings.json`, which may roam. Only the app reads and writes that

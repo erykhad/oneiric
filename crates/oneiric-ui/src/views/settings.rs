@@ -26,6 +26,7 @@ use crate::components::{
     AgentMark, IconButton, MenuTrigger, TRAFFIC_LIGHTS, TriggerFace, WindowCaptions,
 };
 use crate::elements::{Accessible as _, Tag, selector};
+use crate::preferences::preferences;
 use crate::theme::{
     ActiveColors as _, BarHeight, ControlSize, HEADING_WEIGHT, IconSize, OneiricColors, Radius,
     RowHeight, StyledTypography as _, TextSize, active_theme, colors_of,
@@ -1677,7 +1678,9 @@ fn theme_preview(theme: &OneiricColors) -> impl IntoElement {
 fn client_preferences(cx: &App) -> ClientPreferences {
     ClientPreferences {
         theme: active_theme(cx),
-        terminal: crate::terminal::preferences(cx),
+        terminal: preferences(cx),
+        title_bar: preferences(cx),
+        git_panel: preferences(cx),
     }
 }
 

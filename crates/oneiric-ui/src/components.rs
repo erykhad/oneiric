@@ -146,6 +146,11 @@ const CAPTION_WIDTH: Pixels = px(46.);
 const TITLE_BAR_BUTTON_LEFT: Pixels = px(6.);
 const TITLE_BAR_TEXT_LEFT: Pixels = px(14.);
 const TITLE_BAR_GAP: Pixels = px(6.);
+/// How much sooner than what follows it the title is cut short.
+const TITLE_SHRINK: f32 = 1000.;
+/// How much of the title's space what follows it takes at most, so some of
+/// the title always shows.
+const AFTER_TITLE_MAX: f32 = 0.7;
 /// The insets of the title bar's part over the sidebar, as the canvas's:
 /// 12 on the left, 6 on the right.
 const TITLE_BAR_SIDEBAR_LEFT: Pixels = px(12.);
@@ -249,8 +254,9 @@ impl RenderOnce for Pane {
 /// window, in crust with a 1px edge under it, as the canvas's Page 3
 /// conversation artboards draw it: over the sidebar, a part as wide as the
 /// sidebar on the sidebar's surface (the [`SearchBox`]); then the app's
-/// menu, the title of what the centre shows in empty space that moves the
-/// window (a double-click maximizes it), then actions and (on Windows) the
+/// menu, the title of what the centre shows (and something after it) in
+/// empty space that moves the window (a double-click maximizes it), then
+/// actions and (on Windows) the
 /// caption buttons flush with the right edge. On macOS it leaves room for
 /// the traffic lights.
 #[derive(IntoElement, Default)]
@@ -258,6 +264,7 @@ pub struct TitleBar {
     sidebar: Option<TitleBarSidebar>,
     start: Vec<AnyElement>,
     title: Option<SharedString>,
+    after_title: Option<AnyElement>,
     end: Vec<AnyElement>,
 }
 
@@ -293,6 +300,14 @@ impl TitleBar {
     /// fit.
     pub fn title(mut self, title: impl Into<SharedString>) -> Self {
         self.title = Some(title.into());
+        self
+    }
+
+    /// What follows the title, in the space that moves the window: labels,
+    /// not buttons, whose clicks it would take. The title is cut short
+    /// before it is.
+    pub fn after_title(mut self, element: Option<AnyElement>) -> Self {
+        self.after_title = element;
         self
     }
 
@@ -366,14 +381,23 @@ impl RenderOnce for TitleBar {
                             .h_full()
                             .flex()
                             .items_center()
+                            .gap(TITLE_BAR_GAP)
+                            .overflow_hidden()
                             .window_control_area(WindowControlArea::Drag)
                             .children(self.title.map(|title| {
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .typography(TextSize::Ui, cx)
+                                // Gives way before what follows it does.
+                                let mut text = div().min_w_0().truncate();
+                                text.style().flex_shrink = Some(TITLE_SHRINK);
+                                text.typography(TextSize::Ui, cx)
                                     .text_color(colors.text)
                                     .child(title)
+                            }))
+                            .children(self.after_title.map(|after| {
+                                div()
+                                    .min_w_0()
+                                    .max_w(relative(AFTER_TITLE_MAX))
+                                    .flex()
+                                    .child(after)
                             })),
                     )
                     .child(

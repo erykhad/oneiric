@@ -18,3 +18,4 @@ mod subagents;
 mod terminals;
 mod title_bar;
 mod usage;
+mod window_layout;

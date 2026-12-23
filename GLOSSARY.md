@@ -185,6 +185,8 @@
   the remote button by the branch (Fetch, ↑N Push, ↓N Pull, Publish),
   and Commit ("Commit Tracked" with nothing staged) with Commit & push
   in its menu; and Uncommit on the last commit.
+- **Git panel**: in settings and Zed's terms, the review pane's Changes
+  and History tabs (`gitPanel.*`).
 - **Change source**: whose changes the Changes tab lists, from its mode
   menu (ADR 0018): uncommitted (the working tree), a branch since its
   base ("Since main"), one commit, or one turn.
@@ -418,6 +420,7 @@
 - **User setting**: a setting whose scope is `user`: a personal preference
   that may later sync between daemons.
 - **Client preference**: a per-device choice a client keeps itself (the
-  theme, window layout, font size, keybindings); not a setting. The desktop
+  theme, what the title bar and the git panel show, font size,
+  keybindings); not a setting. The desktop
   app keeps its own in `desktop.json`, in the per-user config directory
   that stays on the machine.

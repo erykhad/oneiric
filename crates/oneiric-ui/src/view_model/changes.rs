@@ -17,6 +17,7 @@ use oneiric_protocol::git::{
 };
 
 use super::Tone;
+use super::git_panel::{FileView, GitPanelPreferences, GroupBy, SortBy};
 
 /// What the tab says once the thread's folder is clean.
 pub const CLEAN_LABEL: &str = "No changes";
@@ -158,77 +159,15 @@ impl Badge {
     }
 }
 
-/// How the files are laid out, as Zed's git panel's view options menu
-/// sets it; Zed's defaults.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct ViewOptions {
-    /// Folders as rows, each file under its folder; else one row a file,
-    /// with its folder after its name.
-    pub tree: bool,
-    pub sort: SortBy,
-    pub group: GroupBy,
-}
-
-/// The list view's order.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum SortBy {
-    #[default]
-    Path,
-    Name,
-}
-
-/// The sections the files are in.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum GroupBy {
-    /// One list, no sections.
-    None,
-    /// Tracked, then untracked.
-    #[default]
-    Status,
-}
-
-/// One choice in the view options menu.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ViewChoice {
-    List,
-    Tree,
-    SortByPath,
-    SortByName,
-    GroupByNone,
-    GroupByStatus,
-}
-
-impl ViewChoice {
-    pub fn label(self) -> &'static str {
-        match self {
-            ViewChoice::List => "List",
-            ViewChoice::Tree => "Tree",
-            ViewChoice::SortByPath => "Path",
-            ViewChoice::SortByName => "Name",
-            ViewChoice::GroupByNone => "None",
-            ViewChoice::GroupByStatus => "Tracked & Untracked",
-        }
-    }
-}
-
-/// A part of the view options menu: its header and its choices, each
-/// with whether it is the one in use.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ViewMenuSection {
-    pub header: &'static str,
-    pub choices: Vec<(ViewChoice, bool)>,
-}
-
 /// The view options button's label.
 pub const VIEW_OPTIONS_LABEL: &str = "View Options";
 
-/// The selected thread's git status, as the daemon last sent it, and how
-/// its files are laid out.
+/// The selected thread's git status, as the daemon last sent it. How its
+/// files are laid out is the user's preference ([`GitPanelPreferences`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ChangesModel {
     thread_id: Option<ThreadId>,
     status: Option<WireGitStatus>,
-    options: ViewOptions,
     /// The sections folded; they stay folded for every thread shown.
     collapsed: std::collections::HashSet<Section>,
     /// Whose changes are listed (ADR 0018): the working tree's, or a
@@ -515,57 +454,11 @@ impl ChangesModel {
         }
     }
 
-    pub fn options(&self) -> ViewOptions {
-        self.options
-    }
-
-    /// The view options menu, as Zed's: View; Sort By, in the list view;
-    /// Group By. (Zed's "Staged & Unstaged" needs staging, which is not
-    /// here yet.)
-    pub fn view_menu(&self) -> Vec<ViewMenuSection> {
-        let ViewOptions { tree, sort, group } = self.options;
-        let mut menu = vec![ViewMenuSection {
-            header: "View",
-            choices: vec![(ViewChoice::List, !tree), (ViewChoice::Tree, tree)],
-        }];
-        if !tree {
-            menu.push(ViewMenuSection {
-                header: "Sort By",
-                choices: vec![
-                    (ViewChoice::SortByPath, sort == SortBy::Path),
-                    (ViewChoice::SortByName, sort == SortBy::Name),
-                ],
-            });
-        }
-        menu.push(ViewMenuSection {
-            header: "Group By",
-            choices: vec![
-                (ViewChoice::GroupByNone, group == GroupBy::None),
-                (ViewChoice::GroupByStatus, group == GroupBy::Status),
-            ],
-        });
-        menu
-    }
-
-    /// The user picked `choice` in the view options menu. It holds for
-    /// every thread shown after.
-    pub fn choose(&mut self, choice: ViewChoice) {
-        let options = &mut self.options;
-        match choice {
-            ViewChoice::List => options.tree = false,
-            ViewChoice::Tree => options.tree = true,
-            ViewChoice::SortByPath => options.sort = SortBy::Path,
-            ViewChoice::SortByName => options.sort = SortBy::Name,
-            ViewChoice::GroupByNone => options.group = GroupBy::None,
-            ViewChoice::GroupByStatus => options.group = GroupBy::Status,
-        }
-    }
-
-    /// The list's rows as the view options lay them out: each section
+    /// The list's rows as `preferences` lay them out: each section
     /// under its title (tracked, then untracked, unless not grouped), its
     /// files by path or name, or as a tree under their folders; then how
     /// many files the daemon left out.
-    pub fn rows(&self) -> Vec<ChangeRow> {
+    pub fn rows(&self, preferences: &GitPanelPreferences) -> Vec<ChangeRow> {
         let (all, omitted) = match (&self.read, &self.status) {
             (Some(SourceRead::Files { files, omitted }), _) => (files.as_slice(), *omitted),
             (Some(_), _) => return Vec::new(),
@@ -574,7 +467,7 @@ impl ChangesModel {
         };
         let editable = self.editable();
         let mut rows = Vec::new();
-        for (section, mut files) in self.groups(all) {
+        for (section, mut files) in self.groups(all, preferences.group_by) {
             if files.is_empty() {
                 continue;
             }
@@ -590,7 +483,7 @@ impl ChangesModel {
                     continue;
                 }
             }
-            if self.options.tree {
+            if preferences.view == FileView::Tree {
                 let start = rows.len();
                 tree_rows(&files, &mut rows);
                 if !editable {
@@ -598,7 +491,7 @@ impl ChangesModel {
                 }
                 continue;
             }
-            if self.options.sort == SortBy::Name {
+            if preferences.sort_by == SortBy::Name {
                 files.sort_by(|a, b| {
                     file_name(&a.path)
                         .cmp(file_name(&b.path))
@@ -613,6 +506,13 @@ impl ChangesModel {
                 ChangeRow::File(row)
             }));
         }
+        if !preferences.diff_stats {
+            for row in &mut rows {
+                if let ChangeRow::File(file) = row {
+                    file.lines = None;
+                }
+            }
+        }
         match omitted {
             0 => {}
             1 => rows.push(ChangeRow::Omitted("1 more file".to_owned())),
@@ -623,16 +523,17 @@ impl ChangesModel {
 }
 
 impl ChangesModel {
-    /// The files in each section, as the view options group them; one
-    /// group with no section when they are not grouped.
+    /// The files in each section, grouped by `group`; one group with no
+    /// section when they are not grouped.
     fn groups<'a>(
         &self,
         files: &'a [WireChangedFile],
+        group: GroupBy,
     ) -> Vec<(Option<Section>, Vec<&'a WireChangedFile>)> {
         // Another source has no untracked files to set apart: one list,
         // as Zed's branch mode.
         let group = if self.editable() {
-            self.options.group
+            group
         } else {
             GroupBy::None
         };
@@ -689,7 +590,7 @@ impl ChangesModel {
     /// all are staged, else stage them all.
     pub fn toggle_section(&self, section: Section) -> Option<Stage> {
         let files = self
-            .groups(self.staged_files())
+            .groups(self.staged_files(), GroupBy::Status)
             .into_iter()
             .find(|(group, _)| *group == Some(section))?
             .1;
@@ -712,8 +613,12 @@ impl ChangesModel {
 
 impl ChangesModel {
     /// The lines every counted file adds and removes, as Zed's header's
-    /// diff stat ("+89", "−5"); `None` with nothing counted.
-    pub fn diff_stat(&self) -> Option<(String, String)> {
+    /// diff stat ("+89", "−5"); `None` with nothing counted, or while
+    /// `preferences` show no diff stats, as Zed's.
+    pub fn diff_stat(&self, preferences: &GitPanelPreferences) -> Option<(String, String)> {
+        if !preferences.diff_stats {
+            return None;
+        }
         let counted: Vec<(u32, u32)> = self
             .files()
             .iter()
@@ -972,6 +877,33 @@ mod tests {
         model
     }
 
+    fn defaults() -> GitPanelPreferences {
+        GitPanelPreferences::default()
+    }
+
+    /// As Zed's `diff_stats`: beside no file, and not in the header.
+    #[test]
+    fn without_diff_stats_no_lines_are_counted() {
+        let model = showing(fixture_status());
+        let counted = |preferences: &GitPanelPreferences| {
+            let rows = model.rows(preferences);
+            let files = rows.iter().filter(|row| match row {
+                ChangeRow::File(file) => file.lines.is_some(),
+                _ => false,
+            });
+            (files.count(), model.diff_stat(preferences).is_some())
+        };
+        assert_eq!(counted(&defaults()), (5, true), "all but the image");
+        for view in [FileView::List, FileView::Tree] {
+            let without = GitPanelPreferences {
+                diff_stats: false,
+                view,
+                ..defaults()
+            };
+            assert_eq!(counted(&without), (0, false), "{view:?}");
+        }
+    }
+
     fn clean() -> WireGitStatus {
         WireGitStatus::Repository(WireRepoStatus {
             branch: Some("main".into()),
@@ -999,7 +931,7 @@ mod tests {
         let model = showing(clean());
         assert_eq!(model.body(), ChangesBody::Empty(CLEAN_LABEL.into()));
         assert_eq!(model.count(), Some(0));
-        assert!(model.rows().is_empty());
+        assert!(model.rows(&defaults()).is_empty());
     }
 
     #[test]
@@ -1007,7 +939,7 @@ mod tests {
         let model = showing(fixture_status());
         assert_eq!(model.body(), ChangesBody::Files);
         assert_eq!(model.count(), Some(6));
-        let rows = model.rows();
+        let rows = model.rows(&defaults());
         assert_eq!(
             rows[0],
             ChangeRow::Section {
@@ -1083,41 +1015,15 @@ mod tests {
     }
 
     #[test]
-    fn the_view_options_menu_is_zeds() {
-        let mut model = showing(fixture_status());
-        assert_eq!(model.options(), ViewOptions::default());
-        let headers = |model: &ChangesModel| {
-            model
-                .view_menu()
-                .iter()
-                .map(|section| section.header)
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(headers(&model), ["View", "Sort By", "Group By"]);
-        assert_eq!(
-            model.view_menu()[2].choices,
-            [
-                (ViewChoice::GroupByNone, false),
-                (ViewChoice::GroupByStatus, true)
-            ]
-        );
-        model.choose(ViewChoice::Tree);
-        assert_eq!(headers(&model), ["View", "Group By"], "a tree has no sort");
-        assert_eq!(
-            model.view_menu()[0].choices,
-            [(ViewChoice::List, false), (ViewChoice::Tree, true)]
-        );
-        model.show(Some(ThreadId::new(99)));
-        assert!(model.options().tree, "options outlive the thread");
-    }
-
-    #[test]
     fn the_list_sorts_by_name_and_can_drop_its_sections() {
-        let mut model = showing(fixture_status());
-        model.choose(ViewChoice::SortByName);
-        model.choose(ViewChoice::GroupByNone);
+        let model = showing(fixture_status());
+        let by_name = GitPanelPreferences {
+            sort_by: SortBy::Name,
+            group_by: GroupBy::None,
+            ..defaults()
+        };
         assert_eq!(
-            outline(&model.rows()),
+            outline(&model.rows(&by_name)),
             [
                 "export.test.ts src/server/routes",
                 "export.ts src/server/routes",
@@ -1131,10 +1037,13 @@ mod tests {
 
     #[test]
     fn the_tree_shows_folders_with_single_folder_chains_joined() {
-        let mut model = showing(fixture_status());
-        model.choose(ViewChoice::Tree);
+        let model = showing(fixture_status());
+        let tree = GitPanelPreferences {
+            view: FileView::Tree,
+            ..defaults()
+        };
         assert_eq!(
-            outline(&model.rows()),
+            outline(&model.rows(&tree)),
             [
                 "# Tracked 4",
                 "assets/",
@@ -1173,7 +1082,7 @@ mod tests {
 
     fn section_check(model: &ChangesModel, wanted: Section) -> CheckState {
         model
-            .rows()
+            .rows(&defaults())
             .into_iter()
             .find_map(|row| match row {
                 ChangeRow::Section {
@@ -1245,7 +1154,10 @@ mod tests {
     #[test]
     fn the_header_sums_the_lines_and_offers_stage_and_unstage_all() {
         let model = staged(&["package.json"], &["src/server/routes/export.ts"]);
-        assert_eq!(model.diff_stat(), Some(("+89".into(), "−5".into())));
+        assert_eq!(
+            model.diff_stat(&defaults()),
+            Some(("+89".into(), "−5".into()))
+        );
         let [(stage_label, stage), (unstage_label, unstage)] = model.stage_menu();
         assert_eq!(stage_label, STAGE_ALL_LABEL);
         assert_eq!(
@@ -1282,7 +1194,7 @@ mod tests {
         let mut model = showing(fixture_status());
         model.toggle_collapsed(Section::Tracked);
         assert_eq!(
-            outline(&model.rows()),
+            outline(&model.rows(&defaults())),
             [
                 "# Tracked 4",
                 "# Untracked 2",
@@ -1292,9 +1204,13 @@ mod tests {
         );
         model.show(Some(ThreadId::new(99)));
         model.set(ThreadId::new(99), fixture_status());
-        assert_eq!(model.rows().len(), 4, "still folded for another thread");
+        assert_eq!(
+            model.rows(&defaults()).len(),
+            4,
+            "still folded for another thread"
+        );
         model.toggle_collapsed(Section::Tracked);
-        assert_eq!(model.rows().len(), 8);
+        assert_eq!(model.rows(&defaults()).len(), 8);
     }
 
     fn sources() -> WireChangeSources {
@@ -1367,7 +1283,7 @@ mod tests {
         assert_eq!(model.count(), None, "nothing to count yet");
         assert_eq!(model.choose_source(base.clone()), None, "already shown");
         model.changes_read(first, THREAD, &base, files_of(&["src/b.rs", "a.rs"]));
-        let rows = model.rows();
+        let rows = model.rows(&defaults());
         assert_eq!(rows.len(), 2, "no sections");
         assert!(
             rows.iter()
@@ -1376,7 +1292,10 @@ mod tests {
         assert_eq!(model.count(), Some(2), "the tab counts the list");
         assert_eq!(model.stage_all(), None, "nothing stages");
         assert_eq!(model.toggle_file("a.rs"), None);
-        assert_eq!(model.diff_stat(), Some(("+2".into(), "−0".into())));
+        assert_eq!(
+            model.diff_stat(&defaults()),
+            Some(("+2".into(), "−0".into()))
+        );
 
         // Replies may come in any order: only the latest request's counts.
         let requests = model.after_status();
@@ -1396,7 +1315,7 @@ mod tests {
         model.changes_read(third, THREAD, &base, files_of(&["newest.rs"]));
         model.changes_read(second, THREAD, &base, files_of(&["older.rs"]));
         assert!(matches!(
-            &model.rows()[..],
+            &model.rows(&defaults())[..],
             [ChangeRow::File(FileRow { name, .. })] if name == "newest.rs"
         ));
 
@@ -1445,7 +1364,7 @@ mod tests {
         let model = showing(WireGitStatus::Repository(repo));
         assert_eq!(model.count(), Some(18));
         assert_eq!(
-            model.rows().last(),
+            model.rows(&defaults()).last(),
             Some(&ChangeRow::Omitted("12 more files".into()))
         );
     }

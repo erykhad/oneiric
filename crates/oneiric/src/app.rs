@@ -13,10 +13,13 @@ use gpui::{
 };
 use gpui_component::Root;
 use oneiric_ui::elements::frame_root;
+use oneiric_ui::preferences::set_preferences;
 use oneiric_ui::terminal::{self, GridSize};
 use oneiric_ui::theme;
+use oneiric_ui::view_model::git_panel::GitPanelPreferences;
 use oneiric_ui::view_model::settings::{SettingsChange, SettingsModel};
 use oneiric_ui::view_model::terminal_preferences::TerminalPreferences;
+use oneiric_ui::view_model::title_bar::TitleBarPreferences;
 use oneiric_ui::view_model::{CommandOutcome, ConnectionStatus, ThemeId, WorkspaceModel};
 use oneiric_ui::views::settings::{
     self, OpenSettings, SETTINGS_WINDOW, SETTINGS_WINDOW_MIN, SettingsEvent, SettingsView, TITLE,
@@ -100,7 +103,9 @@ impl AppView {
             mut updates,
         } = connection;
         theme::set_theme(preferences.theme(), cx);
-        terminal::set_preferences(preferences.terminal(), cx);
+        set_preferences(preferences.terminal(), cx);
+        set_preferences(preferences.title_bar(), cx);
+        set_preferences(preferences.git_panel(), cx);
         let workspace = cx.new(|cx| WorkspaceView::new(WorkspaceModel::default(), window, cx));
         let settings = cx.new(|_| SettingsModel::default());
         let subscriptions = vec![
@@ -268,8 +273,23 @@ impl AppView {
     /// Apply `preferences` to every terminal and keep them, as the theme.
     fn choose_terminal(&mut self, preferences: TerminalPreferences, cx: &mut Context<Self>) {
         let save = self.preferences.set_terminal(&preferences);
-        terminal::set_preferences(preferences, cx);
+        set_preferences(preferences, cx);
         self.keep(save, SettingsModel::terminal_saved, cx);
+    }
+
+    /// Apply `preferences` to the title bar and keep them, as the theme.
+    fn choose_title_bar(&mut self, preferences: TitleBarPreferences, cx: &mut Context<Self>) {
+        let save = self.preferences.set_title_bar(&preferences);
+        set_preferences(preferences, cx);
+        self.keep(save, SettingsModel::window_layout_saved, cx);
+    }
+
+    /// Apply `preferences` to the git panel and keep them, as the theme:
+    /// the settings window chose them, or the panel's View Options menu.
+    fn choose_git_panel(&mut self, preferences: GitPanelPreferences, cx: &mut Context<Self>) {
+        let save = self.preferences.set_git_panel(&preferences);
+        set_preferences(preferences, cx);
+        self.keep(save, SettingsModel::window_layout_saved, cx);
     }
 
     /// Write this app's preferences, after any write still running, and
@@ -625,6 +645,9 @@ impl AppView {
                 .detach();
             }
             WorkspaceEvent::Reconnect => self.commands.reconnect(),
+            WorkspaceEvent::ChangeGitPanel(preferences) => {
+                self.choose_git_panel(*preferences, cx);
+            }
             WorkspaceEvent::ReadTranscript { thread_id, before } => {
                 self.commands.read_transcript(*thread_id, *before);
             }
@@ -664,6 +687,12 @@ impl AppView {
             SettingsEvent::Change(SettingsChange::Theme(theme)) => self.choose_theme(*theme, cx),
             SettingsEvent::Change(SettingsChange::Terminal(preferences)) => {
                 self.choose_terminal(preferences.clone(), cx);
+            }
+            SettingsEvent::Change(SettingsChange::TitleBar(preferences)) => {
+                self.choose_title_bar(*preferences, cx);
+            }
+            SettingsEvent::Change(SettingsChange::GitPanel(preferences)) => {
+                self.choose_git_panel(*preferences, cx);
             }
             SettingsEvent::Change(SettingsChange::CheckProviders) => {
                 // A stopped connection thread is already reported as

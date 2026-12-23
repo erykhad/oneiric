@@ -7,16 +7,17 @@
 //! The daemon says which commits, which group each is in and who made
 //! each; this model lays them out, newest first, each as its subject
 //! (with Zed's "unpushed" arrow on a local commit when there is a remote
-//! to push to) over who made it, how long ago in Zed's words ("5 minutes
-//! ago", "Yesterday") and its short hash. With nothing to list it says
-//! why.
+//! to push to) over who made it, when (how long ago in Zed's words, "5
+//! minutes ago", "Yesterday", or the date, as [`DateFormat`] has it) and
+//! its short hash. With nothing to list it says why.
 
 use oneiric_protocol::git::{
     WireBranchCommits, WireCommitAuthor, WireGitStatus, WireHistoryCommit,
 };
 
 use super::changes::NOT_A_REPOSITORY_LABEL;
-use super::transcript::{civil, local_day};
+use super::git_panel::DateFormat;
+use super::transcript::{MONTHS, civil, clock, local_day};
 
 /// What the tab says until the status comes.
 pub const READING_LABEL: &str = "Loading Commit History…";
@@ -57,8 +58,10 @@ pub struct CommitLine {
     pub mark: AuthorMark,
     /// Who made it: "Claude", the user's or someone else's name.
     pub who: String,
-    /// How long ago, as Zed says it: "Just now", "2 hours ago".
-    pub age: String,
+    /// When it was made, as the user has dates said: "2 hours ago".
+    pub date: String,
+    /// The day and time it was made, for its tooltip.
+    pub made_at: String,
     pub short_sha: String,
     /// Whether it carries Zed's "unpushed" arrow: local, with a remote to
     /// push it to.
@@ -102,9 +105,14 @@ pub fn body(status: Option<&WireGitStatus>) -> CommitsBody {
 /// The list's rows for `status`: the local commits under their title,
 /// then the remote ones under theirs (a group with none left out), each
 /// in the daemon's order (newest first), then whether the history goes
-/// on. Ages are as of `now_ms`, days falling at local midnight, local
-/// time being `utc_offset_ms` ahead of UTC.
-pub fn rows(status: Option<&WireGitStatus>, now_ms: u64, utc_offset_ms: i64) -> Vec<CommitRow> {
+/// on. Dates are in `format`, ages as of `now_ms`, days falling at local
+/// midnight, local time being `utc_offset_ms` ahead of UTC.
+pub fn rows(
+    status: Option<&WireGitStatus>,
+    now_ms: u64,
+    utc_offset_ms: i64,
+    format: DateFormat,
+) -> Vec<CommitRow> {
     let Some(WireGitStatus::Repository(repo)) = status else {
         return Vec::new();
     };
@@ -123,7 +131,13 @@ pub fn rows(status: Option<&WireGitStatus>, now_ms: u64, utc_offset_ms: i64) -> 
         }
         rows.push(CommitRow::Group(title));
         rows.extend(group.iter().map(|commit| {
-            CommitRow::Commit(line(commit, user_name, unpushed, now_ms, utc_offset_ms))
+            CommitRow::Commit(line(
+                commit,
+                user_name,
+                unpushed,
+                (now_ms, utc_offset_ms),
+                format,
+            ))
         }));
     }
     if commits.more {
@@ -138,8 +152,8 @@ fn line(
     commit: &WireHistoryCommit,
     user_name: Option<&str>,
     unpushed: bool,
-    now_ms: u64,
-    utc_offset_ms: i64,
+    (now_ms, utc_offset_ms): (u64, i64),
+    format: DateFormat,
 ) -> CommitLine {
     let (mark, who) = match &commit.author {
         WireCommitAuthor::Claude => (AuthorMark::Claude, "Claude".to_owned()),
@@ -158,7 +172,13 @@ fn line(
         subject: commit.subject.clone(),
         mark,
         who,
-        age: relative_time(commit.committed_at_ms, now_ms, utc_offset_ms),
+        date: commit_date(commit.committed_at_ms, now_ms, utc_offset_ms, format),
+        made_at: commit_date(
+            commit.committed_at_ms,
+            now_ms,
+            utc_offset_ms,
+            DateFormat::Absolute,
+        ),
         short_sha: commit.short_sha.clone(),
         unpushed,
         detail,
@@ -171,6 +191,20 @@ fn initial(name: &str) -> String {
         .chars()
         .next()
         .map_or_else(|| "?".to_owned(), |first| first.to_uppercase().collect())
+}
+
+/// When `then_ms` was, in `format`, in the user's local time.
+pub fn commit_date(then_ms: u64, now_ms: u64, utc_offset_ms: i64, format: DateFormat) -> String {
+    let (year, month, day) = civil(local_day(then_ms, utc_offset_ms));
+    let time = clock(then_ms, utc_offset_ms);
+    match format {
+        DateFormat::Relative => relative_time(then_ms, now_ms, utc_offset_ms),
+        DateFormat::Absolute => {
+            let month = MONTHS[usize::try_from(month - 1).unwrap_or(0)];
+            format!("{day} {month} {year}, {time}")
+        }
+        DateFormat::Iso => format!("{year:04}-{month:02}-{day:02} {time}"),
+    }
 }
 
 /// How long before `now_ms` `then_ms` was, as Zed's git panel says it
@@ -315,7 +349,7 @@ mod tests {
     fn local_commits_come_first_then_the_remotes() {
         let status = repo(Some(fixture_commits(NOON)));
         assert_eq!(
-            shape(&rows(Some(&status), NOON, 0)),
+            shape(&rows(Some(&status), NOON, 0, DateFormat::Relative)),
             [
                 "# Local", "e7f0c21", "8d2b771", "# Remote", "c19e0a4", "a03b9f2"
             ]
@@ -328,7 +362,7 @@ mod tests {
         commits.local.clear();
         let status = repo(Some(commits));
         assert_eq!(
-            shape(&rows(Some(&status), NOON, 0)),
+            shape(&rows(Some(&status), NOON, 0, DateFormat::Relative)),
             ["# Remote", "c19e0a4", "a03b9f2"]
         );
     }
@@ -337,7 +371,7 @@ mod tests {
     #[test]
     fn local_commits_carry_the_unpushed_arrow_when_there_is_a_remote() {
         let status = repo(Some(fixture_commits(NOON)));
-        let lines = lines(rows(Some(&status), NOON, 0));
+        let lines = lines(rows(Some(&status), NOON, 0, DateFormat::Relative));
         let unpushed: Vec<bool> = lines.iter().map(|line| line.unpushed).collect();
         assert_eq!(unpushed, [true, true, false, false]);
         assert_eq!(lines[0].detail, "Contains Unpushed Changes — e7f0c21");
@@ -355,7 +389,7 @@ mod tests {
     }
 
     fn lines_of(status: &WireGitStatus) -> Vec<CommitLine> {
-        lines(rows(Some(status), NOON, 0))
+        lines(rows(Some(status), NOON, 0, DateFormat::Relative))
     }
 
     #[test]
@@ -363,17 +397,17 @@ mod tests {
         let lines = lines_of(&repo(Some(fixture_commits(NOON))));
         assert_eq!(lines[0].mark, AuthorMark::Claude);
         assert_eq!(
-            (lines[0].who.as_str(), lines[0].age.as_str()),
+            (lines[0].who.as_str(), lines[0].date.as_str()),
             ("Claude", "1 minute ago")
         );
         assert_eq!(lines[1].mark, AuthorMark::Initial("Y".into()));
         assert_eq!(
-            (lines[1].who.as_str(), lines[1].age.as_str()),
+            (lines[1].who.as_str(), lines[1].date.as_str()),
             ("You", "2 hours ago")
         );
         assert_eq!(lines[3].mark, AuthorMark::Initial("A".into()));
         assert_eq!(
-            (lines[3].who.as_str(), lines[3].age.as_str()),
+            (lines[3].who.as_str(), lines[3].date.as_str()),
             ("ada lovelace", "3 days ago")
         );
         assert_eq!(lines[0].subject, "Remove unused formatRow import");
@@ -396,7 +430,7 @@ mod tests {
         commits.more = true;
         let status = repo(Some(commits));
         assert_eq!(
-            rows(Some(&status), NOON, 0).last(),
+            rows(Some(&status), NOON, 0, DateFormat::Relative).last(),
             Some(&CommitRow::More("Showing 4 commits".into()))
         );
     }
@@ -422,6 +456,30 @@ mod tests {
         assert_eq!(age(7 * 365 * DAY), "7 years ago");
         // A commit from a clock ahead of this one.
         assert_eq!(relative_time(NOON + HOUR, NOON, 0), "Just now");
+    }
+
+    #[test]
+    fn a_commits_date_is_as_the_user_has_them_and_its_tooltips_is_absolute() {
+        // 2026-12-23 13:05 UTC, an hour behind the user.
+        let then = NOON + 3 * DAY + HOUR + 5 * 60_000;
+        let date = |format| commit_date(then, then + 2 * HOUR, HOUR as i64, format);
+        assert_eq!(date(DateFormat::Relative), "2 hours ago");
+        assert_eq!(date(DateFormat::Absolute), "23 Dec 2026, 14:05");
+        assert_eq!(date(DateFormat::Iso), "2026-12-23 14:05");
+        // The user's day, not UTC's.
+        let late = |format| commit_date(NOON + 12 * HOUR - 1, NOON, HOUR as i64, format);
+        assert_eq!(late(DateFormat::Absolute), "21 Dec 2026, 00:59");
+        assert_eq!(late(DateFormat::Iso), "2026-12-21 00:59");
+
+        let status = repo(Some(fixture_commits(NOON)));
+        for (format, first) in [
+            (DateFormat::Relative, "1 minute ago"),
+            (DateFormat::Iso, "2026-12-20 11:59"),
+        ] {
+            let line = lines(rows(Some(&status), NOON, 0, format)).remove(0);
+            assert_eq!(line.date, first);
+            assert_eq!(line.made_at, "20 Dec 2026, 11:59");
+        }
     }
 
     #[test]
@@ -458,6 +516,6 @@ mod tests {
             body(Some(&repo(Some(fixture_commits(NOON))))),
             CommitsBody::Commits
         );
-        assert!(rows(Some(&repo(None)), NOON, 0).is_empty());
+        assert!(rows(Some(&repo(None)), NOON, 0, DateFormat::Relative).is_empty());
     }
 }

@@ -19,8 +19,9 @@
 //! checked them ([`source_control`]), under the git settings.
 //!
 //! The window also shows this app's client preferences, which are not
-//! settings (ADR 0006: appearance belongs to the client): today the theme.
-//! One takes effect as it is chosen. The model does not hold their values:
+//! settings (ADR 0006: appearance belongs to the client): the theme, and the
+//! groups about terminals, the title bar and the git panel
+//! ([`super::preferences`]). One takes effect as it is chosen. The model does not hold their values:
 //! the caller passes those in effect ([`ClientPreferences`]) to what shows
 //! or changes them, so each lives in one place. Each one's row, choices and
 //! reset are its [`ClientPreference`] variant's.
@@ -35,9 +36,10 @@ use oneiric_protocol::settings::{
 };
 use oneiric_protocol::usage::WireProvider;
 
-use super::terminal_preferences::{
-    CUSTOM_LINE_HEIGHT, PREFERENCES, PreferenceControl, PreferenceRow, TerminalPreferences,
-};
+use super::git_panel::GitPanelPreferences;
+use super::preferences::{PreferenceControl, PreferenceGroup, PreferenceRow};
+use super::terminal_preferences::{CUSTOM_LINE_HEIGHT, TerminalPreferences};
+use super::title_bar::TitleBarPreferences;
 use super::{CommandOutcome, ConnectionStatus, NOT_CONNECTED, SubmissionId, ThemeId, Tone};
 
 pub mod card;
@@ -71,6 +73,9 @@ pub enum SettingsChange {
     Theme(ThemeId),
     /// Apply these preferences about terminals and keep them, as the theme.
     Terminal(TerminalPreferences),
+    /// The same for those about the title bar and the git panel.
+    TitleBar(TitleBarPreferences),
+    GitPanel(GitPanelPreferences),
     /// Ask the daemon to check every provider's setup again; the result
     /// comes back as the providers' list ([`SettingsModel::show_providers`]).
     CheckProviders,
@@ -178,8 +183,21 @@ pub const SECTIONS: &[SectionDef] = &[
         id: SectionId::WindowLayout,
         label: "Window & Layout",
         intro: "What this app’s window shows, and how.",
-        keys: &[],
-        groups: &[],
+        keys: &[
+            "titleBar.accountButton",
+            "titleBar.showWorktreeName",
+            "titleBar.showBranchName",
+            "gitPanel.dateFormat",
+            "gitPanel.groupBy",
+            "gitPanel.sortBy",
+            "gitPanel.view",
+            "gitPanel.diffStats",
+            "gitPanel.commitEditor",
+        ],
+        groups: &[
+            ("Title bar", Some("titleBar.accountButton")),
+            ("Git panel", Some("gitPanel.dateFormat")),
+        ],
     },
     SectionDef {
         id: SectionId::Providers,
@@ -252,6 +270,8 @@ pub const THEME_KEY: &str = "theme";
 pub struct ClientPreferences {
     pub theme: ThemeId,
     pub terminal: TerminalPreferences,
+    pub title_bar: TitleBarPreferences,
+    pub git_panel: GitPanelPreferences,
 }
 
 /// One client preference the window shows: its key, its row, and what
@@ -260,20 +280,35 @@ pub struct ClientPreferences {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClientPreference {
     Theme,
-    /// One about terminals.
+    /// One about terminals, the title bar or the git panel.
     Terminal(&'static PreferenceRow),
+    TitleBar(&'static PreferenceRow),
+    GitPanel(&'static PreferenceRow),
 }
 
 impl ClientPreference {
     /// Every one.
     pub fn all() -> impl Iterator<Item = ClientPreference> {
-        std::iter::once(Self::Theme).chain(PREFERENCES.iter().map(Self::Terminal))
+        std::iter::once(Self::Theme)
+            .chain(TerminalPreferences::ROWS.iter().map(Self::Terminal))
+            .chain(TitleBarPreferences::ROWS.iter().map(Self::TitleBar))
+            .chain(GitPanelPreferences::ROWS.iter().map(Self::GitPanel))
     }
 
     pub fn key(self) -> &'static str {
         match self {
             Self::Theme => THEME_KEY,
-            Self::Terminal(row) => row.key,
+            Self::Terminal(row) | Self::TitleBar(row) | Self::GitPanel(row) => row.key,
+        }
+    }
+
+    /// Whether its row says anything with `current` in effect.
+    fn applies(self, current: &ClientPreferences) -> bool {
+        match self {
+            Self::Theme => true,
+            Self::Terminal(row) => current.terminal.applies(row.key),
+            Self::TitleBar(row) => current.title_bar.applies(row.key),
+            Self::GitPanel(row) => current.git_panel.applies(row.key),
         }
     }
 
@@ -301,12 +336,9 @@ impl ClientPreference {
                         .collect(),
                 ),
             ),
-            Self::Terminal(row) => (
-                row.title,
-                row.description,
-                current.terminal.reset(row.key).is_some(),
-                terminal_control(row, &current.terminal),
-            ),
+            Self::Terminal(row) => shown_in(&current.terminal, row),
+            Self::TitleBar(row) => shown_in(&current.title_bar, row),
+            Self::GitPanel(row) => shown_in(&current.git_panel, row),
         };
         Row {
             key: self.key().to_owned(),
@@ -325,35 +357,56 @@ impl ClientPreference {
         }
     }
 
-    /// The change for choosing `value` (as its file spells it: a theme by
+    /// The change that makes it `value` (as its file spells it: a theme by
     /// its [`ThemeId::id`]); `None` if it is in effect or no such value.
-    fn choose(self, value: &str, current: &ClientPreferences) -> Option<SettingsChange> {
+    fn with(self, value: serde_json::Value, current: &ClientPreferences) -> Option<SettingsChange> {
         match self {
-            Self::Terminal(row) => current
-                .terminal
-                .with(row.key, value.into())
-                .map(SettingsChange::Terminal),
-            Self::Theme => ThemeId::from_id(value)
+            Self::Theme => ThemeId::from_id(value.as_str()?)
                 .filter(|theme| *theme != current.theme)
                 .map(SettingsChange::Theme),
+            Self::Terminal(row) => current
+                .terminal
+                .with(row.key, value)
+                .map(SettingsChange::Terminal),
+            Self::TitleBar(row) => current
+                .title_bar
+                .with(row.key, value)
+                .map(SettingsChange::TitleBar),
+            Self::GitPanel(row) => current
+                .git_panel
+                .with(row.key, value)
+                .map(SettingsChange::GitPanel),
         }
     }
 
     /// The change back to its default; `None` if it is at its default.
     fn reset(self, current: &ClientPreferences) -> Option<SettingsChange> {
         match self {
+            Self::Theme => (current.theme != ThemeId::default())
+                .then(|| SettingsChange::Theme(ThemeId::default())),
             Self::Terminal(row) => current
                 .terminal
                 .reset(row.key)
                 .map(SettingsChange::Terminal),
-            Self::Theme => (current.theme != ThemeId::default())
-                .then(|| SettingsChange::Theme(ThemeId::default())),
+            Self::TitleBar(row) => current
+                .title_bar
+                .reset(row.key)
+                .map(SettingsChange::TitleBar),
+            Self::GitPanel(row) => current
+                .git_panel
+                .reset(row.key)
+                .map(SettingsChange::GitPanel),
         }
     }
 }
 
-/// The control of the preference `row` is about, with what `current` holds.
-fn terminal_control(row: &PreferenceRow, current: &TerminalPreferences) -> RowControl {
+/// What the preference `row` is about shows with its group as `current`:
+/// its title and description, whether it is not at its default, and its
+/// control.
+fn shown_in(
+    current: &impl PreferenceGroup,
+    row: &PreferenceRow,
+) -> (&'static str, &'static str, bool, RowControl) {
     let value = current.value(row.key);
     let options = |choices: &[(&str, &str)]| -> Vec<ChoiceOption> {
         choices
@@ -365,7 +418,7 @@ fn terminal_control(row: &PreferenceRow, current: &TerminalPreferences) -> RowCo
             })
             .collect()
     };
-    match row.control {
+    let control = match row.control {
         PreferenceControl::Menu(choices) => RowControl::Menu(options(choices)),
         PreferenceControl::Switch => {
             RowControl::Switch(value.as_ref().and_then(serde_json::Value::as_bool))
@@ -384,13 +437,16 @@ fn terminal_control(row: &PreferenceRow, current: &TerminalPreferences) -> RowCo
             placeholder: placeholder.to_owned(),
             code: false,
         }),
-    }
+    };
+    let modified = current.reset(row.key).is_some();
+    (row.title, row.description, modified, control)
 }
 
 /// What a client preference that could not be kept is called in the page's
 /// notice.
 const THEME_SUBJECT: &str = "Theme";
 const TERMINAL_SUBJECT: &str = "Terminal preference";
+const WINDOW_LAYOUT_SUBJECT: &str = "Window & Layout preference";
 
 /// Where a row's value applies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -742,6 +798,12 @@ impl SettingsModel {
         self.kept(TERMINAL_SUBJECT, result);
     }
 
+    /// How keeping the last preference about the title bar or the git
+    /// panel went, as [`Self::theme_saved`].
+    pub fn window_layout_saved(&mut self, result: Result<(), String>) {
+        self.kept(WINDOW_LAYOUT_SUBJECT, result);
+    }
+
     fn kept(&mut self, what: &str, result: Result<(), String>) {
         self.theme_notice = result
             .err()
@@ -962,7 +1024,7 @@ impl SettingsModel {
         current: &ClientPreferences,
     ) -> Option<Row> {
         if let Some(preference) = ClientPreference::at(key) {
-            if !current.terminal.applies(key) {
+            if !preference.applies(current) {
                 return None;
             }
             return Some(preference.row(section, current));
@@ -1117,7 +1179,7 @@ impl SettingsModel {
         current: ClientPreferences,
     ) -> Option<SettingsChange> {
         if let Some(preference) = ClientPreference::at(key) {
-            return preference.choose(value, &current);
+            return preference.with(value.into(), &current);
         }
         // The provider's own pick is the model setting unset.
         let own_pick = self
@@ -1161,9 +1223,8 @@ impl SettingsModel {
         on: bool,
         current: &ClientPreferences,
     ) -> Option<SettingsChange> {
-        if ClientPreference::at(key).is_some() {
-            let changed = current.terminal.with(key, on.into());
-            return changed.map(SettingsChange::Terminal);
+        if let Some(preference) = ClientPreference::at(key) {
+            return preference.with(on.into(), current);
         }
         if self.can_change() && self.value_of(key).and_then(serde_json::Value::as_bool) == Some(on)
         {
@@ -1189,9 +1250,8 @@ impl SettingsModel {
             RowControl::Command(_) => return self.set_text(key, typed),
             _ => return None,
         };
-        if ClientPreference::at(key).is_some() {
-            let changed = current.terminal.with(key, value);
-            return changed.map(SettingsChange::Terminal);
+        if let Some(preference) = ClientPreference::at(key) {
+            return preference.with(value, current);
         }
         if self.can_change() && self.value_of(key) == Some(&value) {
             return None;
@@ -1491,6 +1551,8 @@ mod tests {
         match change {
             SettingsChange::Write { id, write } => (id, write),
             SettingsChange::Terminal(_) => panic!("a preference about terminals"),
+            SettingsChange::TitleBar(_) => panic!("a preference about the title bar"),
+            SettingsChange::GitPanel(_) => panic!("a preference about the git panel"),
             SettingsChange::Theme(theme) => panic!("a theme change: {theme:?}"),
             SettingsChange::CheckProviders => panic!("a check of the providers"),
         }
@@ -2479,6 +2541,65 @@ mod tests {
                 .rows
                 .iter()
                 .any(|row| row.key == "terminal.customLineHeight")
+        );
+    }
+
+    #[test]
+    fn window_and_layout_has_the_title_bar_and_the_git_panel() {
+        let model = SettingsModel::fixture(LogLevel::Info);
+        let rows = page(&model, SectionId::WindowLayout, "").rows;
+        let titles: Vec<(Option<&str>, &str)> = rows
+            .iter()
+            .map(|row| (row.group, row.title.as_str()))
+            .collect();
+        assert_eq!(
+            titles,
+            [
+                (Some("Title bar"), "Account button"),
+                (None, "Show worktree name"),
+                (None, "Show branch name"),
+                (Some("Git panel"), "Date format"),
+                (None, "Group by"),
+                (None, "Sort by"),
+                (None, "View"),
+                (None, "Diff stats"),
+                (None, "Commit editor"),
+            ]
+        );
+        for row in &rows {
+            assert_eq!(row.scope, RowScope::ClientPreference);
+            assert!(!row.modified && row.enabled, "{}", row.key);
+        }
+        assert_eq!(selected(&rows[0]), ["avatar"]);
+        assert_eq!(selected(&rows[4]), ["status"]);
+    }
+
+    /// Each changes and resets its own group, whichever it is in.
+    #[test]
+    fn a_window_layout_preference_is_changed_and_reset() {
+        let mut model = SettingsModel::fixture(LogLevel::Info);
+        let current = ClientPreferences::default();
+        let changed = model.set_switch("titleBar.showBranchName", false, &current);
+        let Some(SettingsChange::TitleBar(title_bar)) = changed else {
+            panic!("about the title bar: {changed:?}");
+        };
+        assert!(!title_bar.show_branch_name && title_bar.show_worktree_name);
+        let changed = model.choose("gitPanel.view", "tree", current.clone());
+        let Some(SettingsChange::GitPanel(git_panel)) = changed else {
+            panic!("about the git panel: {changed:?}");
+        };
+        assert_eq!(git_panel.value("gitPanel.view"), Some("tree".into()));
+        assert_eq!(model.choose("gitPanel.view", "list", current), None);
+        let current = ClientPreferences {
+            title_bar,
+            git_panel,
+            ..ClientPreferences::default()
+        };
+        let row = model.row("gitPanel.view", None, &current).unwrap();
+        assert!(row.modified);
+        assert_eq!(
+            model.reset("gitPanel.view", current),
+            Some(SettingsChange::GitPanel(GitPanelPreferences::default()))
         );
     }
 
