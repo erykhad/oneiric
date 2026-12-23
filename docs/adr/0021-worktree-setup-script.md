@@ -21,7 +21,7 @@ turn installing dependencies, or fails on their absence.
   `CreateThreadInWorktree`, and `WorktreeRequested` records it), so the
   steps to come are known at once, and again when the user retries (the
   failure may have been the script's own).
-  A per-project script waits for project settings (ADR 0006's layers);
+  A project can have its own (ADR 0028);
   board 1's per-thread "run it" checkbox waits for the new-thread screen
   that has it.
 - **It runs inside `Effect::CreateWorktree`**, which carries the script.
