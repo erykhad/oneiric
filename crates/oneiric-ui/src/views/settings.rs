@@ -466,6 +466,7 @@ impl SettingsView {
             prompt: Some(CHOOSE_PROGRAM.into()),
         });
         let key = key.to_owned();
+        let scope = self.model.read(cx).scope();
         cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(paths))) = picked.await else {
                 return;
@@ -476,8 +477,13 @@ impl SettingsView {
             else {
                 return;
             };
-            // The window may be gone by the time the dialog closes.
-            let _ = this.update(cx, |this, cx| this.choose(&key, &path, cx));
+            // The window may be gone by the time the dialog closes, or show
+            // the settings for another project, which this is not for.
+            let _ = this.update(cx, |this, cx| {
+                if this.model.read(cx).scope() == scope {
+                    this.choose(&key, &path, cx);
+                }
+            });
         })
         .detach();
     }
