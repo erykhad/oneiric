@@ -328,6 +328,11 @@ pub fn fixture_open(thread: ThreadId, now: u64) -> PullRequestPanel {
     panel
 }
 
+/// What was read of #31 in [`fixture_open`], as the daemon sends it.
+pub fn fixture_view(thread: ThreadId, now: u64) -> Option<WirePullRequestView> {
+    fixture_open(thread, now).view.map(|(_, view)| view)
+}
+
 /// The fixture panel with `change` made to what was read of #31.
 pub(super) fn fixture_with(
     thread: ThreadId,

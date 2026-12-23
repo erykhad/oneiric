@@ -1,4 +1,4 @@
-# 0032: The daemon says what there is to tell; each client notifies through its own system
+# 0033: The daemon says what there is to tell; each client notifies through its own system
 
 Status: accepted (2026-12-23)
 

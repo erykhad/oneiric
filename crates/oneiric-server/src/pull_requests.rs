@@ -50,7 +50,8 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use crate::github::{
-    GithubFeed, GithubServices, ThreadBranches, checks, pr_state, review, thread_branches,
+    GithubFeed, GithubServices, ThreadBranches, checks, folder_dir, origin_on_github, pr_state,
+    review, thread_branches,
 };
 
 /// How many times in a row the open pull request is read again sooner
@@ -64,6 +65,9 @@ const RECHECK_SHARE: u32 = 12;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Open {
     number: Option<u64>,
+    /// It is one of the repository `origin` points at, not of the one the
+    /// thread's branches are pushed to.
+    of_origin: bool,
     changes: bool,
     /// Counts what it was asked to open: one closed and opened again before
     /// the follower looks is still sent again.
@@ -71,18 +75,26 @@ pub(crate) struct Open {
 }
 
 impl Open {
-    pub(crate) fn new(number: Option<u64>, changes: bool) -> Self {
+    pub(crate) fn new(number: Option<u64>, of_origin: bool, changes: bool) -> Self {
         Self {
             number,
+            of_origin,
             changes,
             opening: 0,
         }
+    }
+
+    /// Whether `other` has the same pull request open.
+    fn is_same(&self, other: &Self) -> bool {
+        (self.number, self.of_origin) == (other.number, other.of_origin)
     }
 }
 
 /// What a follower read, and which of its rounds of reads began it.
 pub(crate) struct Read {
     round: u64,
+    /// What was open as it was read.
+    open: Open,
     pub(crate) message: ServerMessage,
 }
 
@@ -112,7 +124,7 @@ impl Following {
     /// the list is not read again for it.
     pub(crate) fn open(&self, open: Open) {
         self.open.send_if_modified(|now| {
-            let opening = now.opening + u64::from(now.number != open.number);
+            let opening = now.opening + u64::from(!now.is_same(&open));
             let next = Open { opening, ..open };
             let changed = *now != next;
             *now = next;
@@ -150,7 +162,10 @@ impl Following {
             }
             | ServerMessage::PullRequestChanges {
                 thread_id, number, ..
-            } => *thread_id == thread && Some(*number) == self.open.borrow().number,
+            } => {
+                let open = self.open.borrow();
+                *thread_id == thread && Some(*number) == open.number && read.open.is_same(&open)
+            }
             _ => false,
         }
     }
@@ -246,7 +261,15 @@ async fn run(
                 thread_id: wire_thread,
                 list: list.clone(),
             };
-            if out.send(Read { round, message }).is_err() {
+            let open = last;
+            if out
+                .send(Read {
+                    round,
+                    open,
+                    message,
+                })
+                .is_err()
+            {
                 return;
             }
         }
@@ -256,11 +279,13 @@ async fn run(
             && (read_view || open.opening != last.opening)
         {
             let mut now = match view.take() {
-                Some(was) if was.number == number => was,
+                Some(was) if was.number == number && was.of_origin == open.of_origin => was,
                 _ => {
                     rechecks = Rechecks::default();
                     Shown {
                         number,
+                        of_origin: open.of_origin,
+                        repo: None,
                         view: WirePullRequestView {
                             pull_request: None,
                             read_at_ms: None,
@@ -270,17 +295,31 @@ async fn run(
                     }
                 }
             };
-            let shown = &mut now.view;
-            match &branches {
-                None => {
-                    shown.pull_request = None;
-                    shown.problem = Some(
+            // Which repository it is one of, or why that is not known.
+            let repo = if open.of_origin {
+                match origin_of(&engine, thread_id).await {
+                    Ok(Ok(repo)) => repo.ok_or_else(|| ORIGIN_NOT_ON_GITHUB.to_owned()),
+                    Ok(Err(reason)) => Err(reason),
+                    Err(()) => return,
+                }
+            } else {
+                branches
+                    .as_ref()
+                    .map(|branches| branches.repo.clone())
+                    .ok_or_else(|| {
                         list.problem
                             .clone()
-                            .unwrap_or_else(|| NOT_ON_GITHUB.to_owned()),
-                    );
+                            .unwrap_or_else(|| NOT_ON_GITHUB.to_owned())
+                    })
+            };
+            now.repo = repo.as_ref().ok().cloned();
+            let shown = &mut now.view;
+            match &repo {
+                Err(reason) => {
+                    shown.pull_request = None;
+                    shown.problem = Some(reason.clone());
                 }
-                Some(ThreadBranches { repo, .. }) => {
+                Ok(repo) => {
                     match oneiric_github::pull_request_overview(services.gh.as_ref(), repo, number)
                         .await
                     {
@@ -310,15 +349,23 @@ async fn run(
                 number,
                 view: Box::new(shown.clone()),
             };
-            if out.send(Read { round, message }).is_err() {
+            if out
+                .send(Read {
+                    round,
+                    open,
+                    message,
+                })
+                .is_err()
+            {
                 return;
             }
             view = Some(now);
         }
         if open.changes
-            && let Some(ThreadBranches { repo, .. }) = &branches
             && let Some(shown) = &view
+            && let Some(repo) = &shown.repo
             && open.number == Some(shown.number)
+            && open.of_origin == shown.of_origin
             && let Some(pull) = &shown.view.pull_request
         {
             let all = asked.all.swap(false, Ordering::SeqCst);
@@ -346,7 +393,14 @@ async fn run(
                     number: shown.number,
                     changes: Box::new(changes.clone()),
                 };
-                if out.send(Read { round, message }).is_err() {
+                if out
+                    .send(Read {
+                        round,
+                        open,
+                        message,
+                    })
+                    .is_err()
+                {
                     return;
                 }
             }
@@ -373,6 +427,9 @@ async fn run(
 /// The pull request a follower last read.
 struct Shown {
     number: u64,
+    of_origin: bool,
+    /// The repository it is one of, once known.
+    repo: Option<Repo>,
     view: WirePullRequestView,
     /// Its base branch's newest commit.
     base_oid: Option<String>,
@@ -423,6 +480,7 @@ async fn read_diffs(
 }
 
 const NOT_ON_GITHUB: &str = "This thread's branch is not on GitHub.";
+const ORIGIN_NOT_ON_GITHUB: &str = "This project's origin is not on GitHub.";
 
 /// Read the pull requests of `branches` into `list`; a failed read keeps
 /// what was there, with the reason.
@@ -506,7 +564,23 @@ async fn branches_of(
     Ok(read.await.unwrap_or_else(|err| Err(err.to_string())))
 }
 
-fn repository(repo: &Repo) -> WireGithubRepository {
+/// The GitHub repository the `origin` of `thread_id`'s folder points at,
+/// if it is on GitHub, or why git could not say; `Err` once the engine has
+/// stopped.
+async fn origin_of(
+    engine: &EngineHandle,
+    thread_id: ThreadId,
+) -> Result<Result<Option<Repo>, String>, ()> {
+    let folder = engine.working_folder(thread_id).await.map_err(|_| ())?;
+    let Some(dir) = folder.as_ref().and_then(folder_dir) else {
+        return Ok(Ok(None));
+    };
+    // Git blocks until it exits.
+    let read = tokio::task::spawn_blocking(move || origin_on_github(&dir));
+    Ok(read.await.unwrap_or_else(|err| Err(err.to_string())))
+}
+
+pub(crate) fn repository(repo: &Repo) -> WireGithubRepository {
     WireGithubRepository {
         owner: repo.owner.clone(),
         name: repo.name.clone(),
@@ -578,8 +652,8 @@ pub(crate) async fn always_replying(
 }
 
 /// Do what `act` says, and return the reply to `request_id`. Refused when
-/// the thread's branches are not pushed to the repository it names: its
-/// folder has moved to another since the client read the pull request,
+/// neither the thread's branches nor its `origin` is in the repository it
+/// names: its folder has moved to another since the client read the pull request,
 /// where the number is somebody else's.
 async fn act(feed: GithubFeed, engine: EngineHandle, request_id: u64, act: Act) -> ServerMessage {
     let Act {
@@ -642,15 +716,25 @@ impl Refused {
     }
 }
 
-/// The repository `thread_id`'s branches are pushed to, if it is `named`,
-/// the one the client saw.
+/// The repository `thread_id`'s branches are pushed to, or the one its
+/// `origin` points at, if it is `named`, the one the client saw.
 async fn named_repository(
     engine: &EngineHandle,
     thread_id: ThreadId,
     named: &WireGithubRepository,
 ) -> Result<Repo, Refused> {
-    match branches_of(engine, thread_id).await {
-        Ok(Ok(Some(branches))) if repository(&branches.repo) == *named => Ok(branches.repo),
+    let branches = branches_of(engine, thread_id).await;
+    if let Ok(Ok(Some(branches))) = &branches
+        && repository(&branches.repo) == *named
+    {
+        return Ok(branches.repo.clone());
+    }
+    if let Ok(Ok(Some(origin))) = origin_of(engine, thread_id).await
+        && repository(&origin) == *named
+    {
+        return Ok(origin);
+    }
+    match branches {
         Ok(Ok(Some(_))) => Err(Refused::Rejected(format!(
             "This thread's branch is no longer in {}/{}.",
             named.owner, named.name
@@ -934,7 +1018,7 @@ fn thread(thread: &ReviewThread) -> WireReviewThread {
     }
 }
 
-fn summary(pull: &PullSummary) -> WirePullRequestSummary {
+pub(crate) fn summary(pull: &PullSummary) -> WirePullRequestSummary {
     WirePullRequestSummary {
         number: pull.number,
         title: pull.title.clone(),

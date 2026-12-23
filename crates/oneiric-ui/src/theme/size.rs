@@ -110,9 +110,10 @@ pub fn tabular_figures() -> FontFeatures {
 /// `.small()`, …) where a primitive takes one.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ControlSize {
-    /// 22: chips, context tags.
+    /// 22: chips, context tags, icon buttons in the status bar and the
+    /// sidebar's footer (Zed's default button).
     Chip,
-    /// 24: icon buttons in pane headers, the sidebar and the status bar.
+    /// 24: icon buttons in pane headers and the sidebar.
     Small,
     /// 26: buttons, the title bar's buttons, the composer's controls.
     #[default]

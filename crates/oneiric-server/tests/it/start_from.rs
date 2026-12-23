@@ -421,14 +421,21 @@ async fn branches_are_listed_and_an_unknown_project_is_refused() {
     else {
         panic!("expected start points");
     };
-    assert!(points.contains(&WireStartPoint::Branch {
-        name: "main".into(),
-        local: true
-    }));
-    assert!(points.contains(&WireStartPoint::Branch {
-        name: "fix-csv".into(),
-        local: false
-    }));
+    // Each with the commit it is at.
+    let branch = |wanted: &str| {
+        points.iter().find_map(|point| match point {
+            WireStartPoint::Branch {
+                name,
+                local,
+                commit,
+            } if name == wanted => Some((*local, commit.clone().unwrap())),
+            _ => None,
+        })
+    };
+    let (local, commit) = branch("main").unwrap();
+    assert!(local);
+    assert!(!commit.author.is_empty() && commit.committed_at_ms > 0);
+    assert!(!branch("fix-csv").unwrap().0, "only origin has it");
 
     client
         .find_start_points(ProjectId::new(9), WireStartKind::Branch, "", ())

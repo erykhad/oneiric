@@ -1,6 +1,5 @@
 ---
 source: crates/oneiric-protocol/src/lib.rs
-assertion_line: 1551
 expression: json_schema()
 ---
 {
@@ -1178,6 +1177,14 @@ expression: json_schema()
         ],
         "type": "string"
       },
+      "WireOpenItemKind": {
+        "description": "A kind of open item.",
+        "enum": [
+          "pull_request",
+          "issue"
+        ],
+        "type": "string"
+      },
       "WireOpenTerminal": {
         "description": "What to open a terminal for.",
         "oneOf": [
@@ -1952,7 +1959,7 @@ expression: json_schema()
         "type": "object"
       },
       {
-        "description": "Follow thread `thread_id`'s Pull requests panel: the pull requests\nopened from the branches it works on (`pull_requests`), and, with\n`number`, that pull request in full (`pull_request`). Read\nthrough the user's `gh` at once, then every minute while followed,\nand at once on `refresh_pull_requests`. One thread at a time:\nanother replaces it, and a new `number` (or none) with the same\nthread changes only the pull request followed; `null` stops. With\n`changes`, that pull request's diffs come too\n(`pull_request_changes`): at once, when its commits change, and on\n`refresh_pull_requests`.",
+        "description": "Follow thread `thread_id`'s Pull requests panel: the pull requests\nopened from the branches it works on (`pull_requests`), and, with\n`number`, that pull request in full (`pull_request`). Read\nthrough the user's `gh` at once, then every minute while followed,\nand at once on `refresh_pull_requests`. One thread at a time:\nanother replaces it, and a new `number` (or none) with the same\nthread changes only the pull request followed; `null` stops. With\n`changes`, that pull request's diffs come too\n(`pull_request_changes`): at once, when its commits change, and on\n`refresh_pull_requests`. `number` is one of the repository the\nthread's branches are pushed to or, with `of_origin`, of the one\nits project's `origin` points at, whose open pull requests\n`open_items` lists: they differ when it works on a fork.",
         "properties": {
           "changes": {
             "type": "boolean"
@@ -1964,6 +1971,9 @@ expression: json_schema()
               "integer",
               "null"
             ]
+          },
+          "of_origin": {
+            "type": "boolean"
           },
           "thread_id": {
             "anyOf": [
@@ -1982,6 +1992,50 @@ expression: json_schema()
         },
         "required": [
           "type"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "Follow the open pull requests and issues of project `project_id`'s\nrepository on GitHub (`open_items`): the newest few of each, read\nthrough the user's `gh` at once, then every minute while followed,\nand at once on `refresh_pull_requests`. One project at a time:\nanother replaces it, and `null` stops. One this connection followed\nbefore goes on with what was read of it, at most a hundred of each.",
+        "properties": {
+          "project_id": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/ProjectId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "type": {
+            "const": "watch_open_items",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "Read the next page of `kind` of the open items this client follows,\nwhich must be `project_id`'s (else nothing happens). They come as\n`open_items`, first with `loading: true`; nothing else replies.",
+        "properties": {
+          "kind": {
+            "$ref": "#/$defs/WireOpenItemKind"
+          },
+          "project_id": {
+            "$ref": "#/$defs/ProjectId"
+          },
+          "type": {
+            "const": "read_more_open_items",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "project_id",
+          "kind"
         ],
         "type": "object"
       },
@@ -2023,7 +2077,7 @@ expression: json_schema()
         "type": "object"
       },
       {
-        "description": "Do `action` to pull request `number` of `repository`, the one\nthread `thread_id`'s branches are pushed to, through the user's own\n`gh`.\nDone on GitHub at once and not logged (ADR 0023). The reply is\n`accepted` once GitHub has done it, `rejected` (a blank comment, a\nthread whose branches are not on GitHub, or by now go to another\nrepository) or `failed` (GitHub\nrefused, or `gh` could not ask it, in its own words); the pull\nrequests are read again either way. It goes on if the client goes\naway: one that lost its connection reads the pull request to see\nwhat became of it.",
+        "description": "Do `action` to pull request `number` of `repository`, the one\nthread `thread_id`'s branches are pushed to or its `origin` points\nat, through the user's own `gh`.\nDone on GitHub at once and not logged (ADR 0023). The reply is\n`accepted` once GitHub has done it, `rejected` (a blank comment, a\nthread whose branches are not on GitHub, or by now go to another\nrepository) or `failed` (GitHub\nrefused, or `gh` could not ask it, in its own words); the pull\nrequests are read again either way. It goes on if the client goes\naway: one that lost its connection reads the pull request to see\nwhat became of it.",
         "properties": {
           "action": {
             "$ref": "#/$defs/WirePullRequestAction"
@@ -3929,6 +3983,31 @@ expression: json_schema()
           }
         ]
       },
+      "WireBranchCommit": {
+        "description": "The commit a branch is at, for people telling branches apart.",
+        "properties": {
+          "author": {
+            "description": "Its author's name.",
+            "type": "string"
+          },
+          "committed_at_ms": {
+            "description": "When it was committed, in milliseconds since the Unix epoch.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "subject": {
+            "description": "Its message's first line.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "author",
+          "committed_at_ms",
+          "subject"
+        ],
+        "type": "object"
+      },
       "WireBranchCommits": {
         "description": "The commits a thread's `HEAD` reaches, newest first, at most 500 in\nall (ADR 0019).",
         "properties": {
@@ -5793,6 +5872,31 @@ expression: json_schema()
         ],
         "type": "object"
       },
+      "WireMoreItems": {
+        "description": "What there is of a kind besides what is listed.",
+        "properties": {
+          "loading": {
+            "description": "The next page is being read.",
+            "type": "boolean"
+          },
+          "more": {
+            "description": "There are more than those listed: `read_more_open_items` reads the\nnext page.",
+            "type": "boolean"
+          },
+          "total": {
+            "description": "How many are open in all, those listed included.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "total",
+          "more",
+          "loading"
+        ],
+        "type": "object"
+      },
       "WireNewThread": {
         "description": "A thread an agent asks to create.",
         "properties": {
@@ -5887,6 +5991,88 @@ expression: json_schema()
             "type": "object"
           }
         ]
+      },
+      "WireOpenIssue": {
+        "description": "An open issue, as a list row shows it.",
+        "properties": {
+          "number": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "title": {
+            "type": "string"
+          },
+          "url": {
+            "description": "Its page on GitHub.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "number",
+          "title",
+          "url"
+        ],
+        "type": "object"
+      },
+      "WireOpenItems": {
+        "description": "A project's open pull requests and issues, as far as they were read.",
+        "properties": {
+          "issues": {
+            "description": "Newest first.",
+            "items": {
+              "$ref": "#/$defs/WireOpenIssue"
+            },
+            "type": "array"
+          },
+          "more_issues": {
+            "$ref": "#/$defs/WireMoreItems"
+          },
+          "more_pull_requests": {
+            "$ref": "#/$defs/WireMoreItems"
+          },
+          "problem": {
+            "description": "The last read failed, and why, for people; what is listed is as\nread at `read_at_ms`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "pull_requests": {
+            "description": "Newest first.",
+            "items": {
+              "$ref": "#/$defs/WirePullRequestSummary"
+            },
+            "type": "array"
+          },
+          "read_at_ms": {
+            "description": "When they were last read, in milliseconds since the Unix epoch;\n`null` before they have been.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "repository": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WireGithubRepository"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The GitHub repository the project's `origin` points at; left out\nwhen there is none (no git, no `origin`, another host), and then\nthere is nothing to list."
+          }
+        },
+        "required": [
+          "pull_requests",
+          "more_pull_requests",
+          "issues",
+          "more_issues"
+        ],
+        "type": "object"
       },
       "WirePermissionMode": {
         "description": "A permission mode a thread keeps as its own: the one the user picked,\nthe one an accepted plan leaves plan mode in (`default` or\n`accept_edits`), or accepting edits from \"always allow\".",
@@ -7317,6 +7503,17 @@ expression: json_schema()
           {
             "description": "A branch to check out or to branch from: local, or only\n`origin`'s.",
             "properties": {
+              "commit": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/WireBranchCommit"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The commit it is at, as last fetched for one only `origin` has;\nleft out when git did not say."
+              },
               "kind": {
                 "const": "branch",
                 "type": "string"
@@ -9506,6 +9703,27 @@ expression: json_schema()
           "thread_id",
           "number",
           "changes"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "The open items of the project a client follows with\n`watch_open_items`, as far as they were read: they replace what it\nhad. Observed, not logged, so it carries no `seq`.",
+        "properties": {
+          "items": {
+            "$ref": "#/$defs/WireOpenItems"
+          },
+          "project_id": {
+            "$ref": "#/$defs/ProjectId"
+          },
+          "type": {
+            "const": "open_items",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "project_id",
+          "items"
         ],
         "type": "object"
       },

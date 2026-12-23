@@ -1,4 +1,4 @@
-//! The system's own notifications about threads (ADR 0032): toasts on
+//! The system's own notifications about threads (ADR 0033): toasts on
 //! Windows (`toasts`), and through GPUI the Notification Center on macOS.
 //! Which ones, and what they say, is
 //! `oneiric_ui::view_model::notifications`'s to decide.

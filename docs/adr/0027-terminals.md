@@ -193,5 +193,5 @@ draws anything.
 - A client that falls behind gets the screens again rather than what it
   missed.
 - A terminal has one size, the last client's to say.
-- Next: searching a terminal, and notifications (ADR 0032) when one rings
+- Next: searching a terminal, and notifications (ADR 0033) when one rings
   the bell.

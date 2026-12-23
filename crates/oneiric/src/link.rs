@@ -1,6 +1,6 @@
 //! Links to a thread, which start the app or reach the one that runs:
 //! `oneiric://127.0.0.1:7878/thread/42`. A Windows notification opens one
-//! when it is clicked (ADR 0032).
+//! when it is clicked (ADR 0033).
 //!
 //! Anything on the machine can open such a link, a web page included. So
 //! all it can do is show a thread, and not one in the archive. The daemon it

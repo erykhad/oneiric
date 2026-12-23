@@ -1,5 +1,5 @@
 //! When this app tells the user about a thread with one of the system's own
-//! notifications, and what it says (ADR 0032).
+//! notifications, and what it says (ADR 0033).
 //!
 //! The daemon says what there is to tell, on each thread's row: the
 //! requests its agent waits on (`approvals`), and a turn that ended by

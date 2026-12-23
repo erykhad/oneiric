@@ -2,7 +2,7 @@
 //! the daemon's settings, which only the daemon reads and writes (ADR 0006:
 //! appearance belongs to the client): the theme, how terminals look and
 //! behave (ADR 0027), what the title bar and the git panel show, and which
-//! notifications it posts (ADR 0032).
+//! notifications it posts (ADR 0033).
 //!
 //! They live in [`FILE_NAME`] in the app's local config directory
 //! (`oneiric_install::default_local_config_dir`: `%LOCALAPPDATA%\oneiric`

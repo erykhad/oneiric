@@ -19,7 +19,8 @@ use crate::start::{IssueText, OpenPull};
 /// It answers `--version`, `auth status --json hosts` (signed in as its
 /// login, or with no account), `api graphql` (each branch's pull request
 /// from those it was given, in GitHub's own JSON, read from the query's
-/// variables as GitHub would), a pull request's files, and `issue list`,
+/// variables as GitHub would; pages of the open issues and pull requests
+/// it was given), a pull request's files, and `issue list`,
 /// `issue view` and `pr list` for the open issues and pull requests it was
 /// given (a search matches a title holding it, in any case). Every other
 /// `pr` call, and every mutation, it keeps, doing nothing.
@@ -62,6 +63,19 @@ struct State {
     open_pulls: HashMap<String, Vec<OpenPull>>,
     /// Every `issue` and `pr list` call's arguments, in order.
     lists: Vec<Vec<String>>,
+    /// Each page of open issues or pull requests it was asked for.
+    pages: Vec<AskedPage>,
+}
+
+/// A page of open issues or pull requests a [`FakeGh`] was asked for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AskedPage {
+    /// `issues` or `pulls`.
+    pub kind: &'static str,
+    pub first: usize,
+    /// The number of the last one of the page before; `None` for the
+    /// first page.
+    pub after: Option<u64>,
 }
 
 impl Default for FakeGh {
@@ -92,6 +106,7 @@ impl FakeGh {
                 issues: HashMap::new(),
                 open_pulls: HashMap::new(),
                 lists: Vec::new(),
+                pages: Vec::new(),
             })),
         }
     }
@@ -203,6 +218,13 @@ impl FakeGh {
             .insert(0, issue);
     }
 
+    /// Issue `number` of `owner/name` is open no more.
+    pub fn close_issue(&self, owner: &str, name: &str, number: u64) {
+        if let Some(issues) = self.lock().issues.get_mut(&format!("{owner}/{name}")) {
+            issues.retain(|issue| issue.number != number);
+        }
+    }
+
     /// `owner/name` has the open pull request `pull` from now on, newest
     /// of those it has.
     pub fn add_open_pull(&self, owner: &str, name: &str, pull: OpenPull) {
@@ -216,6 +238,12 @@ impl FakeGh {
     /// Every `issue` and `pr list` call it got, its arguments in order.
     pub fn lists(&self) -> Vec<Vec<String>> {
         self.lock().lists.clone()
+    }
+
+    /// Each page of open issues or pull requests it was asked for, in
+    /// order.
+    pub fn pages(&self) -> Vec<AskedPage> {
+        self.lock().pages.clone()
     }
 
     /// How many GraphQL queries it has answered or failed.
@@ -284,6 +312,10 @@ impl FakeGh {
                 let fields = fields(args);
                 if let (Some(owner), Some(name)) = (fields.get("o"), fields.get("n")) {
                     let (owner, name) = ((*owner).to_owned(), (*name).to_owned());
+                    if fields.contains_key("pullsFirst") || fields.contains_key("issuesFirst") {
+                        let answer = open_items(&mut state, &format!("{owner}/{name}"), &fields);
+                        return ran(&answer.to_string(), "", true);
+                    }
                     if let Some(branch) = fields.get("h0") {
                         state.panel_queries += 1;
                         state.panel_branches = (0..)
@@ -475,6 +507,81 @@ fn graphql(
         data.insert(format!("r{r}"), serde_json::json!(repo));
     }
     serde_json::json!({ "data": data })
+}
+
+/// GitHub's answer to a query for a page of `repo`'s open pull requests,
+/// issues or both. A page's cursor is the number of its last one.
+fn open_items(state: &mut State, repo: &str, fields: &HashMap<&str, &str>) -> serde_json::Value {
+    let pulls: Vec<(u64, serde_json::Value)> = state
+        .open_pulls
+        .get(repo)
+        .into_iter()
+        .flatten()
+        .map(|pull| {
+            let node = serde_json::json!({
+                "number": pull.number, "title": pull.title, "url": pull.url,
+                "state": "OPEN", "isDraft": false, "createdAt": opened_at(pull.number),
+                "author": { "login": "octocat" }, "reviewDecision": null,
+                "baseRefName": "main", "headRefName": pull.branch,
+                "isCrossRepository": pull.from_fork, "comments": { "totalCount": 0 },
+                "commits": { "nodes": [] }
+            });
+            (pull.number, node)
+        })
+        .collect();
+    let issues: Vec<(u64, serde_json::Value)> = state
+        .issues
+        .get(repo)
+        .into_iter()
+        .flatten()
+        .map(|issue| {
+            let node = serde_json::json!({
+                "number": issue.number, "title": issue.title, "url": issue.url,
+                "createdAt": opened_at(issue.number)
+            });
+            (issue.number, node)
+        })
+        .collect();
+    let mut repository = BTreeMap::new();
+    for (kind, all) in [("pulls", pulls), ("issues", issues)] {
+        let Some(first) = fields
+            .get(format!("{kind}First").as_str())
+            .and_then(|first| first.parse::<usize>().ok())
+        else {
+            continue;
+        };
+        let after = fields
+            .get(format!("{kind}After").as_str())
+            .and_then(|after| after.parse::<u64>().ok());
+        state.pages.push(AskedPage { kind, first, after });
+        let total = all.len();
+        let mut rest = all
+            .into_iter()
+            .filter(|(number, _)| after.is_none_or(|after| *number < after))
+            .peekable();
+        let page: Vec<_> = rest.by_ref().take(first).collect();
+        let end = page.last().map(|(number, _)| number.to_string());
+        repository.insert(
+            kind,
+            serde_json::json!({
+                "totalCount": total,
+                "pageInfo": { "hasNextPage": rest.peek().is_some(), "endCursor": end },
+                "nodes": page.into_iter().map(|(_, node)| node).collect::<Vec<_>>()
+            }),
+        );
+    }
+    serde_json::json!({ "data": { "repository": repository } })
+}
+
+/// When the fake's issue or pull request `number` was opened: a higher
+/// number later, as on GitHub.
+fn opened_at(number: u64) -> String {
+    format!(
+        "2026-12-{:02}T{:02}:{:02}:00Z",
+        1 + number / 1440 % 28,
+        number / 60 % 24,
+        number % 60
+    )
 }
 
 /// The query's variables, `-f` and `-F` alike, by name.

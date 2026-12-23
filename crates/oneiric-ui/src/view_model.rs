@@ -37,6 +37,7 @@ pub mod keymap;
 pub mod mode_choice;
 pub mod model_choice;
 pub mod notifications;
+pub mod open_items;
 pub mod preferences;
 pub mod pull_request;
 pub mod pull_request_panel;
