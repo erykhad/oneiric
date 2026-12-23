@@ -951,7 +951,10 @@ The settings window is a second OS window (`oneiric_ui::views::settings`),
 opened from the account menu or `Ctrl+,` (`Cmd+,` on macOS);
 opening it again brings it forward. It shows its title bar, a sidebar with search and the sections, and one row per
 setting: title, scope, a dot and Reset when the file sets it, description,
-key and control. It opens on Providers: a card per provider the daemon
+key and control. A setting with choices has them in a menu. The page is on
+base and the sidebar on mantle, as Zed's are. `log.level` is in
+`settings.json` only (`view_model::settings::FILE_ONLY`); what is wrong with
+it shows with the whole file's problems. Providers has a card per provider the daemon
 says it has (today Claude; ADR 0010), saying where it stands as the daemon checked it
 (`Ready · Claude Pro`, `Not found`, `Too old`, `No plan reported`), the
 version, where the program is and what to do, worded by

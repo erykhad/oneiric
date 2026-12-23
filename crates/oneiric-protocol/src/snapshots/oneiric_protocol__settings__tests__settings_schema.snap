@@ -21,13 +21,13 @@ expression: json_schema()
         },
         {
           "const": "plan",
-          "description": "Claude reads and plans without changing anything. oneiric cannot\nshow a plan to accept yet, so the thread stays in plan mode.",
+          "description": "Claude reads and plans without changing anything.",
           "title": "Plan",
           "type": "string"
         },
         {
           "const": "auto",
-          "description": "Claude decides which tool calls need your approval. Not every\naccount or model offers it; where it is not offered, the thread\ndoes not start, and says why.",
+          "description": "Claude decides which tool calls need your approval. A thread does\nnot start where the account or model does not offer it.",
           "title": "Auto",
           "type": "string"
         },
@@ -50,14 +50,14 @@ expression: json_schema()
       "properties": {
         "autoResume": {
           "default": true,
-          "description": "When your plan's usage limit stops a turn, Claude waits for the\nlimit to reset and goes on by itself. Off, the turn stops at the\nlimit and you send a message to go on. A thread can choose for\nitself.",
+          "description": "When your plan's usage limit stops a turn, Claude goes on by itself\nonce the limit resets. A thread can choose for itself.",
           "title": "Auto-resume after usage limit",
           "type": "boolean",
           "x-oneiric-scope": "user"
         },
         "model": {
           "default": null,
-          "description": "The model new threads start with, by the name claude gives it\n(opus, sonnet). Unset, claude picks its own default (your own Claude\nsettings may choose it). Applies with a thread's next message,\nunless the thread has a model of its own.",
+          "description": "The model threads use unless they have one of their own. Unset,\nclaude picks its own default.",
           "title": "Default model",
           "type": [
             "string",
@@ -68,7 +68,7 @@ expression: json_schema()
         },
         "path": {
           "default": null,
-          "description": "Where oneiricd finds claude: the absolute path of its native\nprogram. Unset, it looks on PATH, then in ~/.local/bin, where\nClaude's installer puts it.",
+          "description": "Where oneiricd finds claude. Unset, it looks on PATH, then in\n~/.local/bin.",
           "title": "Claude path",
           "type": [
             "string",
@@ -80,7 +80,7 @@ expression: json_schema()
         "permissionMode": {
           "$ref": "#/$defs/ClaudePermissionMode",
           "default": "default",
-          "description": "Which tool calls need your approval. Applies the next time a\nthread's claude starts (a new thread, or one resumed after it was\nidle), until threads keep a mode of their own.",
+          "description": "Which tool calls need your approval. Applies the next time a\nthread's claude starts.",
           "title": "Default permission mode",
           "x-oneiric-scope": "user"
         }
@@ -176,7 +176,7 @@ expression: json_schema()
       "properties": {
         "arguments": {
           "default": [],
-          "description": "What to start it with, separated by spaces: --login for a login\nshell.",
+          "description": "What to start it with, separated by spaces, such as --login.",
           "items": {
             "type": "string"
           },
@@ -192,7 +192,7 @@ expression: json_schema()
         },
         "detectVenv": {
           "default": true,
-          "description": "Activates the Python virtual environment in the working directory,\nif there is one: .venv, venv, .env or env.",
+          "description": "Activates a Python virtual environment in the working directory:\n.venv, venv, .env or env.",
           "title": "Detect virtual environment",
           "type": "boolean",
           "x-oneiric-scope": "user"
@@ -202,7 +202,7 @@ expression: json_schema()
             "type": "string"
           },
           "default": {},
-          "description": "Added to every terminal, run script and command Claude runs. Values\ncan use $ONEIRIC_WORKTREE, $ONEIRIC_ROOT and $ONEIRIC_PORT, which\noneiricd sets. Applies to what starts after it.",
+          "description": "Added to every terminal, script and command Claude runs. Values can\nuse the variables oneiricd sets itself.",
           "title": "Environment variables",
           "type": "object",
           "x-oneiric-control": "variables",
@@ -210,14 +210,14 @@ expression: json_schema()
         },
         "loadDotEnv": {
           "default": true,
-          "description": "Sets what the .env file in the project's folder does in each of its\nthreads' terminals and scripts, wherever they run. The file is only\nread.",
+          "description": "Sets what the .env file in the project's folder does in its threads'\nterminals and scripts.",
           "title": "Load .env from the project root",
           "type": "boolean",
           "x-oneiric-scope": "user"
         },
         "maxScrollHistoryLines": {
           "default": 10000,
-          "description": "Lines that scrolled away to keep in each terminal; 0 keeps none. New\nterminals follow it.",
+          "description": "Lines kept in each new terminal; 0 keeps none.",
           "format": "uint32",
           "maximum": 100000,
           "minimum": 0,
@@ -246,7 +246,7 @@ expression: json_schema()
         },
         "restore": {
           "default": true,
-          "description": "Reopens each thread's terminals with their scrollback. What was\nrunning does not start again, but for a terminal thread's own\ncommand.",
+          "description": "Reopens terminals with their scrollback. What was running does not\nstart again, except a terminal thread's own command.",
           "title": "Restore terminals after a restart",
           "type": "boolean",
           "x-oneiric-scope": "user"
@@ -262,7 +262,7 @@ expression: json_schema()
         "workingDirectory": {
           "$ref": "#/$defs/TerminalFolder",
           "default": "worktree",
-          "description": "Where new terminals open. In the thread's worktree, commands never\ntouch another thread's files.",
+          "description": "Where new terminals open.",
           "title": "Working directory",
           "x-oneiric-control": "menu",
           "x-oneiric-scope": "user"

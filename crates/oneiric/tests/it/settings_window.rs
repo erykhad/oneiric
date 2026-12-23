@@ -18,17 +18,26 @@ use oneiric::AppView;
 use oneiric::app::OPEN_SETTINGS_KEY;
 use oneiric::preferences::FILE_NAME;
 use oneiric::test_support::{Daemon, click, open_root, wait_for_app};
-use oneiric_protocol::settings::LogLevel;
 use oneiric_ui::elements::selector;
 use oneiric_ui::theme::{self, ActiveColors as _};
 use oneiric_ui::view_model::ThemeId;
 use oneiric_ui::view_model::settings::card::CardList;
-use oneiric_ui::view_model::settings::{ClientPreferences, SectionId, SettingsChange, THEME_KEY};
+use oneiric_ui::view_model::settings::{
+    ClientPreferences, RowControl, SectionId, SettingsChange, THEME_KEY,
+};
 use oneiric_ui::views::settings::{SettingsEvent, SettingsView};
 
-/// The level the settings window shows as selected, if any.
-fn shown_level(app: &AppView, cx: &gpui::App) -> Option<LogLevel> {
-    app.settings().read(cx).log_level()
+/// The setting these tests change: a switch, on by default.
+const GUARD: &str = "git.confirmDefaultBranchCommit";
+
+/// Whether the settings window shows [`GUARD`] on, once it has a value.
+fn shown_guard(app: &AppView, cx: &gpui::App) -> Option<bool> {
+    let settings = app.settings().read(cx);
+    let page = settings.page(SectionId::SourceControl, "", ClientPreferences::default());
+    match page.rows.iter().find(|row| row.key == GUARD)?.control {
+        RowControl::Switch(on) => on,
+        _ => None,
+    }
 }
 
 /// A selector built at run time, as `click` needs a `'static` one.
@@ -45,6 +54,11 @@ fn settings_window(cx: &mut VisualTestContext, app: &gpui::Entity<AppView>) -> V
     VisualTestContext::from_window(handle.into(), cx)
 }
 
+fn open_source_control(settings: &mut VisualTestContext) {
+    let section = selector::settings_section(SectionId::SourceControl.as_str());
+    click(settings, leak(section));
+}
+
 fn wait_for_file(daemon: &Daemon, text: &str) -> String {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
@@ -58,16 +72,16 @@ fn wait_for_file(daemon: &Daemon, text: &str) -> String {
 }
 
 #[gpui::test]
-fn choosing_a_level_writes_it_to_the_daemon(cx: &mut TestAppContext) {
+fn turning_a_switch_writes_it_to_the_daemon(cx: &mut TestAppContext) {
     let daemon = Daemon::start();
     std::fs::write(
         daemon.settings_file(),
-        "{\n  // mine\n  \"log\": { \"level\": \"warn\" }\n}\n",
+        "{\n  // mine\n  \"git\": { \"setupScript\": \"pnpm i\" }\n}\n",
     )
     .unwrap();
     let (app, cx) = open_root(cx, &daemon);
     wait_for_app(cx, &app, "the settings", |app, cx| {
-        shown_level(app, cx) == Some(LogLevel::Warn)
+        shown_guard(app, cx) == Some(true)
     });
 
     // From the account menu: open it, pick its first item.
@@ -75,17 +89,14 @@ fn choosing_a_level_writes_it_to_the_daemon(cx: &mut TestAppContext) {
     cx.run_until_parked();
     cx.simulate_keystrokes("down enter");
     let mut settings = settings_window(cx, &app);
-    // It opens on Providers.
-    click(&mut settings, leak(selector::settings_section("logging")));
-    click(
-        &mut settings,
-        leak(selector::settings_choice("log.level", "debug")),
-    );
+    // It opens on General.
+    open_source_control(&mut settings);
+    click(&mut settings, leak(selector::settings_switch(GUARD)));
 
-    let file = wait_for_file(&daemon, "\"debug\"");
+    let file = wait_for_file(&daemon, "\"confirmDefaultBranchCommit\": false");
     assert!(file.contains("// mine"), "{file}");
-    wait_for_app(cx, &app, "the new level", |app, cx| {
-        shown_level(app, cx) == Some(LogLevel::Debug)
+    wait_for_app(cx, &app, "the switch to turn", |app, cx| {
+        shown_guard(app, cx) == Some(false)
     });
 
     settings.simulate_keystrokes("escape");
@@ -122,30 +133,30 @@ fn reset_removes_the_setting_from_the_file(cx: &mut TestAppContext) {
     let daemon = Daemon::start();
     std::fs::write(
         daemon.settings_file(),
-        "{\n  // mine\n  \"log\": { \"level\": \"trace\" }\n}\n",
+        "{\n  // mine\n  \"git\": { \"confirmDefaultBranchCommit\": false }\n}\n",
     )
     .unwrap();
     let (app, cx) = open_root(cx, &daemon);
     wait_for_app(cx, &app, "the settings", |app, cx| {
-        shown_level(app, cx) == Some(LogLevel::Trace)
+        shown_guard(app, cx) == Some(false)
     });
 
     cx.simulate_keystrokes(OPEN_SETTINGS_KEY);
     let mut settings = settings_window(cx, &app);
-    click(&mut settings, leak(selector::settings_section("logging")));
-    click(&mut settings, leak(selector::settings_reset("log.level")));
+    open_source_control(&mut settings);
+    click(&mut settings, leak(selector::settings_reset(GUARD)));
 
-    wait_for_app(cx, &app, "the default level", |app, cx| {
-        shown_level(app, cx) == Some(LogLevel::Info)
+    wait_for_app(cx, &app, "the default", |app, cx| {
+        shown_guard(app, cx) == Some(true)
     });
     let file = std::fs::read_to_string(daemon.settings_file()).unwrap();
     assert!(file.contains("// mine"), "{file}");
-    assert!(!file.contains("level"), "{file}");
+    assert!(!file.contains("confirm"), "{file}");
     // Nothing is left to reset.
     settings.run_until_parked();
     assert!(
         settings
-            .debug_bounds(leak(selector::settings_reset("log.level")))
+            .debug_bounds(leak(selector::settings_reset(GUARD)))
             .is_none()
     );
 }
@@ -278,19 +289,23 @@ fn a_theme_chosen_just_before_closing_is_kept(cx: &mut TestAppContext) {
     }
 }
 
-/// The window opens on Providers, showing Claude's setup as the daemon
-/// checked it (the test daemon finds no claude), and Check again asks it
+/// The Providers page shows Claude's setup as the daemon checked it (the test daemon finds no claude), and Check again asks it
 /// to check again.
 #[gpui::test]
-fn the_window_opens_on_claudes_setup(cx: &mut TestAppContext) {
+fn the_providers_page_checks_claudes_setup(cx: &mut TestAppContext) {
     let daemon = Daemon::start();
     let (app, cx) = open_root(cx, &daemon);
     cx.simulate_keystrokes(OPEN_SETTINGS_KEY);
     let mut settings = settings_window(cx, &app);
+    let providers = SectionId::Providers;
+    click(
+        &mut settings,
+        leak(selector::settings_section(providers.as_str())),
+    );
     let headline = |app: &AppView, cx: &gpui::App| {
         app.settings()
             .read(cx)
-            .page(SectionId::default(), "", Default::default())
+            .page(providers, "", Default::default())
             .providers
             .and_then(|list| match list {
                 CardList::Cards(cards) => cards.first().map(|card| card.headline.clone()),
@@ -318,7 +333,7 @@ fn the_shell_is_chosen_under_the_terminals_headings(cx: &mut TestAppContext) {
     let daemon = Daemon::start();
     let (app, cx) = open_root(cx, &daemon);
     wait_for_app(cx, &app, "the settings", |app, cx| {
-        shown_level(app, cx).is_some()
+        shown_guard(app, cx).is_some()
     });
     cx.simulate_keystrokes(OPEN_SETTINGS_KEY);
     let mut settings = settings_window(cx, &app);
@@ -363,7 +378,7 @@ fn a_heading_far_down_another_page_is_scrolled_to(cx: &mut TestAppContext) {
     let daemon = Daemon::start();
     let (app, cx) = open_root(cx, &daemon);
     wait_for_app(cx, &app, "the settings", |app, cx| {
-        shown_level(app, cx).is_some()
+        shown_guard(app, cx).is_some()
     });
     cx.simulate_keystrokes(OPEN_SETTINGS_KEY);
     let mut settings = settings_window(cx, &app);

@@ -10,7 +10,7 @@
 //!             composer-in-project, draft-checkout, draft-worktree, draft-issues,
 //!             draft-bases, draft-no-git, thread-seeded,
 //!             composer-typed, composer-rejected, composer-not-sent,
-//!             settings, settings-modified, settings-overridden, settings-problems,
+//!             settings, settings-modified, settings-problems,
 //!             settings-disconnected, settings-search, settings-appearance,
 //!             settings-auto-resume, settings-auto-resume-off, auto-resume-menu,
 //!             settings-providers, settings-providers-path, settings-providers-newer,
@@ -78,7 +78,7 @@ use gpui::{
 };
 use gpui_component::Root;
 use oneiric_automation::driver;
-use oneiric_protocol::settings::{LogLevel, SettingOverride};
+use oneiric_protocol::settings::LogLevel;
 use oneiric_protocol::start::{WireIssueRef, WireStartKind, WireStartPoint};
 use oneiric_protocol::usage::WireUsageStatus;
 use oneiric_protocol::{
@@ -107,7 +107,7 @@ const COMPONENTS: &str = "workspace, workspace-empty, first-run, project-without
                           sidebar-archived, delete-project, delete-thread, command-palette, \
                           composer-in-project, composer-typed, \
                           composer-rejected, composer-not-sent, \
-                          settings, settings-modified, settings-overridden, settings-problems, \
+                          settings, settings-modified, settings-problems, \
                           settings-disconnected, settings-search, settings-appearance, \
                           settings-auto-resume, settings-auto-resume-off, auto-resume-menu, \
                           settings-source-control, settings-source-control-set, \
@@ -249,7 +249,7 @@ fn component(name: &str) -> Option<Component> {
         )),
         "settings-search" => Some(Component::Settings(
             Box::new(SettingsModel::fixture(LogLevel::Info)),
-            "level",
+            "script",
             None,
         )),
         "settings-auto-resume" | "settings-auto-resume-off" => {
@@ -296,12 +296,11 @@ fn component(name: &str) -> Option<Component> {
             "",
             Some(SectionId::Appearance),
         )),
-        "settings"
-        | "settings-modified"
-        | "settings-overridden"
-        | "settings-problems"
-        | "settings-disconnected" => settings_fixture(name)
-            .map(|model| Component::Settings(Box::new(model), "", Some(SectionId::Logging))),
+        "settings" | "settings-modified" | "settings-problems" | "settings-disconnected" => {
+            settings_fixture(name).map(|model| {
+                Component::Settings(Box::new(model), "", Some(SectionId::SourceControl))
+            })
+        }
         _ if name.starts_with("settings-providers") => providers_fixture(name)
             .map(|model| Component::Settings(Box::new(model), "", Some(SectionId::Providers))),
         "project-renaming" => Some(Component::Renaming(
@@ -369,16 +368,11 @@ impl Render for Preview {
 fn settings_fixture(component: &str) -> Option<SettingsModel> {
     match component {
         "settings" => Some(SettingsModel::fixture(LogLevel::Info)),
-        "settings-modified" => Some(SettingsModel::fixture(LogLevel::Debug)),
-        "settings-overridden" => Some(SettingsModel::fixture_with(
-            LogLevel::Warn,
-            |status| {
-                status.overridden_by = Some(SettingOverride {
-                    source: "RUST_LOG".into(),
-                    value: "debug".into(),
-                });
+        "settings-modified" => Some(SettingsModel::fixture_with_git(
+            oneiric_protocol::settings::GitSettings {
+                confirm_default_branch_commit: false,
+                ..Default::default()
             },
-            Vec::new(),
         )),
         "settings-problems" => {
             let problem = "`log.level`: unknown variant `loud`, expected one of `error`, \

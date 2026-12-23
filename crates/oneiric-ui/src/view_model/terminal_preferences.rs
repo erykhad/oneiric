@@ -186,9 +186,7 @@ pub struct PreferenceRow {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PreferenceControl {
-    /// A value of a few, each with its label, side by side.
-    Choice(&'static [(&'static str, &'static str)]),
-    /// The same in a menu, for labels too long to stand side by side.
+    /// A value of a few, each with its label, in a menu.
     Menu(&'static [(&'static str, &'static str)]),
     Switch,
     Number {
@@ -341,7 +339,7 @@ mod tests {
         for row in PREFERENCES {
             let value = defaults.value(row.key).unwrap();
             let offered = match row.control {
-                PreferenceControl::Choice(choices) | PreferenceControl::Menu(choices) => {
+                PreferenceControl::Menu(choices) => {
                     assert!(choices.iter().any(|(choice, _)| value == *choice));
                     choices.iter().map(|(choice, _)| (*choice).into()).collect()
                 }

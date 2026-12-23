@@ -574,6 +574,7 @@ impl SettingsView {
             .flex()
             .flex_col()
             .p_2()
+            .bg(colors.background)
             .border_r_1()
             .border_color(colors.border)
             .child(search)
@@ -898,10 +899,6 @@ impl SettingsView {
     /// or the theme cards under them, across the row.
     fn row(&self, row: Row, colors: &OneiricColors, cx: &mut Context<Self>) -> AnyElement {
         let (beside, below) = match &row.control {
-            RowControl::Choice(options) => (
-                Some(self.segmented(&row.key, options, row.enabled, colors, cx)),
-                None,
-            ),
             RowControl::Theme(options) => (None, Some(self.themes(&row.key, options, colors, cx))),
             RowControl::Path(value) => (
                 Some(self.path(&row.key, value, row.enabled, colors, cx)),
@@ -1398,60 +1395,6 @@ impl SettingsView {
             .tagged(Tag::new(selector, Role::Switch, title.to_owned()))
             .into_any_element()
     }
-
-    fn segmented(
-        &self,
-        key: &str,
-        options: &[ChoiceOption],
-        enabled: bool,
-        colors: &OneiricColors,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let items: Vec<AnyElement> = options
-            .iter()
-            .map(|option| {
-                let selector = selector::settings_choice(key, &option.value);
-                let (key, value) = (key.to_owned(), option.value.clone());
-                let text = if option.selected {
-                    colors.text
-                } else if enabled {
-                    colors.text_muted
-                } else {
-                    colors.text_disabled
-                };
-                div()
-                    .id(SharedString::from(selector.clone()))
-                    .h(ControlSize::Small.height())
-                    .px_2p5()
-                    .flex()
-                    .items_center()
-                    .rounded(Radius::Control.px())
-                    .typography(TextSize::Meta, cx)
-                    .text_color(text)
-                    .when(option.selected, |item| item.bg(colors.element_filled))
-                    .when(enabled && !option.selected, |item| {
-                        item.cursor_pointer()
-                            .hover(|style| {
-                                style.bg(colors.element_selected).text_color(colors.text)
-                            })
-                            .on_click(
-                                cx.listener(move |this, _, _, cx| this.choose(&key, &value, cx)),
-                            )
-                    })
-                    .child(option.label.clone())
-                    .tagged(Tag::new(selector, Role::RadioButton, option.label.clone()))
-                    .into_any_element()
-            })
-            .collect();
-        div()
-            .flex()
-            .gap(px(2.))
-            .p(px(2.))
-            .rounded(Radius::Block.px())
-            .bg(colors.window_background)
-            .children(items)
-            .into_any_element()
-    }
 }
 
 /// A row's text: its section (in search results), its title with where it
@@ -1830,7 +1773,9 @@ impl Render for SettingsView {
             .size_full()
             .flex()
             .flex_col()
-            .bg(colors.background)
+            // The page on base, the sidebar on mantle: Zed's editor and
+            // panel surfaces.
+            .bg(colors.surface_raised)
             .text_color(colors.text)
             .typography(TextSize::Ui, cx)
             .child(title_bar)

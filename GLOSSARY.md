@@ -273,7 +273,7 @@
   against the tested range, and the plan or platform the program reports.
   Checked when first watched, when the provider's settings change, and on
   Check again; one value per provider, not an event.
-- **Providers section**: the settings window's first section: a card per
+- **Providers section**: the settings window's section with a card per
   provider the daemon says it has, with its setup and Check again (or,
   without the daemon's list, why there is none), then that provider's
   settings (`providers.<id>.*`). Coding agents only: GitHub is a source

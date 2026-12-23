@@ -56,8 +56,7 @@ pub struct TerminalSettings {
         )
     )]
     pub program: Option<String>,
-    /// What to start it with, separated by spaces: --login for a login
-    /// shell.
+    /// What to start it with, separated by spaces, such as --login.
     #[schemars(
         title = "Arguments",
         extend(
@@ -66,47 +65,42 @@ pub struct TerminalSettings {
         )
     )]
     pub arguments: Vec<String>,
-    /// Where new terminals open. In the thread's worktree, commands never
-    /// touch another thread's files.
+    /// Where new terminals open.
     #[schemars(
         title = "Working directory",
         extend("x-oneiric-scope" = "user", "x-oneiric-control" = "menu")
     )]
     pub working_directory: TerminalFolder,
-    /// Activates the Python virtual environment in the working directory,
-    /// if there is one: .venv, venv, .env or env.
+    /// Activates a Python virtual environment in the working directory:
+    /// .venv, venv, .env or env.
     #[schemars(
         title = "Detect virtual environment",
         extend("x-oneiric-scope" = "user")
     )]
     pub detect_venv: bool,
-    /// Added to every terminal, run script and command Claude runs. Values
-    /// can use $ONEIRIC_WORKTREE, $ONEIRIC_ROOT and $ONEIRIC_PORT, which
-    /// oneiricd sets. Applies to what starts after it.
+    /// Added to every terminal, script and command Claude runs. Values can
+    /// use the variables oneiricd sets itself.
     #[schemars(
         title = "Environment variables",
         extend("x-oneiric-scope" = "machine", "x-oneiric-control" = "variables")
     )]
     pub env: BTreeMap<String, String>,
-    /// Sets what the .env file in the project's folder does in each of its
-    /// threads' terminals and scripts, wherever they run. The file is only
-    /// read.
+    /// Sets what the .env file in the project's folder does in its threads'
+    /// terminals and scripts.
     #[schemars(
         title = "Load .env from the project root",
         extend("x-oneiric-scope" = "user")
     )]
     pub load_dot_env: bool,
-    /// Lines that scrolled away to keep in each terminal; 0 keeps none. New
-    /// terminals follow it.
+    /// Lines kept in each new terminal; 0 keeps none.
     #[schemars(
         title = "Max scroll history lines",
         range(max = 100_000),
         extend("x-oneiric-scope" = "user", "x-oneiric-unit" = "lines")
     )]
     pub max_scroll_history_lines: u32,
-    /// Reopens each thread's terminals with their scrollback. What was
-    /// running does not start again, but for a terminal thread's own
-    /// command.
+    /// Reopens terminals with their scrollback. What was running does not
+    /// start again, except a terminal thread's own command.
     #[schemars(
         title = "Restore terminals after a restart",
         extend("x-oneiric-scope" = "user")
@@ -201,32 +195,26 @@ pub struct ProvidersSettings {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ClaudeSettings {
-    /// Where oneiricd finds claude: the absolute path of its native
-    /// program. Unset, it looks on PATH, then in ~/.local/bin, where
-    /// Claude's installer puts it.
+    /// Where oneiricd finds claude. Unset, it looks on PATH, then in
+    /// ~/.local/bin.
     #[schemars(
         title = "Claude path",
         extend("x-oneiric-scope" = "machine", "x-oneiric-control" = "program")
     )]
     pub path: Option<String>,
-    /// The model new threads start with, by the name claude gives it
-    /// (opus, sonnet). Unset, claude picks its own default (your own Claude
-    /// settings may choose it). Applies with a thread's next message,
-    /// unless the thread has a model of its own.
+    /// The model threads use unless they have one of their own. Unset,
+    /// claude picks its own default.
     #[schemars(
         title = "Default model",
         extend("x-oneiric-scope" = "user", "x-oneiric-control" = "model")
     )]
     pub model: Option<String>,
     /// Which tool calls need your approval. Applies the next time a
-    /// thread's claude starts (a new thread, or one resumed after it was
-    /// idle), until threads keep a mode of their own.
+    /// thread's claude starts.
     #[schemars(title = "Default permission mode", extend("x-oneiric-scope" = "user"))]
     pub permission_mode: ClaudePermissionMode,
-    /// When your plan's usage limit stops a turn, Claude waits for the
-    /// limit to reset and goes on by itself. Off, the turn stops at the
-    /// limit and you send a message to go on. A thread can choose for
-    /// itself.
+    /// When your plan's usage limit stops a turn, Claude goes on by itself
+    /// once the limit resets. A thread can choose for itself.
     #[schemars(
         title = "Auto-resume after usage limit",
         extend("x-oneiric-scope" = "user")
@@ -257,13 +245,11 @@ pub enum ClaudePermissionMode {
     /// File edits go ahead without asking; other commands still ask.
     #[schemars(title = "Accept edits")]
     AcceptEdits,
-    /// Claude reads and plans without changing anything. oneiric cannot
-    /// show a plan to accept yet, so the thread stays in plan mode.
+    /// Claude reads and plans without changing anything.
     #[schemars(title = "Plan")]
     Plan,
-    /// Claude decides which tool calls need your approval. Not every
-    /// account or model offers it; where it is not offered, the thread
-    /// does not start, and says why.
+    /// Claude decides which tool calls need your approval. A thread does
+    /// not start where the account or model does not offer it.
     #[schemars(title = "Auto")]
     Auto,
     /// Anything your own Claude settings do not already allow is denied,

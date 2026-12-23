@@ -92,22 +92,26 @@ pub struct SettingWrite {
 pub enum SectionId {
     /// The window opens on it.
     #[default]
+    General,
+    Appearance,
+    Keymap,
+    WindowLayout,
     Providers,
     SourceControl,
     Terminal,
-    Logging,
-    Appearance,
 }
 
 impl SectionId {
     /// As selectors and automation name it.
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::General => "general",
+            Self::Appearance => "appearance",
+            Self::Keymap => "keymap",
+            Self::WindowLayout => "window-layout",
             Self::Providers => "providers",
             Self::SourceControl => "source-control",
             Self::Terminal => "terminal",
-            Self::Logging => "logging",
-            Self::Appearance => "appearance",
         }
     }
 }
@@ -133,15 +137,46 @@ pub const PROVIDERS_SETUP: &str = "Setup";
 pub const VERSION_CONTROL: &str = "Version control";
 pub const SOURCE_CONTROL_PROVIDERS: &str = "Source control providers";
 
-/// Every section, in sidebar order: the daemon's settings, then this app's
-/// client preferences (as the design canvas orders them). Every setting and
-/// client preference belongs to exactly one.
+/// The settings the window leaves out: only `settings.json` sets them.
+/// What the daemon could not use for one shows with the problems about the
+/// whole file.
+pub const FILE_ONLY: &[&str] = &["log.level"];
+
+/// Every section, in the order Zed's settings have theirs. Every setting
+/// and client preference belongs to exactly one, but for [`FILE_ONLY`].
 pub const SECTIONS: &[SectionDef] = &[
+    SectionDef {
+        id: SectionId::General,
+        label: "General",
+        intro: "Oneiric itself.",
+        keys: &[],
+        groups: &[],
+    },
+    SectionDef {
+        id: SectionId::Appearance,
+        label: "Appearance",
+        intro: "How this app looks on this device.",
+        keys: &[THEME_KEY],
+        groups: &[("Colors", Some(THEME_KEY))],
+    },
+    SectionDef {
+        id: SectionId::Keymap,
+        label: "Keymap",
+        intro: "The keyboard shortcuts of this app on this device.",
+        keys: &[],
+        groups: &[],
+    },
+    SectionDef {
+        id: SectionId::WindowLayout,
+        label: "Window & Layout",
+        intro: "What this app’s window shows, and how.",
+        keys: &[],
+        groups: &[],
+    },
     SectionDef {
         id: SectionId::Providers,
         label: "Providers",
-        intro: "The coding agents oneiricd runs on this machine: each one’s own program, signed \
-                in on its own.",
+        intro: "The coding agents oneiricd runs on this machine.",
         keys: &[
             "providers.claude.path",
             "providers.claude.model",
@@ -168,8 +203,7 @@ pub const SECTIONS: &[SectionDef] = &[
     SectionDef {
         id: SectionId::Terminal,
         label: "Terminal",
-        intro: "The shells and scripts that run in your threads’ folders. How they run is \
-                oneiricd’s; how they look is this app’s, on this device.",
+        intro: "The shells and scripts that run in your threads’ folders.",
         keys: &[
             "terminal.shell",
             "terminal.program",
@@ -202,20 +236,6 @@ pub const SECTIONS: &[SectionDef] = &[
             ("Behavior settings", Some("terminal.alternateScroll")),
             ("Advanced settings", Some("terminal.maxScrollHistoryLines")),
         ],
-    },
-    SectionDef {
-        id: SectionId::Logging,
-        label: "Logging",
-        intro: "How much oneiricd records about what it does.",
-        keys: &["log.level"],
-        groups: &[("Daemon log", Some("log.level"))],
-    },
-    SectionDef {
-        id: SectionId::Appearance,
-        label: "Appearance",
-        intro: "How this app looks on this device. Kept with this app, not in oneiricd’s settings.json.",
-        keys: &[THEME_KEY],
-        groups: &[("Colors", Some(THEME_KEY))],
     },
 ];
 
@@ -341,7 +361,6 @@ fn terminal_control(row: &PreferenceRow, current: &TerminalPreferences) -> RowCo
             .collect()
     };
     match row.control {
-        PreferenceControl::Choice(choices) => RowControl::Choice(options(choices)),
         PreferenceControl::Menu(choices) => RowControl::Menu(options(choices)),
         PreferenceControl::Switch => {
             RowControl::Switch(value.as_ref().and_then(serde_json::Value::as_bool))
@@ -407,7 +426,7 @@ pub struct ThemeOption {
     pub selected: bool,
 }
 
-/// One option of a choice control.
+/// One option of a menu.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChoiceOption {
     /// The value, as the settings file spells it.
@@ -470,8 +489,6 @@ pub struct Row {
 /// A row's control with what it shows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RowControl {
-    /// One of a fixed few values, in the schema's order.
-    Choice(Vec<ChoiceOption>),
     /// One of the bundled themes, in [`ThemeId::ALL`] order, each shown in
     /// its own colours.
     Theme(Vec<ThemeOption>),
@@ -484,7 +501,7 @@ pub enum RowControl {
     /// Nothing to choose from yet: what the setting holds, or why there
     /// is no choice.
     Note(String),
-    /// One of a few, in a menu.
+    /// One of a few, in a menu, in the schema's order.
     Menu(Vec<ChoiceOption>),
     Number(NumberField),
     Text(TextField),
@@ -748,11 +765,6 @@ impl SettingsModel {
         self.status == ConnectionStatus::Connected && self.shown.is_some() && self.pending.is_none()
     }
 
-    /// The log level the daemon reported, once it has.
-    pub fn log_level(&self) -> Option<LogLevel> {
-        self.shown.as_ref().map(|shown| shown.settings.log.level)
-    }
-
     /// Why the last write did not go through.
     pub fn notice(&self) -> Option<&str> {
         self.notice.as_deref()
@@ -849,7 +861,11 @@ impl SettingsModel {
                         &self.status,
                     ));
                 }
-                SectionId::Terminal | SectionId::Logging | SectionId::Appearance => {}
+                SectionId::General
+                | SectionId::Appearance
+                | SectionId::Keymap
+                | SectionId::WindowLayout
+                | SectionId::Terminal => {}
             }
             return page;
         }
@@ -888,11 +904,16 @@ impl SettingsModel {
         let shows_preference = rows
             .iter()
             .any(|row| row.scope == RowScope::ClientPreference);
+        let left_out = FILE_ONLY
+            .iter()
+            .filter_map(|key| self.status_of(key))
+            .flat_map(|status| status.problems.iter());
         let file = self
             .shown
             .iter()
-            .filter(|_| shows_setting)
-            .flat_map(|shown| shown.problems.iter());
+            .flat_map(|shown| shown.problems.iter())
+            .chain(left_out)
+            .filter(|_| shows_setting);
         let settings = rows
             .iter()
             .filter_map(|row| self.status_of(&row.key))
@@ -992,19 +1013,12 @@ impl SettingsModel {
                             danger: choice.danger,
                         })
                     });
-                let options = def
-                    .choices
-                    .iter()
-                    .map(|choice| ChoiceOption {
-                        value: choice.value.clone(),
-                        label: choice.title.clone().unwrap_or_else(|| label(&choice.value)),
-                        selected: value == Some(choice.value.as_str()),
-                    })
-                    .collect();
-                match def.control {
-                    SettingControl::Menu => RowControl::Menu(options),
-                    _ => RowControl::Choice(options),
-                }
+                let options = def.choices.iter().map(|choice| ChoiceOption {
+                    value: choice.value.clone(),
+                    label: choice.title.clone().unwrap_or_else(|| label(&choice.value)),
+                    selected: value == Some(choice.value.as_str()),
+                });
+                RowControl::Menu(options.collect())
             }
         };
         let status = self.status_of(key);
@@ -1066,7 +1080,7 @@ impl SettingsModel {
                 selected: true,
             });
         }
-        RowControl::Choice(options)
+        RowControl::Menu(options)
     }
 
     /// The setup of the provider whose settings group (`providers.<id>.*`)
@@ -1414,7 +1428,7 @@ mod tests {
 
     fn options(row: &Row) -> Vec<ChoiceOption> {
         match row.control.clone() {
-            RowControl::Choice(options) => options,
+            RowControl::Menu(options) => options,
             _ => {
                 panic!("{} is no choice", row.key)
             }
@@ -1430,13 +1444,13 @@ mod tests {
         }
     }
 
-    /// The Logging section in the sidebar, with it selected and `query`
-    /// in the search box.
-    fn logging(model: &SettingsModel, query: &str) -> SectionItem {
+    /// The Source Control section in the sidebar, with it selected and
+    /// `query` in the search box.
+    fn source_control(model: &SettingsModel, query: &str) -> SectionItem {
         model
-            .sections((SectionId::Logging, None), &HashSet::new(), query)
+            .sections((SectionId::SourceControl, None), &HashSet::new(), query)
             .into_iter()
-            .find(|section| section.id == SectionId::Logging)
+            .find(|section| section.id == SectionId::SourceControl)
             .unwrap()
     }
 
@@ -1478,8 +1492,12 @@ mod tests {
             .collect()
     }
 
+    /// The log level's row, which no page lists: a setting with choices, for
+    /// how any row reads and writes.
     fn log_row(model: &SettingsModel) -> Row {
-        page(model, SectionId::Logging, "").rows[0].clone()
+        model
+            .row("log.level", None, &ClientPreferences::default())
+            .unwrap()
     }
 
     fn choose_level(
@@ -1506,6 +1524,7 @@ mod tests {
         let mut defined: Vec<String> = definitions()
             .into_iter()
             .map(|def| def.key)
+            .filter(|key| !FILE_ONLY.contains(&key.as_str()))
             .chain(ClientPreference::all().map(|preference| preference.key().to_owned()))
             .collect();
         defined.sort();
@@ -1538,20 +1557,27 @@ mod tests {
         page(model, SectionId::SourceControl, "").rows
     }
 
-    /// Every description in the Source Control section is short: one or
-    /// two sentences.
+    /// Every page's texts are short: one or two sentences.
     #[test]
-    fn the_source_control_sections_descriptions_are_short() {
-        let model = SettingsModel::fixture_with_git(GitSettings::default());
-        let page = page(&model, SectionId::SourceControl, "");
-        let texts = std::iter::once(page.intro.clone())
-            .chain(page.rows.iter().map(|row| row.description.clone()));
-        for text in texts {
+    fn what_a_page_says_is_short() {
+        let model = SettingsModel::fixture(LogLevel::Info);
+        let choices = model.definitions.iter().flat_map(|def| &def.choices);
+        let choices = choices.filter_map(|choice| choice.description.clone());
+        let rows = SECTIONS.iter().flat_map(|section| section.keys);
+        let rows = rows.filter_map(|key| {
+            let preference = ClientPreference::at(key);
+            let preference = preference.map(|p| p.row(None, &ClientPreferences::default()));
+            preference
+                .map(|row| row.description)
+                .or_else(|| Some(model.definition(key)?.description.clone()))
+        });
+        let intros = SECTIONS.iter().map(|section| section.intro.to_owned());
+        for text in intros.chain(rows).chain(choices) {
             let sentences = text.matches(". ").count() + 1;
             assert!(
-                sentences <= 2 && text.len() <= 140,
-                "too long ({sentences} sentences, {} chars): {text}",
-                text.len()
+                sentences <= 2 && text.chars().count() <= 140,
+                "too long ({sentences} sentences, {} characters): {text}",
+                text.chars().count()
             );
         }
     }
@@ -1748,21 +1774,53 @@ mod tests {
 
     #[test]
     fn a_problem_shows_on_its_section_and_page() {
+        let mut model = SettingsModel::fixture(LogLevel::Info);
+        let status = SettingStatus {
+            key: "git.setupScript".into(),
+            set_in_file: false,
+            problems: vec!["`git.setupScript`: 3".into()],
+            overridden_by: None,
+        };
+        let show = |model: &mut SettingsModel, status, problems| {
+            model.show(Settings::default(), "v1".into(), status, problems);
+        };
+        show(&mut model, vec![status], Vec::new());
+        assert!(source_control(&model, "").has_problem);
+        assert_eq!(
+            page(&model, SectionId::SourceControl, "").problems,
+            ["`git.setupScript`: 3"]
+        );
+        assert!(
+            page(&model, SectionId::Terminal, "").problems.is_empty(),
+            "another page's"
+        );
+        // One about the whole file shows on every page of settings, without
+        // a dot.
+        show(&mut model, Vec::new(), vec!["broken".into()]);
+        assert!(!source_control(&model, "").has_problem);
+        assert_eq!(
+            page(&model, SectionId::SourceControl, "").problems,
+            ["broken"]
+        );
+    }
+
+    /// A setting only the file sets is on no page and in no search; what is
+    /// wrong with it still shows, with the whole file's problems.
+    #[test]
+    fn a_setting_only_the_file_sets_shows_its_problem_alone() {
         let model = SettingsModel::fixture_with(
             LogLevel::Info,
             |status| status.problems.push("`log.level`: loud".into()),
             Vec::new(),
         );
-        assert!(logging(&model, "").has_problem);
+        let found = page(&model, SectionId::Terminal, "log.level");
+        assert_eq!(found.rows, []);
         assert_eq!(
-            page(&model, SectionId::Logging, "").problems,
+            page(&model, SectionId::Terminal, "").problems,
             ["`log.level`: loud"]
         );
-        // One about the whole file shows on every page of settings, without
-        // a dot.
-        let model = SettingsModel::fixture_with(LogLevel::Info, |_| {}, vec!["broken".into()]);
-        assert!(!logging(&model, "").has_problem);
-        assert_eq!(page(&model, SectionId::Logging, "").problems, ["broken"]);
+        let sections = model.sections((SectionId::General, None), &HashSet::new(), "");
+        assert!(sections.iter().all(|section| !section.has_problem));
     }
 
     #[test]
@@ -1793,19 +1851,19 @@ mod tests {
     #[test]
     fn a_search_matches_title_description_and_key_across_sections() {
         let model = SettingsModel::fixture(LogLevel::Info);
-        for query in ["level", "RUST_LOG", "log.lev", "  LOG LEVEL "] {
-            let page = page(&model, SectionId::Logging, query);
+        for query in ["setup scr", "worktreeinclude", "git.set", "  SETUP SCRIPT "] {
+            let page = page(&model, SectionId::Terminal, query);
             assert_eq!(page.title, "Search", "{query}");
             assert_eq!(page.rows.len(), 1, "{query}");
-            assert_eq!(page.rows[0].section, Some("Logging"), "{query}");
+            assert_eq!(page.rows[0].section, Some("Source Control"), "{query}");
         }
-        let page = page(&model, SectionId::Logging, " Nothing LIKE it ");
+        let page = page(&model, SectionId::Terminal, " Nothing LIKE it ");
         assert_eq!(page.rows, []);
         // Said back as typed.
         assert_eq!(page.intro, "Nothing matches “Nothing LIKE it”.");
         // While searching no section is selected.
-        assert!(!logging(&model, "level").selected);
-        assert!(logging(&model, " ").selected);
+        assert!(!source_control(&model, "script").selected);
+        assert!(source_control(&model, " ").selected);
     }
 
     #[test]
@@ -1885,7 +1943,7 @@ mod tests {
     #[test]
     fn a_search_finds_the_theme() {
         let model = SettingsModel::fixture(LogLevel::Info);
-        let page = page(&model, SectionId::Logging, "colours");
+        let page = page(&model, SectionId::Terminal, "colours");
         assert_eq!(page.rows.len(), 1);
         assert_eq!(page.rows[0].key, THEME_KEY);
         assert_eq!(page.rows[0].section, Some("Appearance"));
@@ -1902,12 +1960,12 @@ mod tests {
             notice(&model, SectionId::Appearance).as_deref(),
             Some("Theme not saved: access denied")
         );
-        assert_eq!(notice(&model, SectionId::Logging), None);
+        assert_eq!(notice(&model, SectionId::SourceControl), None);
         // A daemon write neither clears nor replaces it.
         let (id, _) = choose_level(&mut model, LogLevel::Debug).unwrap();
         model.write_outcome(id, CommandOutcome::Rejected("the file changed".into()));
         assert_eq!(
-            notice(&model, SectionId::Logging).as_deref(),
+            notice(&model, SectionId::SourceControl).as_deref(),
             Some("Setting rejected: the file changed")
         );
         assert_eq!(model.theme_notice(), Some("Theme not saved: access denied"));
@@ -1921,7 +1979,10 @@ mod tests {
     #[test]
     fn file_problems_stay_off_the_appearance_page() {
         let model = SettingsModel::fixture_with(LogLevel::Info, |_| {}, vec!["broken".into()]);
-        assert_eq!(page(&model, SectionId::Logging, "").problems, ["broken"]);
+        assert_eq!(
+            page(&model, SectionId::SourceControl, "").problems,
+            ["broken"]
+        );
         assert_eq!(
             page(&model, SectionId::Appearance, "").problems,
             Vec::<String>::new()
@@ -1933,9 +1994,13 @@ mod tests {
     #[test]
     fn every_section_id_has_one_section() {
         for id in [
-            SectionId::Providers,
-            SectionId::Logging,
+            SectionId::General,
             SectionId::Appearance,
+            SectionId::Keymap,
+            SectionId::WindowLayout,
+            SectionId::Providers,
+            SectionId::SourceControl,
+            SectionId::Terminal,
         ] {
             let count = SECTIONS.iter().filter(|section| section.id == id).count();
             assert_eq!(count, 1, "{id:?}");
@@ -1990,10 +2055,9 @@ mod tests {
     }
 
     #[test]
-    fn the_window_opens_on_the_providers() {
-        assert_eq!(SectionId::default(), SectionId::Providers);
+    fn the_providers_page_has_each_ones_setup() {
         let model = SettingsModel::fixture_with_provider(None, Some(claude(false, "Claude Pro")));
-        let page = page(&model, SectionId::default(), "");
+        let page = page(&model, SectionId::Providers, "");
         assert_eq!(page.title, "Providers");
         assert_eq!(headlines(&page), ["Ready · Claude Pro"]);
         assert_eq!(page.rows.len(), 4);
@@ -2151,7 +2215,7 @@ mod tests {
     #[test]
     fn provider_cards_are_on_the_providers_page_alone() {
         let model = SettingsModel::fixture_with_provider(None, Some(claude(false, "Claude Pro")));
-        assert_eq!(page(&model, SectionId::Logging, "").providers, None);
+        assert_eq!(page(&model, SectionId::Terminal, "").providers, None);
         let search = page(&model, SectionId::Providers, "claude.path");
         assert_eq!(search.providers, None);
         assert_eq!(search.rows.len(), 1);
@@ -2460,7 +2524,7 @@ mod tests {
         let searched = listed(&[], "size");
         assert_eq!((searched.expanded, searched.groups.len()), (true, 4));
         // Every section has some, each over a setting of its own if any.
-        for section in SECTIONS {
+        for section in SECTIONS.iter().filter(|section| !section.keys.is_empty()) {
             assert!(!section.groups.is_empty(), "{}", section.label);
             let mut over = section.groups.iter().filter_map(|(_, key)| *key);
             assert!(over.all(|key| section.keys.contains(&key)));
