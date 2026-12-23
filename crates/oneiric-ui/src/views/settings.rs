@@ -1796,6 +1796,7 @@ fn client_preferences(cx: &App) -> ClientPreferences {
         terminal: preferences(cx),
         title_bar: preferences(cx),
         git_panel: preferences(cx),
+        notifications: preferences(cx),
         keymap: crate::keymap::current(cx),
     }
 }

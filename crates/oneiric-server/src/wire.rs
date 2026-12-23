@@ -260,6 +260,7 @@ pub(crate) fn thread(thread: &Thread) -> WireThread {
             },
             ThreadStatus::NeedsApproval => WireThreadStatus::NeedsApproval,
         },
+        ended_turn: thread.ended_turn(),
         approvals: thread
             .turn
             .iter()
@@ -904,6 +905,7 @@ mod tests {
             turns: 0,
             turn: None,
             last_outcome: None,
+            ended: None,
             queue: Vec::new(),
             queued: 0,
             queue_paused: false,
@@ -924,6 +926,7 @@ mod tests {
             ServerMessage::ThreadUpserted {
                 seq: 9,
                 thread: Box::new(WireThread {
+                    ended_turn: None,
                     created_by: None,
                     context: None,
                     effort: None,
@@ -976,6 +979,7 @@ mod tests {
                 stopping: false,
             }),
             last_outcome: None,
+            ended: None,
             queue: Vec::new(),
             queued: 0,
             queue_paused: false,
@@ -1056,6 +1060,12 @@ mod tests {
             ..limited
         };
         assert_eq!(thread(&failed).status, WireThreadStatus::Failed);
+        assert_eq!(thread(&failed).ended_turn, None);
+        let told = Thread {
+            ended: Some(1),
+            ..failed
+        };
+        assert_eq!(thread(&told).ended_turn, Some(1));
         let row = thread(&asking);
         assert_eq!(row.status, WireThreadStatus::NeedsApproval);
         assert_eq!(

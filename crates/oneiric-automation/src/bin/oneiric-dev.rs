@@ -5,17 +5,29 @@
 //! the only difference is the hook that starts the MCP server once the
 //! window exists.
 //!
-//! Usage: `oneiric-dev [--daemon ws://127.0.0.1:7878/ws] [--automation-port 7879]`
+//! Usage: `oneiric-dev [--daemon ws://127.0.0.1:7878/ws] [--automation-port 7879]`,
+//! or `oneiric-dev --open <link>`, which Windows runs when a link to a thread
+//! is opened: it hands the link to the running app and ends.
 
 #[cfg(debug_assertions)]
 fn main() {
+    use oneiric::link;
     use oneiric_automation::mcp;
 
     // rmcp logs every MCP request at info.
     oneiric::logging::init("info,rmcp=warn");
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let [flag, link] = args.as_slice()
+        && flag == link::OPEN_FLAG
+    {
+        // A development build never starts for one.
+        if link::follow(link).is_none() {
+            return;
+        }
+    }
     let mut daemon = oneiric::DEFAULT_DAEMON.to_owned();
     let mut port = mcp::DEFAULT_PORT;
-    let mut args = std::env::args().skip(1);
+    let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         match (arg.as_str(), args.next()) {
             ("--daemon", Some(value)) => daemon = value,
@@ -32,7 +44,7 @@ fn main() {
         .join("shots");
 
     tracing::info!(daemon, "starting");
-    let result = oneiric::run(daemon, move |window, app, cx| {
+    let result = oneiric::run(oneiric::Start::on(daemon), move |window, app, cx| {
         let options = mcp::Options { port, shots_dir };
         let workspace = app.read(cx).workspace().downgrade();
         match mcp::start(options, window.window_handle(), workspace, cx) {

@@ -64,8 +64,12 @@ fn message(thread_id: ThreadId, text: &str) -> WireCommand {
     }
 }
 
-/// Wait (up to 10 s) for thread `id`'s row to say `status`.
-async fn until_status(client: &mut Client<()>, id: ThreadId, status: WireThreadStatus) {
+/// Wait (up to 10 s) for thread `id`'s row to say `status`, and return it.
+async fn until_status(
+    client: &mut Client<()>,
+    id: ThreadId,
+    status: WireThreadStatus,
+) -> WireThread {
     let wait = async {
         loop {
             if let Incoming::Message(ServerMessage::ThreadUpserted { thread, .. }) =
@@ -73,13 +77,13 @@ async fn until_status(client: &mut Client<()>, id: ThreadId, status: WireThreadS
                 && thread.thread_id == id
                 && thread.status == status
             {
-                return;
+                return *thread;
             }
         }
     };
     tokio::time::timeout(Duration::from_secs(10), wait)
         .await
-        .unwrap_or_else(|_| panic!("thread {id:?} never became {status:?}"));
+        .unwrap_or_else(|_| panic!("thread {id:?} never became {status:?}"))
 }
 
 /// The turns that ended in `events`: outcome and reply.
@@ -450,7 +454,9 @@ async fn a_stop_pauses_the_queue_until_the_user_sends_again() {
     assert_eq!(send(&mut client, stop).await, Reply::Accepted);
     let row = until_queue(&mut client, id, &["Reply with exactly the word: two"], true).await;
     let queued = row.queue[0].message_id;
-    until_status(&mut client, id, WireThreadStatus::Idle).await;
+    // The user stopped it: its end is nothing to tell them of.
+    let stopped = until_status(&mut client, id, WireThreadStatus::Idle).await;
+    assert_eq!(stopped.ended_turn, None);
     assert_eq!(turn_texts(&daemon.events()).len(), 1);
 
     let now = WireCommand::SendQueuedMessageNow {
@@ -459,7 +465,8 @@ async fn a_stop_pauses_the_queue_until_the_user_sends_again() {
     };
     assert_eq!(send(&mut client, now).await, Reply::Accepted);
     until_status(&mut client, id, WireThreadStatus::Running).await;
-    until_status(&mut client, id, WireThreadStatus::Idle).await;
+    let ended = until_status(&mut client, id, WireThreadStatus::Idle).await;
+    assert_eq!(ended.ended_turn, Some(2));
     assert_eq!(
         turn_ends(&daemon.events()),
         [

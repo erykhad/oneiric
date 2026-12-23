@@ -1576,6 +1576,14 @@ impl WorkspaceView {
         self.emit_submitted(submitted, cx);
     }
 
+    /// Show thread `id` where the user can see it: they clicked its
+    /// notification. Nothing happens if it is gone, or in the archive.
+    pub fn bring_up_thread(&mut self, id: ThreadId, window: &mut Window, cx: &mut Context<Self>) {
+        self.model.bring_up_thread(id);
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
     /// Start a new thread in `group`, with the composer focused.
     fn start_draft(&mut self, group: Group, window: &mut Window, cx: &mut Context<Self>) {
         self.model.start_draft(group);

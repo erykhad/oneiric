@@ -99,6 +99,7 @@ mod tasks;
 mod title_bar;
 mod unsent;
 
+pub(super) use self::approvals::one_line;
 pub use self::approvals::{ALLOW_ALL_EDITS_LABEL, ALWAYS_ALLOW_LABEL, AlwaysButton, ApprovalCard};
 pub use self::queue::{QUEUE_PLACEHOLDER, QueueEntry, QueueList};
 use self::settings::ThreadSettings;
@@ -1298,6 +1299,26 @@ impl WorkspaceModel {
     /// place as the selection, once: the view focuses it.
     pub fn take_opened(&mut self) -> Option<ThreadId> {
         self.opened.take()
+    }
+
+    /// The thread the user can see: the selected one, unless the right pane
+    /// covers it.
+    pub fn thread_on_screen(&self) -> Option<ThreadId> {
+        self.selected_thread()
+            .filter(|_| !self.right_panel_full_screen())
+    }
+
+    /// Show thread `id` where the user can see it: a right pane that covers
+    /// it goes back in its place. One in the archive, unlike in
+    /// [`Self::open_thread`], stays there and nothing happens: a link got
+    /// the user here, and anyone can make one, so it must change nothing.
+    pub fn bring_up_thread(&mut self, id: ThreadId) {
+        if self.thread(id).is_none() || self.in_archive(id) {
+            return;
+        }
+        self.right_panel_full_screen = false;
+        self.archived_open = false;
+        self.select_thread(id);
     }
 
     /// Show `thread` in the centre pane.
@@ -3065,6 +3086,7 @@ mod tests {
 
     fn thread(id: u64, project_id: Option<u64>, title: &str) -> WireThread {
         WireThread {
+            ended_turn: None,
             created_by: None,
             context: None,
             effort: None,
@@ -5873,6 +5895,36 @@ mod tests {
         assert_eq!(model.open_thread(ThreadId::new(1)), None);
         assert_eq!(model.selection(), Selection::Thread(ThreadId::new(1)));
         assert!(!model.archived_open());
+    }
+
+    #[test]
+    fn a_thread_brought_up_takes_the_place_of_what_covers_it() {
+        let mut model = WorkspaceModel::fixture_with_projects();
+        model.toggle_right_panel_full_screen();
+        model.toggle_archived();
+        model.bring_up_thread(ThreadId::new(2));
+        assert_eq!(model.thread_on_screen(), Some(ThreadId::new(2)));
+        assert!(!model.archived_open());
+    }
+
+    /// Anyone can make a link to a thread, so following one changes nothing
+    /// in the daemon.
+    #[test]
+    fn a_thread_in_the_archive_is_not_brought_up() {
+        let mut model = WorkspaceModel::default();
+        model.connected(false);
+        model.show_snapshot(
+            &[project(1, "oneiric"), archived_project(2, "old")],
+            &[
+                archived_thread(4, Some(1), "done"),
+                thread(3, Some(2), "in old"),
+            ],
+        );
+        let before = model.selection();
+        for id in [4, 3, 99] {
+            model.bring_up_thread(ThreadId::new(id));
+            assert_eq!(model.selection(), before);
+        }
     }
 
     /// While not connected, opening an archived thread sends nothing and

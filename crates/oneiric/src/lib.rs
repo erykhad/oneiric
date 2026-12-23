@@ -6,7 +6,11 @@
 //! - [`app`]: the root view, [`AppView`]: the workspace wired to a
 //!   connection.
 //! - [`keymap_file`]: the user's shortcuts on disk, `keymap.json`.
+//! - [`link`]: links to a thread, which a notification opens; `handover`
+//!   gives one to the app that already runs.
 //! - [`logging`]: where log records (ours and GPUI's) go.
+//! - [`notify`]: the system's notifications about threads, and the
+//!   identity the system shows them under.
 //! - [`preferences`]: what the app keeps on this device itself (the theme),
 //!   apart from the daemon's settings.
 //! - [`relaunch`]: starting the app again in the version an update made
@@ -25,11 +29,16 @@ use std::rc::Rc;
 use gpui::prelude::*;
 use gpui::{App, Bounds, Entity, TitlebarOptions, Window, WindowBounds, WindowOptions, px, size};
 use gpui_component::Root;
+use oneiric_protocol::ThreadId;
 
 pub mod app;
 pub mod connection;
+#[cfg(windows)]
+mod handover;
 pub mod keymap_file;
+pub mod link;
 pub mod logging;
+pub mod notify;
 mod pasted;
 pub mod preferences;
 pub mod relaunch;
@@ -54,18 +63,53 @@ pub enum RunError {
     Ui(#[from] oneiric_ui::theme::ThemeError),
 }
 
+/// How to start the app.
+pub struct Start {
+    /// The daemon's address.
+    daemon: String,
+    /// The thread to show once the daemon has sent it.
+    open: Option<ThreadId>,
+    /// The links it takes already.
+    #[cfg(windows)]
+    links: Option<handover::Links>,
+}
+
+impl Start {
+    /// On the daemon at the address `daemon`, at no thread.
+    pub fn on(daemon: String) -> Self {
+        Self {
+            daemon,
+            open: None,
+            #[cfg(windows)]
+            links: None,
+        }
+    }
+
+    /// The daemon's address.
+    pub fn daemon(&self) -> &str {
+        &self.daemon
+    }
+}
+
 /// Run the desktop app until its window closes: start the connection thread
-/// to `daemon`, read this app's preferences from the local config directory
+/// to the daemon `start` names, read this app's preferences from the local config directory
 /// (`oneiric_install::default_local_config_dir`: the per-user one when installed,
 /// `.dev` in a development build), open the window with an [`AppView`] at
 /// its root, and call `on_window_open` once with the window and that view.
 /// Fails if the connection thread cannot start or the UI cannot initialise
 /// (then no window opens).
 pub fn run(
-    daemon: String,
+    start: Start,
     on_window_open: impl FnOnce(&mut Window, Entity<AppView>, &mut App) + 'static,
 ) -> Result<(), RunError> {
-    let connection = connection::start(daemon)?;
+    #[cfg(windows)]
+    let system = {
+        let host = link::host_of(&start.daemon);
+        let links = start.links.map_or_else(|| handover::Links::take(host), Ok);
+        notify::System::start(host, links)
+    };
+    let open = start.open;
+    let connection = connection::start(start.daemon)?;
     let config_dir = oneiric_install::default_local_config_dir();
     let preferences = preferences::Preferences::load(&config_dir);
     let keymap_file = keymap_file::KeymapFile::load(&config_dir);
@@ -81,6 +125,9 @@ pub fn run(
                 cx.quit();
                 return;
             }
+            notify::set_identity(cx);
+            #[cfg(windows)]
+            cx.set_global(system);
             app::set_menus(cx);
             // Room for the workspace's three panes: the 264px sidebar and
             // the 400px right pane leave the centre 616px.
@@ -100,6 +147,9 @@ pub fn run(
                     let app = cx.new(|cx| {
                         AppView::new(connection, preferences, keymap_file, unsent, window, cx)
                     });
+                    if let Some(id) = open {
+                        app.update(cx, |app, cx| app.open_thread(id, window, cx));
+                    }
                     on_window_open(window, app.clone(), cx);
                     cx.new(|cx| Root::new(app, window, cx))
                 },

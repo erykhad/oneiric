@@ -7041,4 +7041,78 @@ mod tests {
             assert_eq!(state.threads[&ThreadId::new(1)].context, Some(context));
         }
     }
+
+    // What a client may tell the user a turn's end by.
+
+    /// Thread 1's turn to tell of after each event `command` leads to.
+    fn told_after_each_event(state: &State, command: &Command) -> Vec<Option<u64>> {
+        let mut state = state.clone();
+        let decision = decide(&state, command, ctx_at(9)).unwrap();
+        let told = decision.events.iter().map(|event| {
+            state.apply(event);
+            state.threads[&ThreadId::new(1)].ended_turn()
+        });
+        told.collect()
+    }
+
+    #[test]
+    fn a_turn_that_ended_by_itself_is_told_of_until_the_next_starts() {
+        let running = then(thread_in_no_project(), &send(1, "a"), 1);
+        assert_eq!(running.threads[&ThreadId::new(1)].ended_turn(), None);
+        for outcome in [
+            TurnOutcome::Completed,
+            TurnOutcome::Failed {
+                message: "x".into(),
+            },
+            TurnOutcome::UsageLimited { resets_at: None },
+        ] {
+            let ended = then(running.clone(), &end(1, outcome), 2);
+            assert_eq!(ended.threads[&ThreadId::new(1)].ended_turn(), Some(1));
+            let next = then(ended, &send(1, "b"), 3);
+            assert_eq!(next.threads[&ThreadId::new(1)].ended_turn(), None);
+        }
+    }
+
+    /// The user who stopped it knows, even if it completed meanwhile; one
+    /// the daemon's stop cut off did not end by itself either.
+    #[test]
+    fn a_turn_that_was_stopped_is_not_told_of() {
+        let running = then(thread_in_no_project(), &send(1, "a"), 1);
+        let stop = Command::StopTurn {
+            thread_id: ThreadId::new(1),
+        };
+        let stopping = then(running.clone(), &stop, 2);
+        for outcome in [TurnOutcome::Interrupted, TurnOutcome::Completed] {
+            let ended = then(stopping.clone(), &end(1, outcome), 3);
+            assert_eq!(ended.threads[&ThreadId::new(1)].ended_turn(), None);
+        }
+        let cut_off = Command::EndInterruptedTurn {
+            thread_id: ThreadId::new(1),
+        };
+        let ended = then(running, &cut_off, 3);
+        assert_eq!(ended.threads[&ThreadId::new(1)].ended_turn(), None);
+    }
+
+    /// Clients get the thread after each event, so between a turn's end and
+    /// the queued message that goes next there is nothing to tell either.
+    #[test]
+    fn a_turn_a_queued_message_follows_is_not_told_of() {
+        let running = then(thread_in_no_project(), &send(1, "a"), 1);
+        let queued = then(running, &send(1, "b"), 2);
+        let told = told_after_each_event(&queued, &end(1, TurnOutcome::Completed));
+        assert_eq!(told, [None, None, None]);
+        // A failure pauses the queue: nothing follows.
+        let failed = TurnOutcome::Failed {
+            message: "x".into(),
+        };
+        assert_eq!(told_after_each_event(&queued, &end(1, failed)), [Some(1)]);
+        // One sent now goes whatever became of the turn it cut short.
+        let now = Command::SendQueuedMessageNow {
+            thread_id: ThreadId::new(1),
+            message_id: 1,
+        };
+        let steered = then(queued, &now, 3);
+        let told = told_after_each_event(&steered, &end(1, TurnOutcome::Completed));
+        assert_eq!(told, [None, None, None]);
+    }
 }

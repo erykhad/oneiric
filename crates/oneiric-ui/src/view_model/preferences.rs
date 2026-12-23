@@ -5,8 +5,9 @@
 //! and resets one by its key (`gitPanel.sortBy`: the group's, then the
 //! field's name), so adding one is a field in its group and its row there.
 //!
-//! The groups: [`super::terminal_preferences`], [`super::title_bar`] and
-//! [`super::git_panel`]. The theme is one of its own.
+//! The groups: [`super::terminal_preferences`], [`super::title_bar`],
+//! [`super::git_panel`] and [`super::notifications`]. The theme is one of its
+//! own.
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;

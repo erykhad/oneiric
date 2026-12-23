@@ -33,7 +33,7 @@ WebSocket protocol to it. This is the shape T3 Code uses; see
 | `oneiric-loopback` | The local-only request policy (no `Origin`, loopback `Host`) for every HTTP surface | Know about the protocol or GPUI |
 | `oneiric-client` | Rust protocol client used by the desktop app and tests | Depend on the engine |
 | `oneiric-ui` | GPUI views, view-models | Talk to the daemon directly |
-| `oneiric` | The shipped desktop binary and its library: `run`, the root view `AppView`, connection thread, logging, the app's client preferences (`desktop.json`) and the user's shortcuts (`keymap.json`, ADR 0029), starting itself again in the version an update made current (`relaunch`) | Hold logic a view-model could, or anything dev-only |
+| `oneiric` | The shipped desktop binary and its library: `run`, the root view `AppView`, connection thread, logging, the app's client preferences (`desktop.json`) and the user's shortcuts (`keymap.json`, ADR 0029), starting itself again in the version an update made current (`relaunch`), posting the system's notifications (`notify`) and following the links they open (`link`, `handover`) | Hold logic a view-model could, or anything dev-only |
 | `oneiric-automation` | Dev-only: input driver, MCP control surface, the `oneiric-dev`, `gallery` and `brand-icon` binaries; `record-claude`, which records the real Claude Code CLI's protocol into `fixtures/claude-code/` | Be depended on by anything that ships |
 | `oneiric-provider-claude` | The Claude adapter (ADR 0008): finding the user's own `claude` (refusing `.cmd`/`.bat`), the tested version range (older refused, newer a warning), a session in a process tree speaking stream-json and the control protocol (`request_id` correlation with a timeout, `initialize`, `get_usage`, close stdin then kill after a grace period), tolerant decoding of its stdout, the plan-usage probe, the monitor that keeps the plan usage up to date while clients watch it, the status check (where `claude` is and how it was found, its version, the plan or platform `initialize` reports) and its monitor, the daemon's settings for Claude as what starts a `claude` reads them (`ClaudeConfig`), and a thread's run across turns (`Run`: the turn flags, the supervised permission mode, user messages, requests held until answered (tool calls, Claude's questions, its plan, which leaves plan mode with `set_permission_mode` once approved), auto-resume and auto-compact told at start and with `apply_flag_settings`, a turn re-run after a restart, and `RunEvent`s, its canonical events); drafting a commit message in one print-mode run with a small model and no tools (`CommitDrafter`, `UsersClaudeDrafter`; ADR 0016); behind `test-support`, a fake `claude` that plays the recordings (`testing::FakeClaude`) | Read or store Claude's credentials or config files, emulate a capability `claude` lacks, depend on the engine or the core, or be depended on by clients |
 | `oneiric-git` | Git through the user's own `git` binary (ADR 0014): making a thread's worktree on a new branch or an existing one and copying in what `.worktreeinclude` names, removing it and its branch; reading a folder's status, its branch, upstream and changed files with line counts (ADR 0015), and its commit history, local commits apart from remote ones, with who made each (ADR 0019); what a commit of a working folder would hold (`Changes`: the stat, the diff against `HEAD` cut at a line, untracked names; ADR 0016); what the git button runs: moving the changes to a new branch, staging and unstaging files, committing what is staged (or every tracked change), pushing and pulling (ADR 0017); where a folder's branch is pushed (`push_target`, ADR 0020), and every branch a worktree has had checked out (`worktree_push_targets`, ADR 0023); fetching `origin`, its default branch, checking out an existing branch tracking `origin`'s, and listing branches with the commit each is at, for what a worktree starts from (ADR 0022); a repository's default branch, the user's fallback included, and fetching without ever asking anyone anything (ADR 0031); its own path and version (`git --version`), for the settings window; git's own message when it refuses | Spawn anything but through `oneiric-process`, or know about threads or the engine |
@@ -1185,8 +1185,9 @@ design canvas's palettes, all in `assets/themes/oneiric.json`), which
 come in groups (`view_model::preferences::PreferenceGroup`): a struct with
 its defaults, and a row per field that says how the settings window shows
 it. They are the terminal's (`terminal.*`, ADR 0027), the title bar's
-(`titleBar.*`) and the git panel's (`gitPanel.*`), the last two on the
-Window & Layout page. Views read a group in effect with
+(`titleBar.*`) and the git panel's (`gitPanel.*`), both on the Window &
+Layout page, and which notifications are shown (`notifications.*`), on the
+General page. Views read a group in effect with
 `oneiric_ui::preferences::preferences`, and `set_preferences` applies one to
 every window. The app keeps what is not at its default in `desktop.json` in the per-user config directory that stays on
 the machine (`oneiric_install::default_local_config_dir`:
@@ -1209,6 +1210,40 @@ command by its name or its keys. `AppView` keeps the changes in
 `keymap.json` beside `desktop.json` (`oneiric::keymap_file`): Zed's format,
 changed line by line so that hand edits and comments stay, not written when
 someone else changed it, and read again when a window is activated.
+
+## Notifications
+
+The desktop app tells the user about threads with the system's own
+notifications (`docs/adr/0033-notifications.md`). The daemon says what there
+is to tell on each thread's row: `approvals`, and `ended_turn`, the number of
+its last turn if that ended by itself (`Thread::ended_turn` in the core: not
+one the user stopped, nor one a queued message follows).
+`view_model::notifications` works out what of a row is new, whether to tell
+it here (the user's preferences, and the thread they are looking at) and when
+a notification is no longer true. `AppView` hands it every row and snapshot
+after the workspace has them, and `oneiric::notify` does what it says, with
+one notification per thread. On macOS, and in tests, that is through GPUI
+(`show_system_notification`).
+
+On Windows `notify::toasts` posts toasts itself, on a thread of its own, so
+that they stay in the notification center, play their sound as Windows sees
+fit, and can be clicked after the app has quit:
+
+```
+click → Windows opens oneiric://127.0.0.1:7878/thread/42
+      → oneiric-launcher --open <link> → oneiric --open <link>
+      → link::follow ─ an app runs on that daemon: handover (named pipe) → it opens the thread
+                     └ none does: this one starts, and opens it once the daemon has sent its threads
+```
+
+An app takes the links from before it has a window (`handover::Links`), so
+two clicks in a row start one app. `--open` is followed before the log is
+opened, as each start begins a new log and the running app is writing its
+own.
+
+Windows shows them for the app's identity (`notify::APP_ID`), which the
+installer's shortcut has too. The app registers it and its links at each
+start; a development build has its own of both.
 
 ## Pull requests
 

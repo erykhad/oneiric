@@ -18,11 +18,12 @@
 //! Control section shows the user's `git` and GitHub's `gh` as the daemon
 //! checked them ([`source_control`]), under the git settings. The General
 //! section shows Oneiric's own version and how it stands with a newer one
-//! ([`updates`]), over the setting that has it checked for.
+//! ([`updates`]), over the setting that has it checked for, and this app's
+//! notifications.
 //!
 //! The window also shows this app's client preferences, which are not
 //! settings (ADR 0006: appearance belongs to the client): the theme, and the
-//! groups about terminals, the title bar and the git panel
+//! groups about terminals, the title bar, the git panel and notifications
 //! ([`super::preferences`]). One takes effect as it is chosen. The model does not hold their values:
 //! the caller passes those in effect ([`ClientPreferences`]) to what shows
 //! or changes them, so each lives in one place. Each one's row, choices and
@@ -45,6 +46,7 @@ use oneiric_protocol::usage::WireProvider;
 
 use super::git_panel::GitPanelPreferences;
 use super::keymap::{self, COMMAND_IDS, COMMANDS, Command, Group, Keymap};
+use super::notifications::{NotificationPreferences, SHOW_NOTIFICATIONS};
 use super::preferences::{PreferenceControl, PreferenceGroup, PreferenceRow};
 use super::terminal_preferences::{CUSTOM_LINE_HEIGHT, TerminalPreferences};
 use super::title_bar::TitleBarPreferences;
@@ -86,9 +88,11 @@ pub enum SettingsChange {
     Theme(ThemeId),
     /// Apply these preferences about terminals and keep them, as the theme.
     Terminal(TerminalPreferences),
-    /// The same for those about the title bar and the git panel.
+    /// The same for those about the title bar, the git panel and
+    /// notifications.
     TitleBar(TitleBarPreferences),
     GitPanel(GitPanelPreferences),
+    Notifications(NotificationPreferences),
     /// Put these shortcuts in effect and keep them, as the theme.
     Keymap(Keymap),
     /// Ask the daemon to check every provider's setup again; the result
@@ -195,8 +199,15 @@ pub const SECTIONS: &[SectionDef] = &[
         id: SectionId::General,
         label: "General",
         intro: "Oneiric itself.",
-        keys: &["updates.auto"],
-        groups: &[(UPDATES, None)],
+        keys: &[
+            "updates.auto",
+            SHOW_NOTIFICATIONS,
+            "notifications.needsYou",
+            "notifications.turnEnds",
+            "notifications.inFront",
+            "notifications.sound",
+        ],
+        groups: &[(UPDATES, None), ("Notifications", Some(SHOW_NOTIFICATIONS))],
     },
     SectionDef {
         id: SectionId::Appearance,
@@ -332,6 +343,7 @@ pub struct ClientPreferences {
     pub terminal: TerminalPreferences,
     pub title_bar: TitleBarPreferences,
     pub git_panel: GitPanelPreferences,
+    pub notifications: NotificationPreferences,
     pub keymap: Keymap,
 }
 
@@ -341,10 +353,11 @@ pub struct ClientPreferences {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClientPreference {
     Theme,
-    /// One about terminals, the title bar or the git panel.
+    /// One about terminals, the title bar, the git panel or notifications.
     Terminal(&'static PreferenceRow),
     TitleBar(&'static PreferenceRow),
     GitPanel(&'static PreferenceRow),
+    Notifications(&'static PreferenceRow),
     /// A command's shortcuts; the row shows them, and
     /// [`keymap::recording::Recording`] changes them.
     Shortcut(&'static Command),
@@ -357,13 +370,21 @@ impl ClientPreference {
             .chain(TerminalPreferences::ROWS.iter().map(Self::Terminal))
             .chain(TitleBarPreferences::ROWS.iter().map(Self::TitleBar))
             .chain(GitPanelPreferences::ROWS.iter().map(Self::GitPanel))
+            .chain(
+                NotificationPreferences::ROWS
+                    .iter()
+                    .map(Self::Notifications),
+            )
             .chain(COMMANDS.iter().map(Self::Shortcut))
     }
 
     pub fn key(self) -> &'static str {
         match self {
             Self::Theme => THEME_KEY,
-            Self::Terminal(row) | Self::TitleBar(row) | Self::GitPanel(row) => row.key,
+            Self::Terminal(row)
+            | Self::TitleBar(row)
+            | Self::GitPanel(row)
+            | Self::Notifications(row) => row.key,
             Self::Shortcut(command) => command.id,
         }
     }
@@ -375,6 +396,16 @@ impl ClientPreference {
             Self::Terminal(row) => current.terminal.applies(row.key),
             Self::TitleBar(row) => current.title_bar.applies(row.key),
             Self::GitPanel(row) => current.git_panel.applies(row.key),
+            Self::Notifications(row) => current.notifications.applies(row.key),
+        }
+    }
+
+    /// Whether its row says more of one over it, which it is drawn under.
+    fn under(self) -> bool {
+        match self {
+            Self::Terminal(row) => row.key == CUSTOM_LINE_HEIGHT,
+            Self::Notifications(row) => row.key != SHOW_NOTIFICATIONS,
+            _ => false,
         }
     }
 
@@ -405,6 +436,7 @@ impl ClientPreference {
             Self::Terminal(row) => shown_in(&current.terminal, row),
             Self::TitleBar(row) => shown_in(&current.title_bar, row),
             Self::GitPanel(row) => shown_in(&current.git_panel, row),
+            Self::Notifications(row) => shown_in(&current.notifications, row),
             Self::Shortcut(command) => (
                 command.title,
                 command.about,
@@ -425,7 +457,7 @@ impl ClientPreference {
             group: None,
             card: None,
             chip: RowScope::ClientPreference.label(),
-            under: self.key() == CUSTOM_LINE_HEIGHT,
+            under: self.under(),
             modified,
             overridden: None,
             control,
@@ -454,6 +486,10 @@ impl ClientPreference {
                 .git_panel
                 .with(row.key, value)
                 .map(SettingsChange::GitPanel),
+            Self::Notifications(row) => current
+                .notifications
+                .with(row.key, value)
+                .map(SettingsChange::Notifications),
             Self::Shortcut(_) => None,
         }
     }
@@ -475,6 +511,10 @@ impl ClientPreference {
                 .git_panel
                 .reset(row.key)
                 .map(SettingsChange::GitPanel),
+            Self::Notifications(row) => current
+                .notifications
+                .reset(row.key)
+                .map(SettingsChange::Notifications),
             Self::Shortcut(command) => current.keymap.reset(command).map(SettingsChange::Keymap),
         }
     }
@@ -537,6 +577,7 @@ const THEME_SUBJECT: &str = "Theme";
 const TERMINAL_SUBJECT: &str = "Terminal preference";
 const WINDOW_LAYOUT_SUBJECT: &str = "Window & Layout preference";
 const KEYMAP_SUBJECT: &str = "Shortcut";
+const NOTIFICATIONS_SUBJECT: &str = "Notification preference";
 
 /// Where a row's value applies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -983,6 +1024,12 @@ impl SettingsModel {
     /// panel went, as [`Self::theme_saved`].
     pub fn window_layout_saved(&mut self, result: Result<(), String>) {
         self.kept(WINDOW_LAYOUT_SUBJECT, result);
+    }
+
+    /// How keeping the last preference about notifications went, as
+    /// [`Self::theme_saved`].
+    pub fn notifications_saved(&mut self, result: Result<(), String>) {
+        self.kept(NOTIFICATIONS_SUBJECT, result);
     }
 
     /// How keeping the last shortcut went, as [`Self::theme_saved`].
@@ -1949,6 +1996,7 @@ mod tests {
             SettingsChange::Terminal(_) => panic!("a preference about terminals"),
             SettingsChange::TitleBar(_) => panic!("a preference about the title bar"),
             SettingsChange::GitPanel(_) => panic!("a preference about the git panel"),
+            SettingsChange::Notifications(_) => panic!("a preference about notifications"),
             SettingsChange::Keymap(_) => panic!("shortcuts"),
             SettingsChange::Theme(theme) => panic!("a theme change: {theme:?}"),
             SettingsChange::CheckProviders => panic!("a check of the providers"),
@@ -3000,7 +3048,8 @@ mod tests {
         let mut model = SettingsModel::fixture(LogLevel::Info);
         let general = page(&model, SectionId::General, "");
         assert!(matches!(general.updates, Some(CardList::Placeholder(_))));
-        assert_eq!(general.rows.len(), 1);
+        let in_its_card = general.rows.iter().filter(|row| row.card.is_some());
+        assert_eq!(in_its_card.count(), 1);
         assert_eq!(general.rows[0].title, "Auto update");
         assert_eq!(general.rows[0].control, RowControl::Switch(Some(true)));
         assert_eq!(model.update(), None, "nothing heard yet");
@@ -3023,6 +3072,42 @@ mod tests {
         }
         model.set_status(ConnectionStatus::Connecting);
         assert_eq!(model.update(), None);
+    }
+
+    /// Under their own heading on the General page. The others hang under
+    /// the main switch, and go with it.
+    #[test]
+    fn turning_notifications_off_leaves_only_their_main_switch() {
+        // It needs no daemon: this model never connected.
+        let mut model = SettingsModel::default();
+        let rows = |model: &SettingsModel, current: &ClientPreferences| -> Vec<(String, bool)> {
+            let page = model.page(SectionId::General, "", current.clone());
+            let ours = page
+                .rows
+                .into_iter()
+                .skip_while(|row| row.group != Some("Notifications"));
+            ours.map(|row| (row.key, row.under)).collect()
+        };
+        let main_switch = (SHOW_NOTIFICATIONS.to_owned(), false);
+        let on = ClientPreferences::default();
+        let shown = rows(&model, &on);
+        assert_eq!(shown.len(), NotificationPreferences::ROWS.len());
+        assert_eq!(shown[0], main_switch);
+        assert!(shown[1..].iter().all(|(_, under)| *under));
+
+        let changed = model.set_switch(SHOW_NOTIFICATIONS, false, &on);
+        let Some(SettingsChange::Notifications(notifications)) = changed else {
+            panic!("a preference about notifications");
+        };
+        let off = ClientPreferences {
+            notifications,
+            ..on
+        };
+        assert_eq!(rows(&model, &off), [main_switch]);
+        assert_eq!(
+            model.reset(SHOW_NOTIFICATIONS, off),
+            Some(SettingsChange::Notifications(Default::default()))
+        );
     }
 
     #[test]
