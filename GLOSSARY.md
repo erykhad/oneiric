@@ -420,4 +420,11 @@
 - **Client preference**: a per-device choice a client keeps itself (the
   theme, window layout, font size, keybindings); not a setting. The desktop
   app keeps its own in `desktop.json`, in the per-user config directory
-  that stays on the machine.
+  that stays on the machine, and the keybindings in `keymap.json` there.
+- **Command (keymap)**: something the desktop app does that a key can be
+  bound to, named by its GPUI action (`workspace::CommandPalette`); all are
+  in one table (`COMMANDS`, ADR 0029). Not a command sent to the daemon.
+- **Keymap**: which keys do which commands, and where: the default
+  shortcuts with the user's changes (`keymap.json`) over them.
+- **Context (keymap)**: where a shortcut works: a part of the app that can
+  have the keyboard (the main window, a terminal, the settings window).

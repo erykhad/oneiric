@@ -33,7 +33,7 @@ WebSocket protocol to it. This is the shape T3 Code uses; see
 | `oneiric-loopback` | The local-only request policy (no `Origin`, loopback `Host`) for every HTTP surface | Know about the protocol or GPUI |
 | `oneiric-client` | Rust protocol client used by the desktop app and tests | Depend on the engine |
 | `oneiric-ui` | GPUI views, view-models | Talk to the daemon directly |
-| `oneiric` | The shipped desktop binary and its library: `run`, the root view `AppView`, connection thread, logging, the app's client preferences (`desktop.json`) | Hold logic a view-model could, or anything dev-only |
+| `oneiric` | The shipped desktop binary and its library: `run`, the root view `AppView`, connection thread, logging, the app's client preferences (`desktop.json`) and the user's shortcuts (`keymap.json`, ADR 0029) | Hold logic a view-model could, or anything dev-only |
 | `oneiric-automation` | Dev-only: input driver, MCP control surface, the `oneiric-dev`, `gallery` and `brand-icon` binaries; `record-claude`, which records the real Claude Code CLI's protocol into `fixtures/claude-code/` | Be depended on by anything that ships |
 | `oneiric-provider-claude` | The Claude adapter (ADR 0008): finding the user's own `claude` (refusing `.cmd`/`.bat`), the tested version range (older refused, newer a warning), a session in a process tree speaking stream-json and the control protocol (`request_id` correlation with a timeout, `initialize`, `get_usage`, close stdin then kill after a grace period), tolerant decoding of its stdout, the plan-usage probe, the monitor that keeps the plan usage up to date while clients watch it, the status check (where `claude` is and how it was found, its version, the plan or platform `initialize` reports) and its monitor, the daemon's settings for Claude as what starts a `claude` reads them (`ClaudeConfig`), and a thread's run across turns (`Run`: the turn flags, the supervised permission mode, user messages, requests held until answered (tool calls, Claude's questions, its plan, which leaves plan mode with `set_permission_mode` once approved), auto-resume told at start and with `apply_flag_settings`, a turn re-run after a restart, and `RunEvent`s, its canonical events); drafting a commit message in one print-mode run with a small model and no tools (`CommitDrafter`, `UsersClaudeDrafter`; ADR 0016); behind `test-support`, a fake `claude` that plays the recordings (`testing::FakeClaude`) | Read or store Claude's credentials or config files, emulate a capability `claude` lacks, depend on the engine or the core, or be depended on by clients |
 | `oneiric-git` | Git through the user's own `git` binary (ADR 0014): making a thread's worktree on a new branch or an existing one and copying in what `.worktreeinclude` names, removing it and its branch; reading a folder's status, its branch, upstream and changed files with line counts (ADR 0015), and its commit history, local commits apart from remote ones, with who made each (ADR 0019); what a commit of a working folder would hold (`Changes`: the stat, the diff against `HEAD` cut at a line, untracked names; ADR 0016); what the git button runs: moving the changes to a new branch, staging and unstaging files, committing what is staged (or every tracked change), pushing and pulling (ADR 0017); where a folder's branch is pushed (`push_target`, ADR 0020), and every branch a worktree has had checked out (`worktree_push_targets`, ADR 0023); fetching `origin`, its default branch, checking out an existing branch tracking `origin`'s, and listing branches, for what a worktree starts from (ADR 0022); its own path and version (`git --version`), for the settings window; git's own message when it refuses | Spawn anything but through `oneiric-process`, or know about threads or the engine |
@@ -985,7 +985,7 @@ description, scope, choices (each with its title, description and
 `program`, `model`, `command`; a boolean is a switch) come from the settings schema (`oneiric_protocol::settings::definitions`); the window
 only groups settings into sections. `AppView` owns the daemon's settings as an
 `Entity<SettingsModel>`, so the window opens up to date; the view keeps
-only its search text and section. The connection thread sends
+only its search text, its section and a shortcut being changed. The connection thread sends
 `watch_settings` on every connection and forwards `Update::Settings`; a
 choice is a `write_setting` and Reset a `reset_setting`, whose replies come
 back as `Update::SettingOutcome`, numbered apart from commands. As with
@@ -1123,7 +1123,7 @@ setting's `x-oneiric-scope` (`machine` or `user`), is snapshot-tested like
 the protocol's.
 
 The desktop app's client preferences are not settings (ADR 0006:
-appearance belongs to the client). Today there is one, the theme: the
+appearance belongs to the client). The theme is one: the
 settings window's Appearance section chooses one of the bundled themes (the
 design canvas's palettes, all in `assets/themes/oneiric.json`), which
 `oneiric_ui::theme::set_theme` applies to every window at once. The app
@@ -1134,6 +1134,20 @@ not with `settings.json`, which may roam. Only the app reads and writes that
 file; one that does not parse is left for the person to fix, never
 overwritten. A save still running when the app
 quits, or when its window closes first, is waited for.
+
+Shortcuts are one too (ADR 0029). `view_model::keymap::COMMANDS` is the only
+place they are written: each command's id (its GPUI action's name), title,
+group, contexts and default keys. A `Keymap` is those defaults with the
+user's changes over them; `oneiric_ui::keymap::set` puts one in effect in
+every window, replacing the app's own bindings and leaving
+gpui-component's, and `keymap::label` is what a key cap shows. The Keymap
+section lists the commands by group (`views::settings::keymap`); a click on
+a key cap takes the next keys pressed (`view_model::keymap::recording`,
+which refuses some and asks about those in use), and the search finds a
+command by its name or its keys. `AppView` keeps the changes in
+`keymap.json` beside `desktop.json` (`oneiric::keymap_file`): Zed's format,
+changed line by line so that hand edits and comments stay, not written when
+someone else changed it, and read again when a window is activated.
 
 ## Pull requests
 
