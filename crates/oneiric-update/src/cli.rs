@@ -21,7 +21,7 @@ use semver::Version;
 
 use crate::apply::{self, ApplyOutcome, ApplyRequest, RecoverOptions, Recovered, SystemHost};
 use crate::check::{self, Outcome, Policy};
-use crate::fetch::Fetcher;
+use crate::fetch::{FetchError, Fetcher};
 use crate::install::{self, InstallError};
 use crate::journal::{Journal, Phase};
 use crate::layout::InstallRoot;
@@ -29,7 +29,10 @@ use crate::manifest::{current_target, manifest_url, signature_url};
 use crate::release::{ReleaseFile, ReleaseInfo, build_manifest};
 use crate::staged;
 use crate::trust::{KeyError, TrustedKey};
-use crate::{MAX_MANIFEST_BYTES, MAX_SIGNATURE_BYTES, StageOutcome, StageRequest, fetch_and_stage};
+use crate::{
+    MAX_MANIFEST_BYTES, MAX_SIGNATURE_BYTES, StageOutcome, StageRequest, UpdateError,
+    fetch_and_stage,
+};
 
 /// Where a program's releases come from, and what they must be signed with.
 #[derive(Debug)]
@@ -442,6 +445,26 @@ struct Found {
     file: Option<String>,
 }
 
+/// Why a check or a download failed, in the words the app shows: a server
+/// that did not answer by its name, not by the whole address asked.
+fn for_people(err: &anyhow::Error) -> String {
+    let fetch = match err.downcast_ref::<UpdateError>() {
+        Some(UpdateError::Fetch(fetch)) => Some(fetch),
+        _ => err.downcast_ref::<FetchError>(),
+    };
+    let Some(FetchError::Http { url, source }) = fetch else {
+        return format!("{err:#}");
+    };
+    let server = url
+        .split_once("://")
+        .and_then(|(_, rest)| rest.split('/').next())
+        .unwrap_or(url);
+    match source {
+        ureq::Error::StatusCode(status) => format!("{server} answered with status {status}"),
+        source => format!("{server} could not be reached ({source})"),
+    }
+}
+
 /// Say what `check` or `stage` found, in words or as JSON. A failure said
 /// as JSON is in the answer; it exits 1 either way.
 fn report(found: anyhow::Result<Found>, json: Json) -> anyhow::Result<ExitCode> {
@@ -450,7 +473,7 @@ fn report(found: anyhow::Result<Found>, json: Json) -> anyhow::Result<ExitCode> 
             Ok(found) => print_json(&found.report),
             Err(err) => {
                 let code = ExitCode::from(error_code(&err));
-                let reason = format!("{err:#}");
+                let reason = for_people(&err);
                 print_json(&ReleaseReport::Failed { reason }).map(|_| code)
             }
         };
@@ -827,6 +850,26 @@ mod tests {
             });
             assert_eq!(error_code(&err), 7);
         }
+    }
+
+    #[test]
+    fn a_server_that_does_not_answer_is_named_without_the_address_asked() {
+        let failed = |source| FetchError::Http {
+            url: "https://github.com/erykhad/oneiric/manifest-stable.json".into(),
+            source,
+        };
+        let missing = failed(ureq::Error::StatusCode(404));
+        assert_eq!(
+            for_people(&anyhow::Error::from(missing)),
+            "github.com answered with status 404"
+        );
+        let offline = UpdateError::from(failed(ureq::Error::HostNotFound));
+        let said = for_people(&anyhow::Error::from(offline));
+        assert!(
+            said.starts_with("github.com could not be reached ("),
+            "{said}"
+        );
+        assert_eq!(for_people(&anyhow::anyhow!("other")), "other");
     }
 
     #[test]

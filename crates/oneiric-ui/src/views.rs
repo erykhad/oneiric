@@ -14,7 +14,8 @@
 //!   and shows every menu's name while one is open, as Zed's title bar does
 //!   ([`MenuBar`]); the title of what the centre shows; the account
 //!   ([`crate::view_model::Account`]: who and where the daemon runs, whose
-//!   menu opens the settings), and Windows' caption buttons
+//!   menu opens the settings and, with a dot over it while a new version is
+//!   ready, starts with "Restart to update"), and Windows' caption buttons
 //!   ([`crate::components::WindowCaptions`]); its empty space moves the
 //!   window, and on macOS it leaves room for the traffic lights. The
 //!   canvas's Git and Help menus and its panel buttons are left out.
@@ -82,6 +83,7 @@ use crate::view_model::pull_request_panel::{
 mod setup;
 mod subagents;
 pub(crate) mod terminals;
+pub mod updates;
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
@@ -133,6 +135,7 @@ use crate::theme::{
 use crate::view_model::cards::{PendingAsk, plan_answer};
 use crate::view_model::start_from::{NoStartPoints, StartPoints};
 use crate::view_model::transcript::Row as TranscriptRow;
+use crate::view_model::updates::RESTART_TO_UPDATE;
 use crate::view_model::{
     ApprovalCard, Center, CommandOutcome, ConnectionStatus, DELETE_THREAD_LABEL, DeletePrompt,
     EDIT_MENU, FullScreenToggle, Group, MESSAGE_PLACEHOLDER, MenuBar, NEW_THREAD_LABEL, QueueList,
@@ -221,6 +224,10 @@ pub enum WorkspaceEvent {
     /// Do this with a terminal; what is answered arrives through
     /// [`WorkspaceView::terminal_reply`].
     Terminal(crate::view_model::terminals::TerminalRequest),
+    /// Restart to update. If agents work, the owner asks first
+    /// ([`updates::confirm_restart`]); that it did not start arrives through
+    /// [`WorkspaceView::update_not_started`].
+    InstallUpdate,
 }
 
 actions!(
@@ -410,6 +417,38 @@ pub fn app_menus() -> Vec<Menu> {
     menus
 }
 
+/// The account menu's first item while a new version is ready: in the
+/// accent colour, a download arrow at its end, as Zed's user menu has it.
+fn restart_to_update_item(view: WeakEntity<WorkspaceView>) -> PopupMenuItem {
+    PopupMenuItem::element(|_, cx| {
+        let accent = cx.colors().tone(crate::view_model::Tone::Accent);
+        div()
+            .w_full()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .text_color(accent)
+            .child(RESTART_TO_UPDATE)
+            .child(
+                Icon::empty()
+                    .path(DOWNLOAD_ICON)
+                    .size(IconSize::Small.px())
+                    .text_color(accent),
+            )
+            .tagged(Tag::new(
+                selector::UPDATE_RESTART,
+                Role::MenuItem,
+                RESTART_TO_UPDATE,
+            ))
+            // The tag's wrapper is what the menu lays out.
+            .w_full()
+    })
+    .on_click(move |_, _, cx| {
+        let _ = view.update(cx, |_, cx| cx.emit(WorkspaceEvent::InstallUpdate));
+    })
+}
+
 /// The commands the palette offers after the threads, as
 /// [`crate::view_model::palette_commands`] picks them from the menus.
 fn palette_commands() -> Vec<(SharedString, Box<dyn Action>)> {
@@ -444,6 +483,7 @@ const DELETE_DIALOG_WIDTH: Pixels = px(420.);
 const ARCHIVED_LABEL: &str = "Archived";
 /// The account menu's item that opens the settings window.
 const SETTINGS_ITEM: &str = "Settings…";
+const DOWNLOAD_ICON: &str = "icons/download.svg";
 /// The button that tries the daemon again at once.
 const RETRY_NOW_LABEL: &str = "Retry now";
 const SEND_MESSAGE_LABEL: &str = "Send message";
@@ -1655,7 +1695,7 @@ impl WorkspaceView {
             .into_iter()
             .fold(TitleBar::new(), TitleBar::start)
             .title(self.model.title())
-            .end(self.render_account());
+            .end(self.render_account(cx));
         // The sidebar's width as last laid out, which is zero on the frame
         // it comes back on (the model then remembers the width it had).
         let measured = self
@@ -1779,18 +1819,49 @@ impl WorkspaceView {
     /// The account: an avatar whose menu says who and where the daemon
     /// runs and opens the settings ([`OpenSettings`], which the app
     /// handles).
-    fn render_account(&self) -> impl IntoElement {
+    fn render_account(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let account = self.model.account();
         let (label, heading) = (account.label(), account.heading());
+        let update_ready = self.model.updates().ready().is_some();
+        let view = cx.entity().downgrade();
         MenuTrigger::new(
             Tag::new(selector::ACCOUNT_BUTTON, Role::Button, label),
             TriggerFace::Avatar(account.initial.into()),
         )
+        .dot(update_ready)
         .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+            let menu = if update_ready {
+                menu.item(restart_to_update_item(view.clone())).separator()
+            } else {
+                menu
+            };
             menu.label(heading.clone())
                 .separator()
                 .menu(SETTINGS_ITEM, Box::new(OpenSettings))
         })
+    }
+
+    /// How the daemon stands with a newer version of Oneiric.
+    pub fn show_update(
+        &mut self,
+        update: &oneiric_protocol::updates::WireUpdate,
+        cx: &mut Context<Self>,
+    ) {
+        self.model.updates_mut().show(update);
+        cx.notify();
+    }
+
+    /// The update asked for here did not start, for `reason`.
+    pub fn update_not_started(&mut self, reason: &str, cx: &mut Context<Self>) {
+        self.model.updates_mut().not_started(reason);
+        cx.notify();
+    }
+
+    /// The new version is installed, but the app could not be started again
+    /// in it, for `reason`.
+    pub fn not_restarted(&mut self, reason: &str, cx: &mut Context<Self>) {
+        self.model.updates_mut().not_restarted(reason);
+        cx.notify();
     }
 
     /// The status bar's button that shows the right pane's review (or
@@ -1984,7 +2055,9 @@ impl WorkspaceView {
                 banner.title,
                 banner.detail,
             );
-            let lost = matches!(self.model.status(), ConnectionStatus::Disconnected(_));
+            // Away for an update it comes back by itself, later.
+            let lost = matches!(self.model.status(), ConnectionStatus::Disconnected(_))
+                && self.model.updates().installing().is_none();
             let notice = if lost {
                 notice.action(
                     ActionButton::new(Tag::new(selector::RETRY_NOW, Role::Button, RETRY_NOW_LABEL))

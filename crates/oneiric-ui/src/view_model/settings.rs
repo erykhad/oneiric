@@ -16,7 +16,9 @@
 //! checked it ([`providers`]), above the provider's settings, and asks the
 //! daemon to check again. Providers are the coding agents only; the Source
 //! Control section shows the user's `git` and GitHub's `gh` as the daemon
-//! checked them ([`source_control`]), under the git settings.
+//! checked them ([`source_control`]), under the git settings. The General
+//! section shows Oneiric's own version and how it stands with a newer one
+//! ([`updates`]), over the setting that has it checked for.
 //!
 //! The window also shows this app's client preferences, which are not
 //! settings (ADR 0006: appearance belongs to the client): today the theme.
@@ -33,11 +35,13 @@ use oneiric_protocol::settings::{
     ClaudeSettings, GitSettings, LogLevel, SettingControl, SettingDefinition, SettingOverride,
     SettingStatus, Settings, TerminalSettings, definitions,
 };
+use oneiric_protocol::updates::WireUpdate;
 use oneiric_protocol::usage::WireProvider;
 
 use super::terminal_preferences::{
     CUSTOM_LINE_HEIGHT, PREFERENCES, PreferenceControl, PreferenceRow, TerminalPreferences,
 };
+use super::updates::{self, Now, UpdateAction};
 use super::{CommandOutcome, ConnectionStatus, NOT_CONNECTED, SubmissionId, ThemeId, Tone};
 
 pub mod card;
@@ -74,6 +78,12 @@ pub enum SettingsChange {
     /// Ask the daemon to check every provider's setup again; the result
     /// comes back as the providers' list ([`SettingsModel::show_providers`]).
     CheckProviders,
+    /// Ask the daemon to check for a newer version of itself; the result
+    /// comes back through [`SettingsModel::show_update`].
+    CheckForUpdates,
+    /// Restart to update; what became of it comes back through
+    /// [`SettingsModel::update_not_started`], or as a question.
+    InstallUpdate,
 }
 
 /// One change to send: set a setting, or reset it to its default.
@@ -132,8 +142,9 @@ pub struct SectionDef {
 }
 
 /// The headings over what the daemon found, not over a setting: the
-/// providers', and Source Control's two.
+/// providers', Oneiric's own updates, and Source Control's two.
 pub const PROVIDERS_SETUP: &str = "Setup";
+pub const UPDATES: &str = "Updates";
 pub const VERSION_CONTROL: &str = "Version control";
 pub const SOURCE_CONTROL_PROVIDERS: &str = "Source control providers";
 
@@ -149,8 +160,8 @@ pub const SECTIONS: &[SectionDef] = &[
         id: SectionId::General,
         label: "General",
         intro: "Oneiric itself.",
-        keys: &[],
-        groups: &[],
+        keys: &["updates.auto"],
+        groups: &[(UPDATES, None)],
     },
     SectionDef {
         id: SectionId::Appearance,
@@ -592,6 +603,9 @@ pub struct Page {
     /// The version control and source control providers the daemon
     /// found, under the rows; `None` on every page but Source Control.
     pub source_control: Option<SourceControl>,
+    /// Oneiric's own version and how it stands with a newer one, above the
+    /// rows; `None` on every page but General.
+    pub updates: Option<CardList>,
     pub rows: Vec<Row>,
 }
 
@@ -629,6 +643,13 @@ pub struct SettingsModel {
     /// GitHub (and the user's `git`) as the daemon last sent it on this
     /// connection, for the Source Control section.
     github: Option<WireGithub>,
+    /// Oneiric's own updates as the daemon last said on this connection,
+    /// for the General section.
+    update: Option<WireUpdate>,
+    /// Why a restart asked for on the General page did not start, until
+    /// the user asks for something there again.
+    update_notice: Option<String>,
+    now: Now,
     next_submission: u64,
 }
 
@@ -644,6 +665,9 @@ impl Default for SettingsModel {
             theme_notice: None,
             providers: None,
             github: None,
+            update: None,
+            update_notice: None,
+            now: Now::default(),
             next_submission: 1,
         }
     }
@@ -667,6 +691,7 @@ impl SettingsModel {
             self.pending = None;
             self.providers = None;
             self.github = None;
+            self.update = None;
         }
         self.status = status;
     }
@@ -701,6 +726,33 @@ impl SettingsModel {
     /// Source Control section.
     pub fn show_github(&mut self, github: WireGithub) {
         self.github = Some(github);
+    }
+
+    /// Oneiric's own updates as the daemon sent them, for the General
+    /// section.
+    pub fn show_update(&mut self, update: WireUpdate) {
+        self.update = Some(update);
+    }
+
+    /// The time, for the words that depend on it.
+    pub fn set_now(&mut self, now: Now) {
+        self.now = now;
+    }
+
+    /// The restart asked for on the General page did not start.
+    pub fn update_not_started(&mut self, reason: &str) {
+        self.update_notice = Some(updates::not_started_notice(reason));
+    }
+
+    /// The change the General page's button asks for, as things stand;
+    /// `None` while it does nothing.
+    pub fn update(&mut self) -> Option<SettingsChange> {
+        let action = updates::action(self.update.as_ref(), &self.status)?;
+        self.update_notice = None;
+        Some(match action {
+            UpdateAction::Check => SettingsChange::CheckForUpdates,
+            UpdateAction::Install => SettingsChange::InstallUpdate,
+        })
     }
 
     /// The change that asks the daemon to check `git` and `gh` again (with
@@ -861,8 +913,17 @@ impl SettingsModel {
                         &self.status,
                     ));
                 }
-                SectionId::General
-                | SectionId::Appearance
+                SectionId::General => {
+                    let card = updates::card(self.update.as_ref(), &self.status, self.now);
+                    page.updates = Some(card);
+                    if let Some(notice) = &self.update_notice {
+                        page.notice = Some(match page.notice.take() {
+                            Some(before) => format!("{before}\n{notice}"),
+                            None => notice.clone(),
+                        });
+                    }
+                }
+                SectionId::Appearance
                 | SectionId::Keymap
                 | SectionId::WindowLayout
                 | SectionId::Terminal => {}
@@ -938,6 +999,7 @@ impl SettingsModel {
             notice: (!notices.is_empty()).then(|| notices.join("\n")),
             providers: None,
             source_control: None,
+            updates: None,
             rows,
         }
     }
@@ -1298,6 +1360,15 @@ impl SettingsModel {
         model
     }
 
+    /// [`Self::fixture`] at the default level, with `update` as the daemon
+    /// says it stands with a newer version; for the gallery and tests.
+    pub fn fixture_with_update(update: WireUpdate, now: Now) -> Self {
+        let mut model = Self::fixture(LogLevel::default());
+        model.show_update(update);
+        model.set_now(now);
+        model
+    }
+
     /// [`Self::fixture`] at the default level, with the Git settings as
     /// `git` has them (each set in the file unless at its default); for
     /// the gallery and tests.
@@ -1481,6 +1552,9 @@ mod tests {
             SettingsChange::Terminal(_) => panic!("a preference about terminals"),
             SettingsChange::Theme(theme) => panic!("a theme change: {theme:?}"),
             SettingsChange::CheckProviders => panic!("a check of the providers"),
+            SettingsChange::CheckForUpdates | SettingsChange::InstallUpdate => {
+                panic!("an update of Oneiric itself")
+            }
         }
     }
 
@@ -2355,6 +2429,43 @@ mod tests {
         let row = row_at(&opus, CLAUDE_MODEL);
         assert_eq!(selected(&row), ["opus"]);
         assert!(row.modified);
+    }
+
+    /// The General page: how Oneiric stands with a newer version, with the
+    /// one button that goes with it, over the switch.
+    #[test]
+    fn the_general_page_has_the_update_and_its_switch() {
+        use oneiric_protocol::updates::WireUpdateState;
+        let update = |state| WireUpdate {
+            version: "0.1.0".into(),
+            state,
+        };
+        let mut model = SettingsModel::fixture(LogLevel::Info);
+        let general = page(&model, SectionId::General, "");
+        assert!(matches!(general.updates, Some(CardList::Placeholder(_))));
+        assert_eq!(general.rows.len(), 1);
+        assert_eq!(general.rows[0].title, "Auto update");
+        assert_eq!(general.rows[0].control, RowControl::Switch(Some(true)));
+        assert_eq!(model.update(), None, "nothing heard yet");
+
+        model.show_update(update(WireUpdateState::Unchecked));
+        assert_eq!(model.update(), Some(SettingsChange::CheckForUpdates));
+        model.show_update(update(WireUpdateState::Ready {
+            version: "0.2.0".into(),
+        }));
+        assert_eq!(model.update(), Some(SettingsChange::InstallUpdate));
+        model.update_not_started("another oneiric-updater is running");
+        let notice = page(&model, SectionId::General, "").notice.unwrap();
+        assert!(notice.contains("Another oneiric-updater"), "{notice}");
+        // Asking again is a new try.
+        assert!(model.update().is_some());
+        assert_eq!(page(&model, SectionId::General, "").notice, None);
+
+        for other in [SectionId::Providers, SectionId::Terminal] {
+            assert_eq!(page(&model, other, "").updates, None);
+        }
+        model.set_status(ConnectionStatus::Connecting);
+        assert_eq!(model.update(), None);
     }
 
     #[test]

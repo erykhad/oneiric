@@ -32,6 +32,7 @@ gpui_platform.workspace = true
 image = { workspace = true, features = ["bmp"] }
 oneiric-client.workspace = true
 oneiric-install.workspace = true
+oneiric-process.workspace = true
 oneiric-protocol.workspace = true
 oneiric-server = { workspace = true, optional = true }
 oneiric-ui.workspace = true

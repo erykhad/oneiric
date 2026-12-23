@@ -17,16 +17,19 @@ use oneiric_ui::terminal::{self, GridSize};
 use oneiric_ui::theme;
 use oneiric_ui::view_model::settings::{SettingsChange, SettingsModel};
 use oneiric_ui::view_model::terminal_preferences::TerminalPreferences;
+use oneiric_ui::view_model::updates::{AskedIn, InstallOutcome};
 use oneiric_ui::view_model::{CommandOutcome, ConnectionStatus, ThemeId, WorkspaceModel};
 use oneiric_ui::views::settings::{
     self, OpenSettings, SETTINGS_WINDOW, SETTINGS_WINDOW_MIN, SettingsEvent, SettingsView, TITLE,
     write_outcome,
 };
+use oneiric_ui::views::updates::confirm_restart;
 use oneiric_ui::views::{self, WorkspaceEvent, WorkspaceView};
 
 use crate::connection::{CommandSender, Connection, Update};
 use crate::pasted;
 use crate::preferences::{Preferences, Save, SaveError};
+use crate::relaunch::Relaunch;
 
 /// The keystroke that opens the settings, as platforms have it.
 pub const OPEN_SETTINGS_KEY: &str = if cfg!(target_os = "macos") {
@@ -63,6 +66,8 @@ struct SettingsWindow {
 /// app's preferences and the connection: it forwards what the views ask
 /// for to the connection thread, applies the connection's updates as they
 /// arrive, and applies and keeps the theme the settings window chooses.
+/// Once an update it was told of has gone through, it starts the app again
+/// in the new version ([`Relaunch`]).
 /// Dropping it drops
 /// the subscriptions and cancels the update task, which drops the
 /// connection's ends, so the connection thread stops too.
@@ -79,6 +84,7 @@ pub struct AppView {
     /// the file ends with the last choice.
     saving: Option<Task<()>>,
     commands: CommandSender,
+    relaunch: Relaunch,
     /// Focused when the window opens, so the app's keys work before
     /// anything is clicked.
     focus: FocusHandle,
@@ -165,10 +171,17 @@ impl AppView {
             preferences,
             saving: None,
             commands,
+            relaunch: Relaunch::of_this_app(),
             focus,
             _subscriptions: subscriptions,
             _updates: updates,
         }
+    }
+
+    /// Start the app again with `relaunch`, for a test that must not start
+    /// one.
+    pub fn set_relaunch(&mut self, relaunch: Relaunch) {
+        self.relaunch = relaunch;
     }
 
     pub fn workspace(&self) -> &Entity<WorkspaceView> {
@@ -317,7 +330,90 @@ impl AppView {
         }
     }
 
+    /// Restart to update, as asked for in `asked_in`; with `ask`, the
+    /// daemon first says whether that interrupts anything.
+    fn install_update(&mut self, asked_in: AskedIn, ask: bool) {
+        self.commands.install_update(asked_in, ask);
+    }
+
+    /// What became of a restart to update: said, or asked about, in the
+    /// window it was asked for in.
+    fn install_answered(
+        &mut self,
+        asked_in: AskedIn,
+        outcome: InstallOutcome,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match outcome {
+            // The daemon says so to every window.
+            InstallOutcome::Started => {}
+            // Not known, because the daemon went for it: no failure.
+            InstallOutcome::NotStarted(_) if self.updating(cx) => {}
+            InstallOutcome::NotStarted(reason) => match asked_in {
+                AskedIn::Workspace => self
+                    .workspace
+                    .update(cx, |view, cx| view.update_not_started(&reason, cx)),
+                AskedIn::Settings => self.settings.update(cx, |model, cx| {
+                    model.update_not_started(&reason);
+                    cx.notify();
+                }),
+            },
+            InstallOutcome::WouldInterrupt(threads) => {
+                let app = cx.weak_entity();
+                let confirmed = move |cx: &mut App| {
+                    let _ = app.update(cx, |this, _| this.install_update(asked_in, false));
+                };
+                let settings = self
+                    .settings_window
+                    .as_ref()
+                    .filter(|_| asked_in == AskedIn::Settings);
+                let asked = settings.is_some_and(|open| {
+                    let confirmed = confirmed.clone();
+                    open.handle
+                        .update(cx, |_, window, cx| {
+                            confirm_restart(threads, confirmed, window, cx);
+                        })
+                        .is_ok()
+                });
+                // Asked for here, or in a window closed since.
+                if !asked {
+                    confirm_restart(threads, confirmed, window, cx);
+                }
+            }
+        }
+    }
+
+    fn updating(&self, cx: &App) -> bool {
+        let view = self.workspace.read(cx);
+        view.model().updates().installing().is_some()
+    }
+
+    /// While an update is under way: once it has gone through, start the
+    /// app again in the new version and quit.
+    fn follow_update(&mut self, cx: &mut Context<Self>) {
+        if !self.updating(cx) {
+            return;
+        }
+        match self.relaunch.into_current_version() {
+            Ok(true) => cx.quit(),
+            Ok(false) => {}
+            Err(err) => {
+                tracing::error!("the app was not started again: {err}");
+                self.workspace
+                    .update(cx, |view, cx| view.not_restarted(&err.to_string(), cx));
+            }
+        }
+    }
+
     fn apply(&mut self, update: Update, window: &mut Window, cx: &mut Context<Self>) {
+        // Before what it says: a daemon of the new version ends the update.
+        if matches!(
+            update,
+            Update::Connected { .. } | Update::Disconnected(_) | Update::Oneiric(_)
+        ) {
+            self.follow_update(cx);
+        }
         match update {
             Update::Settings {
                 settings,
@@ -402,6 +498,17 @@ impl AppView {
                     model.show_github(github);
                     cx.notify();
                 });
+            }
+            Update::Oneiric(update) => {
+                self.workspace
+                    .update(cx, |view, cx| view.show_update(&update, cx));
+                self.settings.update(cx, |model, cx| {
+                    model.show_update(update);
+                    cx.notify();
+                });
+            }
+            Update::InstallUpdate(asked_in, outcome) => {
+                self.install_answered(asked_in, outcome, window, cx);
             }
             Update::TranscriptPage {
                 thread_id,
@@ -625,6 +732,7 @@ impl AppView {
                 .detach();
             }
             WorkspaceEvent::Reconnect => self.commands.reconnect(),
+            WorkspaceEvent::InstallUpdate => self.install_update(AskedIn::Workspace, true),
             WorkspaceEvent::ReadTranscript { thread_id, before } => {
                 self.commands.read_transcript(*thread_id, *before);
             }
@@ -671,6 +779,12 @@ impl AppView {
                 if let Err(reason) = self.commands.check_providers() {
                     tracing::debug!(reason, "check again not sent");
                 }
+            }
+            SettingsEvent::Change(SettingsChange::CheckForUpdates) => {
+                self.commands.check_for_updates();
+            }
+            SettingsEvent::Change(SettingsChange::InstallUpdate) => {
+                self.install_update(AskedIn::Settings, true);
             }
             SettingsEvent::Close => self.close_settings(cx),
         }

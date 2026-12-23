@@ -1,7 +1,9 @@
 //! The card the settings window shows for a program the daemon checks:
-//! a provider's (Providers), and git's and GitHub's (Source Control). One
+//! a provider's (Providers), and git's and GitHub's (Source Control); and
+//! for Oneiric itself (General). One
 //! shape, so every such card looks the same: a mark, a name, where it
-//! stands in a tone, lines under it, and Check again.
+//! stands in a tone, lines under it, and Check again (or, for Oneiric, what
+//! can be done now).
 
 use oneiric_protocol::usage::WireProvider;
 
@@ -26,6 +28,8 @@ pub enum CardMark {
     Git,
     /// GitHub, through the user's `gh`.
     Github,
+    /// Oneiric itself, on the General page.
+    Oneiric,
 }
 
 /// A program as a card shows it.
@@ -70,14 +74,14 @@ pub struct CardLine {
 }
 
 impl CardLine {
-    pub(super) fn muted(text: impl Into<String>) -> Self {
+    pub(crate) fn muted(text: impl Into<String>) -> Self {
         Self {
             text: text.into(),
             tone: None,
         }
     }
 
-    pub(super) fn toned(text: impl Into<String>, tone: Tone) -> Self {
+    pub(crate) fn toned(text: impl Into<String>, tone: Tone) -> Self {
         Self {
             text: text.into(),
             tone: Some(tone),

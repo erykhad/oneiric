@@ -18,8 +18,9 @@ use std::time::{Duration, Instant};
 use gpui::{AppContext as _, Entity, TestAppContext, VisualTestContext, px, size};
 use gpui_component::Root;
 use oneiric_client::{Client, Incoming, Resume};
-use oneiric_protocol::{ServerMessage, WireThread};
-use oneiric_server::test_support::{FakeClaude, FakeUsage, TestDaemon};
+use oneiric_protocol::{ServerMessage, ThreadId, WireCommand, WireThread, WireThreadStatus};
+use oneiric_server::test_support::{FAKE_VERSION, FakeClaude, FakeUpdater, FakeUsage, TestDaemon};
+use oneiric_server::updates::UpdateOptions;
 use oneiric_ui::view_model::ConnectionStatus;
 use oneiric_ui::views::WorkspaceView;
 
@@ -56,6 +57,33 @@ impl Daemon {
         Self { runtime, daemon }
     }
 
+    /// Have the daemon update itself through `updater` from now on, as
+    /// one of `version` that checks at once: it is started again, on the
+    /// same address and state if it is on disk.
+    pub fn restart_with_updater(&mut self, version: &str, updater: FakeUpdater) {
+        let options = UpdateOptions {
+            first_after: Duration::ZERO,
+            ..UpdateOptions::default()
+        };
+        self.runtime
+            .block_on(self.daemon.restart_as(version, updater, options));
+    }
+
+    /// A daemon on disk of [`FAKE_VERSION`] that updates itself through
+    /// `updater`, checking at once.
+    pub fn start_with_updater(updater: FakeUpdater) -> Self {
+        let runtime = Self::runtime();
+        let daemon = runtime.block_on(TestDaemon::start_on_disk());
+        let mut daemon = Self { runtime, daemon };
+        daemon.restart_with_updater(FAKE_VERSION, updater);
+        daemon
+    }
+
+    /// Wait until the daemon has stopped for an update.
+    pub fn until_stopped(&mut self) {
+        self.runtime.block_on(self.daemon.until_stopped());
+    }
+
     fn runtime() -> tokio::runtime::Runtime {
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
@@ -71,6 +99,41 @@ impl Daemon {
     /// The daemon's `settings.json`, which it follows as `oneiricd` does.
     pub fn settings_file(&self) -> std::path::PathBuf {
         self.daemon.settings_file()
+    }
+
+    /// Have a new thread, made by a separate client, start a turn, until
+    /// its agent waits for an approval.
+    pub fn start_a_turn(&self) {
+        let commands = [
+            WireCommand::CreateThread {
+                setup: Default::default(),
+                issue: None,
+                model: None,
+                title: "at work".into(),
+                project_id: None,
+            },
+            WireCommand::SendMessage {
+                attachments: Vec::new(),
+                thread_id: ThreadId::new(1),
+                text: "go".into(),
+            },
+        ];
+        self.runtime.block_on(async {
+            let (mut client, _) = Client::connect(&self.url(), "check", Resume::LiveOnly)
+                .await
+                .unwrap();
+            for command in commands {
+                client.send_command(command, ()).await.unwrap();
+            }
+            loop {
+                if let Incoming::Message(ServerMessage::ThreadUpserted { thread, .. }) =
+                    client.next_message().await.unwrap()
+                    && thread.status == WireThreadStatus::NeedsApproval
+                {
+                    return;
+                }
+            }
+        });
     }
 
     /// The daemon's threads, read by a separate client.

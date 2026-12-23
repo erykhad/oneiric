@@ -2349,6 +2349,8 @@ pub struct MenuTrigger {
     tone: Option<Tone>,
     /// What a [`TriggerFace::Picker`] shows before its text.
     leading: Option<AnyElement>,
+    /// A small dot over its corner: its menu has something new.
+    dot: bool,
     selected: bool,
 }
 
@@ -2362,8 +2364,16 @@ impl MenuTrigger {
             note: None,
             tone: None,
             leading: None,
+            dot: false,
             selected: false,
         }
+    }
+
+    /// Show a dot in the accent colour over its corner, whatever its face,
+    /// as Zed's user menu has one while an update is ready.
+    pub fn dot(mut self, dot: bool) -> Self {
+        self.dot = dot;
+        self
     }
 
     /// Show `text` on a [`TriggerFace::Picker`] in place of its tag's
@@ -2537,7 +2547,18 @@ impl RenderOnce for MenuTrigger {
                         .child(initial),
                 ),
         };
-        button.tagged(self.tag)
+        let dot = self.dot.then(|| {
+            div()
+                .absolute()
+                .top(px(1.))
+                .right(px(1.))
+                // Set off from the face it overlaps.
+                .p(px(1.5))
+                .rounded_full()
+                .bg(colors.window_background)
+                .child(Dot::new(Tone::Accent))
+        });
+        button.relative().children(dot).tagged(self.tag)
     }
 }
 

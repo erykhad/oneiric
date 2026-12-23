@@ -129,6 +129,16 @@ pub mod selector {
     /// The delete dialog's buttons.
     pub const DELETE_CANCEL: &str = "delete-cancel";
     pub const DELETE_CONFIRM: &str = "delete-confirm";
+    /// The account menu's first item while a version is ready, and the
+    /// buttons of the question before it interrupts agents.
+    pub const UPDATE_RESTART: &str = "update-restart";
+    pub const UPDATE_CANCEL: &str = "update-cancel";
+    pub const UPDATE_CONFIRM: &str = "update-confirm";
+    /// The General page's card of Oneiric itself, its button, and what
+    /// stands in its place while there is none.
+    pub const SETTINGS_UPDATE: &str = "settings-update";
+    pub const SETTINGS_UPDATE_BUTTON: &str = "settings-update-button";
+    pub const SETTINGS_UPDATES: &str = "settings-updates";
     /// The field in a project's or thread's row while it is renamed.
     pub const RENAME_INPUT: &str = "rename-input";
     /// The status bar's button that shows the terminal panel.

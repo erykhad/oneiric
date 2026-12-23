@@ -434,6 +434,9 @@ impl Checks {
     /// Say what a check that brought no version found.
     fn nothing_new(&self, found: Result<ReleaseReport, String>) {
         match found {
+            // What went wrong stays said until the user asks for more.
+            Ok(ReleaseReport::UpToDate | ReleaseReport::NotInRollout { .. })
+                if self.failed.is_some() => {}
             Ok(ReleaseReport::UpToDate | ReleaseReport::NotInRollout { .. }) => {
                 self.shared.say(WireUpdateState::UpToDate {
                     checked_at_ms: (self.options.now_ms)(),

@@ -8,4 +8,5 @@ mod connection;
 mod conversation;
 mod settings_window;
 mod terminal;
+mod updates;
 mod usage_meter;

@@ -42,6 +42,7 @@ pub mod subagents;
 pub mod terminal_preferences;
 pub mod terminals;
 pub mod transcript;
+pub mod updates;
 pub mod usage;
 
 use oneiric_protocol::ThreadId;

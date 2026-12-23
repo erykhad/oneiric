@@ -243,6 +243,12 @@ async fn a_version_that_failed_is_offered_again_only_when_asked() {
     a_while().await;
     assert!(updater.with(|install| install.checks) > 1);
     assert_eq!(updater.with(|install| install.stages), 0);
+    // Nor does a check that finds nothing take back what went wrong.
+    updater.with(|install| install.check = Ok(ReleaseReport::UpToDate));
+    a_while().await;
+    updater.with(|install| install.offer("0.2.0"));
+    let mut late = Watcher::connect(&daemon).await;
+    assert_eq!(late.until(|_| true).await.state, failed);
     client.0.check_for_updates().await.unwrap();
     client.until_ready("0.2.0").await;
 

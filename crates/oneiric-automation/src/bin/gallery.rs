@@ -13,6 +13,10 @@
 //!             settings, settings-modified, settings-problems,
 //!             settings-disconnected, settings-search, settings-appearance,
 //!             settings-auto-resume, settings-auto-resume-off, auto-resume-menu,
+//!             settings-general, settings-general-checking, settings-general-ready,
+//!             settings-general-check-failed, settings-general-failed,
+//!             settings-general-development,
+//!             update-ready, update-menu, update-asking, update-installing, update-failed,
 //!             settings-providers, settings-providers-path, settings-providers-newer,
 //!             settings-providers-too-old, settings-providers-not-found,
 //!             settings-providers-launcher, settings-providers-no-plan,
@@ -60,6 +64,12 @@
 //! `pull-request*` ones its Pull requests panel, as the Git & GitHub page's
 //! boards 5 and 6 draw it (`WorkspaceModel::fixture_pull_requests`).
 //!
+//! `settings-general*` is the settings window's General page in each state
+//! of an update of Oneiric itself, and the `update-*` components are the
+//! workspace: with a version ready (`update-menu` with the account menu
+//! open), asking before it interrupts agents, while the daemon is away for
+//! it, and after it failed.
+//!
 //! `tokens` is the theme's token sheet (`oneiric_ui::theme::preview`);
 //! `usage-meter` is the status bar's usage meter in every state, each
 //! with its tooltip drawn open (`oneiric_ui::components::usage::preview`);
@@ -80,22 +90,25 @@ use gpui_component::Root;
 use oneiric_automation::driver;
 use oneiric_protocol::settings::LogLevel;
 use oneiric_protocol::start::{WireIssueRef, WireStartKind, WireStartPoint};
+use oneiric_protocol::updates::{WireNoUpdates, WireUpdate, WireUpdateState};
 use oneiric_protocol::usage::WireUsageStatus;
 use oneiric_protocol::{
     ProjectId, ThreadId, WireProject, WireSetupFailure, WireSetupStep, WireSetupStepKind,
     WireSetupStepState, WireThread, WireThreadStatus, WireWorktreeSetup, WireWorktreeStatus,
 };
-use oneiric_ui::clock::unix_now_ms;
+use oneiric_ui::clock::{unix_now_ms, utc_offset_ms};
 use oneiric_ui::elements::{frame_root, selector};
 use oneiric_ui::view_model::settings::{
     ClientPreferences, SETTINGS_CHANGED, SectionId, SettingsChange, SettingsModel,
 };
 use oneiric_ui::view_model::start_from::{StartList, StartPick, StartPoints};
+use oneiric_ui::view_model::updates::Now;
 use oneiric_ui::view_model::usage;
 use oneiric_ui::view_model::{
     CommandOutcome, ConnectionStatus, Group, Target, TerminalFixture, WorkspaceModel,
 };
 use oneiric_ui::views::settings::{SETTINGS_WINDOW, SettingsView};
+use oneiric_ui::views::updates::confirm_restart;
 use oneiric_ui::views::{WorkspaceEvent, WorkspaceView};
 use std::path::PathBuf;
 
@@ -110,6 +123,11 @@ const COMPONENTS: &str = "workspace, workspace-empty, first-run, project-without
                           settings, settings-modified, settings-problems, \
                           settings-disconnected, settings-search, settings-appearance, \
                           settings-auto-resume, settings-auto-resume-off, auto-resume-menu, \
+                          settings-general, settings-general-checking, settings-general-ready, \
+                          settings-general-check-failed, settings-general-failed, \
+                          settings-general-development, \
+                          update-ready, update-menu, update-asking, update-installing, \
+                          update-failed, \
                           settings-source-control, settings-source-control-set, \
                           settings-source-control-signed-out, settings-source-control-missing, \
                           thread-setting-up, thread-setup-failed, sidebar-pull-requests, \
@@ -145,6 +163,59 @@ const COMPONENTS: &str = "workspace, workspace-empty, first-run, project-without
                           pull-request-commits, pull-request-changes, pull-request-reviewing, \
                           pull-request-editing, pull-request-replying, pull-request-merged, \
                           pull-requests-not-on-github, pull-requests-loading";
+
+/// How a daemon of 0.1.0 stands with a newer version, in `component`'s
+/// state.
+fn update_fixture(component: &str) -> Option<WireUpdate> {
+    let version = || "0.2.0".to_owned();
+    let state = match component {
+        "settings-general" => WireUpdateState::UpToDate {
+            checked_at_ms: unix_now_ms() - 12 * 60 * 1_000,
+        },
+        "settings-general-checking" => WireUpdateState::Checking,
+        "settings-general-ready" | "update-ready" | "update-menu" | "update-asking" => {
+            WireUpdateState::Ready { version: version() }
+        }
+        "settings-general-check-failed" => WireUpdateState::CheckFailed {
+            reason: "github.com could not be reached (io: failed to lookup address \
+                     information)"
+                .into(),
+        },
+        "settings-general-failed" | "update-failed" => WireUpdateState::InstallFailed {
+            version: version(),
+            reason: "the new daemon (pid 18244) exited before it was ready; see \
+                     C:\\Users\\ada\\AppData\\Local\\Programs\\oneiric\\updates\\logs\\\
+                     oneiricd-0.2.0.log"
+                .into(),
+        },
+        "settings-general-development" => WireUpdateState::Unavailable {
+            reason: WireNoUpdates::Development,
+        },
+        "update-installing" => WireUpdateState::Installing { version: version() },
+        _ => return None,
+    };
+    Some(WireUpdate {
+        version: "0.1.0".into(),
+        state,
+    })
+}
+
+/// The workspace in `component`'s state of an update of Oneiric itself.
+fn updating_workspace(component: &str) -> Option<WorkspaceModel> {
+    let update = update_fixture(component)?;
+    let mut model = WorkspaceModel::fixture_conversation("conversation-done")?;
+    if matches!(component, "update-installing" | "update-failed") {
+        // Its failure is news only to a window that saw it start.
+        model
+            .updates_mut()
+            .show(&update_fixture("update-installing")?);
+    }
+    model.updates_mut().show(&update);
+    if component == "update-installing" {
+        model.set_status(ConnectionStatus::Disconnected("connection closed".into()));
+    }
+    Some(model)
+}
 
 /// The Source Control section (its settings, git and GitHub as the daemon
 /// found them) in `component`'s state.
@@ -228,6 +299,12 @@ enum Component {
     /// The workspace over a model, the pointer over the element with a
     /// selector, so what its row shows on hover does.
     Pointing(Box<WorkspaceModel>, String),
+    /// The workspace over a model, the element with a selector clicked, so
+    /// the menu it opens shows.
+    Clicked(Box<WorkspaceModel>, String),
+    /// The workspace over a model, asking whether to update though this
+    /// many threads are working.
+    Restarting(Box<WorkspaceModel>, u64),
     /// The workspace over a model, with what its terminals show.
     Terminals(Box<WorkspaceModel>, Box<TerminalFixture>),
     /// The settings window's Terminal section, scrolled to a heading.
@@ -247,6 +324,23 @@ fn component(name: &str) -> Option<Component> {
         "approval" => Some(Component::Preview(
             oneiric_ui::components::approval::preview,
         )),
+        "update-menu" => updating_workspace(name)
+            .map(|model| Component::Clicked(Box::new(model), selector::ACCOUNT_BUTTON.to_owned())),
+        "update-asking" => {
+            updating_workspace(name).map(|model| Component::Restarting(Box::new(model), 3))
+        }
+        _ if name.starts_with("update-") => {
+            updating_workspace(name).map(|model| Component::Workspace(Box::new(model), ""))
+        }
+        _ if name.starts_with("settings-general") => update_fixture(name).map(|update| {
+            let ms = unix_now_ms();
+            let now = Now {
+                ms,
+                utc_offset_ms: utc_offset_ms(ms),
+            };
+            let model = SettingsModel::fixture_with_update(update, now);
+            Component::Settings(Box::new(model), "", Some(SectionId::General))
+        }),
         "settings-search" => Some(Component::Settings(
             Box::new(SettingsModel::fixture(LogLevel::Info)),
             "script",
@@ -1070,6 +1164,8 @@ fn main() {
                 | Component::Palette(..)
                 | Component::Draft(..)
                 | Component::Pointing(..)
+                | Component::Clicked(..)
+                | Component::Restarting(..)
                 | Component::Suggesting(..)
                 | Component::Terminals(..)
                 | Component::ScrolledUp(..) => size(px(1200.0), px(720.0)),
@@ -1099,20 +1195,32 @@ fn main() {
                     let settle = matches!(
                         component,
                         Component::Deleting(..)
+                            | Component::Restarting(..)
                             | Component::Palette(..)
                             | Component::Draft(..)
                             | Component::Suggesting(..)
                             | Component::TerminalSettings(..)
                     );
                     if let Some(path) = out {
-                        if let Component::Pointing(_, selector) = &component {
+                        if let Component::Pointing(_, selector) | Component::Clicked(_, selector) =
+                            &component
+                        {
+                            let clicks = matches!(component, Component::Clicked(..));
                             let selector = selector.clone();
                             let handle = window.window_handle();
                             window
                                 .spawn(cx, async move |cx| {
                                     cx.background_executor().timer(DIALOG_SETTLE).await;
-                                    if let Err(err) = point_at(&selector, handle, cx).await {
+                                    let done = if clicks {
+                                        click(&selector, handle, cx).await
+                                    } else {
+                                        point_at(&selector, handle, cx).await
+                                    };
+                                    if let Err(err) = done {
                                         exit_with(&err);
+                                    }
+                                    if clicks {
+                                        cx.background_executor().timer(DIALOG_SETTLE).await;
                                     }
                                     let _ = cx.update(|window, _| {
                                         schedule_capture(window, path);
@@ -1155,7 +1263,7 @@ fn main() {
                             });
                             cx.new(|cx| Root::new(view, window, cx))
                         }
-                        Component::Pointing(model, _) => {
+                        Component::Pointing(model, _) | Component::Clicked(model, _) => {
                             // Before the first frame, so it records it.
                             oneiric_automation::registry::install();
                             let view = cx.new(|cx| WorkspaceView::new(*model, window, cx));
@@ -1192,6 +1300,13 @@ fn main() {
                                 let mut view = WorkspaceView::new(*model, window, cx);
                                 view.start_rename(target, window, cx);
                                 view
+                            });
+                            cx.new(|cx| Root::new(view, window, cx))
+                        }
+                        Component::Restarting(model, threads) => {
+                            let view = cx.new(|cx| WorkspaceView::new(*model, window, cx));
+                            window.defer(cx, move |window, cx| {
+                                confirm_restart(threads, |_| {}, window, cx);
                             });
                             cx.new(|cx| Root::new(view, window, cx))
                         }
@@ -1287,6 +1402,17 @@ async fn point_at(
 ) -> Result<(), String> {
     let frame = driver::fresh_frame(window, cx).await?;
     let (_, gesture) = driver::hover(&frame, selector)?;
+    driver::perform(gesture, window, cx).await
+}
+
+/// Click the element with `selector`.
+async fn click(
+    selector: &str,
+    window: gpui::AnyWindowHandle,
+    cx: &mut gpui::AsyncApp,
+) -> Result<(), String> {
+    let frame = driver::fresh_frame(window, cx).await?;
+    let (_, gesture) = driver::click(&frame, selector)?;
     driver::perform(gesture, window, cx).await
 }
 
