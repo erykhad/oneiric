@@ -16,7 +16,7 @@ use std::io::Read as _;
 use std::path::Path;
 
 use crate::commits::BranchCommits;
-use crate::{Commit, Git, GitError};
+use crate::{Commit, Git, GitError, ORIGIN};
 
 /// The most files a status lists; the rest are only counted
 /// ([`RepoStatus::omitted`]), so a folder of untracked output nobody
@@ -46,8 +46,7 @@ pub struct RepoStatus {
     pub files: Vec<ChangedFile>,
     /// How many more files differ than `files` lists.
     pub omitted: usize,
-    /// The repository's default branch: what `origin/HEAD` names, else
-    /// `main` or `master` if there is one, else `None`.
+    /// The repository's default branch ([`Git::default_branch`]).
     pub default_branch: Option<String>,
     /// Whether it has a remote a branch can be pushed to (ADR 0017).
     pub has_remote: bool,
@@ -141,7 +140,8 @@ impl Git {
     /// The git status of the folder `dir`: [`Status::NotARepository`] if
     /// it is in no repository, an error if git cannot run there (a folder
     /// that does not exist, git refusing a repository it does not trust).
-    pub fn status(&self, dir: &Path) -> Result<Status, GitError> {
+    /// `fallback` is [`Git::default_branch`]'s.
+    pub fn status(&self, dir: &Path, fallback: &str) -> Result<Status, GitError> {
         let porcelain = match self.run(
             dir,
             [
@@ -193,7 +193,7 @@ impl Git {
                 _ => counts.get(&file.path).copied().flatten(),
             };
         }
-        status.default_branch = self.default_branch(dir);
+        status.default_branch = self.default_branch(dir, fallback);
         status.has_remote = self.default_remote(dir)?.is_some();
         // Only the panel's last row needs it: a failure loses that row,
         // not the status. Likewise the history: its failure is shown in
@@ -207,35 +207,25 @@ impl Git {
         Ok(Status::Repository(status))
     }
 
-    /// What `origin/HEAD` names, else `main` or `master` if there is one.
-    pub(crate) fn default_branch(&self, dir: &Path) -> Option<String> {
-        if let Ok(out) = self.run(
-            dir,
-            [
-                "symbolic-ref",
-                "--quiet",
-                "--short",
-                "refs/remotes/origin/HEAD",
-            ],
-        ) {
-            let name = String::from_utf8_lossy(&out).trim().to_owned();
-            if let Some(branch) = name.strip_prefix("origin/") {
-                return Some(branch.to_owned());
-            }
+    /// The default branch of `dir`'s repository: what `origin/HEAD` names,
+    /// else the first there is, here or on `origin`, of `fallback` (the
+    /// user's `git.fallbackBranchName`), `main` and `master`. Whatever needs
+    /// a default branch asks here, so all agree.
+    pub fn default_branch(&self, dir: &Path, fallback: &str) -> Option<String> {
+        if let Ok(Some(known)) = self.origin_default(dir)
+            && let Some(branch) = known.strip_prefix("origin/")
+        {
+            return Some(branch.to_owned());
         }
-        ["main", "master"].into_iter().find_map(|branch| {
-            self.run(
-                dir,
-                [
-                    "rev-parse",
-                    "--verify",
-                    "--quiet",
-                    &format!("refs/heads/{branch}"),
-                ],
-            )
-            .ok()
-            .map(|_| branch.to_owned())
-        })
+        let there = |name: String| self.is_ref(dir, &name).unwrap_or(false);
+        [fallback.trim(), "main", "master"]
+            .into_iter()
+            .filter(|branch| !branch.is_empty())
+            .find(|branch| {
+                there(format!("refs/heads/{branch}"))
+                    || there(format!("refs/remotes/{ORIGIN}/{branch}"))
+            })
+            .map(str::to_owned)
     }
 
     /// The root of the repository `dir` is in.
@@ -431,7 +421,7 @@ mod tests {
     }
 
     fn repo_status(dir: &Path) -> RepoStatus {
-        match git().status(dir).unwrap() {
+        match git().status(dir, "main").unwrap() {
             Status::Repository(status) => status,
             Status::NotARepository => panic!("not a repository"),
         }
@@ -628,6 +618,45 @@ mod tests {
         assert!(status.has_remote);
     }
 
+    /// Where `origin/HEAD` names none, it is the first there is, here or on
+    /// `origin`, of the fallback, `main` and `master`.
+    #[test]
+    fn the_fallback_is_the_default_branch_where_origin_names_none() {
+        let alone = repo();
+        let (git, root) = (git(), alone.path());
+        let default = |dir: &Path, fallback: &str| git.default_branch(dir, fallback);
+        assert_eq!(default(root, "develop").as_deref(), Some("main"));
+        git.run(root, ["branch", "develop"]).unwrap();
+        git.run(root, ["branch", "master"]).unwrap();
+        assert_eq!(default(root, " develop ").as_deref(), Some("develop"));
+        // A name, not anything git can resolve to a commit.
+        for none in ["", "gone", "develop~0", "-h"] {
+            assert_eq!(default(root, none).as_deref(), Some("main"), "{none:?}");
+        }
+        git.run(root, ["branch", "-m", "main", "trunk"]).unwrap();
+        assert_eq!(default(root, "gone").as_deref(), Some("master"));
+        let Status::Repository(status) = git.status(root, "develop").unwrap() else {
+            panic!("a repository");
+        };
+        assert_eq!(status.default_branch.as_deref(), Some("develop"));
+
+        // `origin`'s word goes before it; without that, a branch only
+        // `origin` has counts too.
+        let elsewhere = tempfile::tempdir().unwrap();
+        let clone = elsewhere.path().join("clone");
+        let args = [
+            OsStr::new("clone"),
+            OsStr::new("-q"),
+            root.as_os_str(),
+            clone.as_os_str(),
+        ];
+        git.run(elsewhere.path(), args).unwrap();
+        assert_eq!(default(&clone, "develop").as_deref(), Some("trunk"));
+        git.run(&clone, ["remote", "set-head", "origin", "--delete"])
+            .unwrap();
+        assert_eq!(default(&clone, "develop").as_deref(), Some("develop"));
+    }
+
     #[test]
     fn a_detached_head_has_no_branch() {
         let repo = repo();
@@ -652,13 +681,16 @@ mod tests {
     #[test]
     fn a_folder_in_no_repository_says_so() {
         let plain = tempfile::tempdir().unwrap();
-        assert_eq!(git().status(plain.path()).unwrap(), Status::NotARepository);
+        assert_eq!(
+            git().status(plain.path(), "main").unwrap(),
+            Status::NotARepository
+        );
     }
 
     #[test]
     fn a_folder_that_does_not_exist_is_an_error() {
         let plain = tempfile::tempdir().unwrap();
-        assert!(git().status(&plain.path().join("gone")).is_err());
+        assert!(git().status(&plain.path().join("gone"), "main").is_err());
     }
 
     #[test]

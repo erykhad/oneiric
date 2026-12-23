@@ -3,6 +3,7 @@
 //! Add a test file here as a module; nextest still runs each test in a
 //! process of its own.
 
+mod auto_fetch;
 mod auto_resume;
 mod change_sources;
 mod cli;

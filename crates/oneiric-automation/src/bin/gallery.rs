@@ -50,7 +50,8 @@
 //!             pull-request-editing, pull-request-replying, pull-request-merged,
 //!             pull-requests-not-on-github,
 //!             pull-requests-loading,
-//!             settings-window-layout, title-bar-worktree, title-bar-chevron,
+//!             settings-window-layout, settings-auto-fetch,
+//!             settings-project-git-panel, title-bar-worktree, title-bar-chevron,
 //!             title-bar-names-hidden, title-bar-long, title-bar-tooltip,
 //!             changes-no-diff-stats, changes-commit-collapsed,
 //!             history-absolute, history-iso, history-tooltip
@@ -192,7 +193,8 @@ const COMPONENTS: &str = "workspace, workspace-empty, first-run, project-without
                           pull-request-commits, pull-request-changes, pull-request-reviewing, \
                           pull-request-editing, pull-request-replying, pull-request-merged, \
                           pull-requests-not-on-github, pull-requests-loading, \
-                          settings-window-layout, title-bar-worktree, title-bar-chevron, \
+                          settings-window-layout, settings-auto-fetch, \
+                          settings-project-git-panel, title-bar-worktree, title-bar-chevron, \
                           title-bar-names-hidden, title-bar-long, title-bar-tooltip, \
                           changes-no-diff-stats, changes-commit-collapsed, \
                           history-absolute, history-iso, history-tooltip";
@@ -345,6 +347,7 @@ fn source_control_fixture(component: &str) -> SettingsModel {
         GitSettings {
             setup_script: Some("pnpm install && cp ../shared/.env.local .".into()),
             confirm_default_branch_commit: false,
+            ..GitSettings::default()
         }
     } else {
         GitSettings::default()
@@ -424,8 +427,8 @@ enum Component {
     Restarting(Box<WorkspaceModel>, u64),
     /// The workspace over a model, with what its terminals show.
     Terminals(Box<WorkspaceModel>, Box<TerminalFixture>),
-    /// The settings window's Terminal section, scrolled to a heading.
-    TerminalSettings(Box<SettingsModel>, &'static str),
+    /// A section of the settings window, scrolled to a heading.
+    SettingsAt(Box<SettingsModel>, SectionId, &'static str),
     /// The settings window over a model, with text in its search box, on
     /// a section (`None`: the one it opens on).
     Settings(Box<SettingsModel>, &'static str, Option<SectionId>),
@@ -500,7 +503,11 @@ fn component(name: &str) -> Option<Component> {
                 _ => "Environment",
             };
             let model = SettingsModel::fixture_with_terminal(terminal);
-            Some(Component::TerminalSettings(Box::new(model), heading))
+            Some(Component::SettingsAt(
+                Box::new(model),
+                SectionId::Terminal,
+                heading,
+            ))
         }
         _ if name.starts_with("terminal-") => WorkspaceModel::fixture_terminals(name)
             .map(|(model, shown)| Component::Terminals(Box::new(model), Box::new(shown))),
@@ -525,7 +532,11 @@ fn component(name: &str) -> Option<Component> {
         "settings-project-terminal" => {
             let mut model = SettingsModel::fixture_with_projects();
             model.set_scope(SettingsScope::Project(ProjectId::new(1)));
-            Some(Component::TerminalSettings(Box::new(model), "Environment"))
+            Some(Component::SettingsAt(
+                Box::new(model),
+                SectionId::Terminal,
+                "Environment",
+            ))
         }
         "settings-appearance" => Some(Component::Settings(
             Box::new(SettingsModel::fixture(LogLevel::Info)),
@@ -590,6 +601,21 @@ fn component(name: &str) -> Option<Component> {
             "",
             Some(SectionId::WindowLayout),
         )),
+        "settings-auto-fetch" => {
+            let git = oneiric_protocol::settings::GitSettings {
+                auto_fetch: true,
+                ..Default::default()
+            };
+            let model = Box::new(SettingsModel::fixture_with_git(git));
+            let section = SectionId::WindowLayout;
+            Some(Component::SettingsAt(model, section, "Git panel"))
+        }
+        "settings-project-git-panel" => {
+            let mut model = Box::new(SettingsModel::fixture_with_projects());
+            model.set_scope(SettingsScope::Project(ProjectId::new(1)));
+            let section = SectionId::WindowLayout;
+            Some(Component::SettingsAt(model, section, "Git panel"))
+        }
         "title-bar-chevron"
         | "title-bar-names-hidden"
         | "changes-no-diff-stats"
@@ -1370,7 +1396,7 @@ fn main() {
                     size(SETTINGS_WINDOW.width, px(1060.0))
                 }
                 Component::Settings(..) | Component::Keymap(_) => SETTINGS_WINDOW,
-                Component::TerminalSettings(..) => size(px(960.0), px(980.0)),
+                Component::SettingsAt(..) => size(px(960.0), px(980.0)),
                 Component::Preview(_) => size(px(1280.0), px(980.0)),
             };
             let bounds = Bounds::centered(None, window_size, cx);
@@ -1395,7 +1421,7 @@ fn main() {
                             | Component::Palette(..)
                             | Component::Draft(..)
                             | Component::Suggesting(..)
-                            | Component::TerminalSettings(..)
+                            | Component::SettingsAt(..)
                             | Component::Keymap(_)
                     );
                     if let Some(path) = out {
@@ -1478,11 +1504,11 @@ fn main() {
                             });
                             cx.new(|cx| Root::new(view, window, cx))
                         }
-                        Component::TerminalSettings(model, heading) => {
+                        Component::SettingsAt(model, section, heading) => {
                             let model = cx.new(|_| *model);
                             let view = cx.new(|cx| {
                                 let mut view = SettingsView::new(model, window, cx);
-                                view.open_group(SectionId::Terminal, heading, window, cx);
+                                view.open_group(section, heading, window, cx);
                                 view
                             });
                             cx.new(|cx| Root::new(view, window, cx))

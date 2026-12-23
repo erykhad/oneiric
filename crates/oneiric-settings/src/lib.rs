@@ -550,7 +550,10 @@ mod tests {
         assert_eq!(
             setting_keys(),
             [
+                "git.autoFetch",
+                "git.autoFetchInterval",
                 "git.confirmDefaultBranchCommit",
+                "git.fallbackBranchName",
                 "git.setupScript",
                 "log.level",
                 "providers.claude.autoCompact",

@@ -44,7 +44,7 @@ use std::fs::OpenOptions;
 use std::io;
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[cfg(windows)]
 mod programs;
@@ -392,6 +392,59 @@ impl Spawn {
     }
 }
 
+/// How often [`Spawn::run_within`] looks whether the program is done.
+const POLL: Duration = Duration::from_millis(20);
+
+impl Spawn {
+    /// [`Spawn::run`], for at most `limit`: past it the program and all it
+    /// started are killed, and the error is [`io::ErrorKind::TimedOut`].
+    /// What it left running when it ended is stopped too. As for
+    /// [`Spawn::start_tree`] the program is an absolute path, and it gets
+    /// no input.
+    pub fn run_within(self, limit: Duration) -> io::Result<Finished> {
+        let read = |pipe: Option<Box<dyn io::Read + Send>>| {
+            std::thread::spawn(move || {
+                let mut bytes = Vec::new();
+                if let Some(mut pipe) = pipe {
+                    let _ = pipe.read_to_end(&mut bytes);
+                }
+                bytes
+            })
+        };
+        let mut tree = self.start_tree()?;
+        drop(tree.take_stdin());
+        let stdout = read(tree.take_stdout().map(|pipe| Box::new(pipe) as _));
+        let stderr = read(tree.take_stderr().map(|pipe| Box::new(pipe) as _));
+        let deadline = Instant::now() + limit;
+        let status = loop {
+            if let Some(status) = tree.try_wait()? {
+                break Some(status);
+            }
+            if Instant::now() >= deadline {
+                break None;
+            }
+            std::thread::sleep(POLL);
+        };
+        // Closes the pipes the readers wait on, too.
+        tree.kill()?;
+        let Some(status) = status else {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("it took longer than {} s", limit.as_secs()),
+            ));
+        };
+        let whole = |reader: std::thread::JoinHandle<Vec<u8>>| {
+            let failed = |_| io::Error::other("reading what it printed panicked");
+            reader.join().map_err(failed)
+        };
+        Ok(Finished {
+            code: status.code(),
+            stdout: whole(stdout)?,
+            stderr: whole(stderr)?,
+        })
+    }
+}
+
 /// A process spawned by this crate. Dropping it leaves the process running;
 /// call [`Child::kill`] to stop it. For a process whose descendants must
 /// die with it, use [`Spawn::start_tree`].
@@ -635,8 +688,6 @@ mod windows {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Instant;
-
     use super::*;
 
     /// A command that runs for about `secs` seconds and prints nothing.
@@ -732,6 +783,29 @@ mod tests {
         assert!(!finished.success());
         assert!(String::from_utf8_lossy(&finished.stdout).contains("out"));
         assert!(String::from_utf8_lossy(&finished.stderr).contains("err"));
+    }
+
+    #[test]
+    fn a_run_with_a_limit_captures_output_and_exit_code() {
+        let git = || Spawn::background(resolve_program("git").unwrap());
+        let limit = Duration::from_secs(30);
+        let finished = git().arg("--version").run_within(limit).unwrap();
+        assert!(finished.success());
+        assert!(finished.stdout.starts_with(b"git version "));
+        let refused = git().arg("no-such-command").run_within(limit).unwrap();
+        assert_eq!(refused.code, Some(1));
+        assert!(!refused.stderr.is_empty());
+    }
+
+    #[test]
+    fn a_run_past_its_limit_is_killed() {
+        let program = if cfg!(windows) { "ping" } else { "sleep" };
+        let mut sleeper = sleeper(30);
+        sleeper.program = resolve_program(program).unwrap();
+        let started = Instant::now();
+        let err = sleeper.run_within(Duration::from_millis(200)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(10));
     }
 
     #[test]

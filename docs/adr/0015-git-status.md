@@ -1,6 +1,7 @@
 # 0015: A thread's git status is observed by the daemon and pushed to the client that follows it, never logged
 
-Status: accepted (2026-12-19)
+Status: accepted (2026-12-19; amended 2026-12-23 by ADR 0031: read again
+after a background fetch moved a ref)
 
 ## Context
 
