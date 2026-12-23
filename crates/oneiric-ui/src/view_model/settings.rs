@@ -35,6 +35,7 @@ use oneiric_protocol::settings::{
 };
 use oneiric_protocol::usage::WireProvider;
 
+use super::keymap::{self, COMMAND_IDS, COMMANDS, Command, Group, Keymap};
 use super::terminal_preferences::{
     CUSTOM_LINE_HEIGHT, PREFERENCES, PreferenceControl, PreferenceRow, TerminalPreferences,
 };
@@ -71,6 +72,8 @@ pub enum SettingsChange {
     Theme(ThemeId),
     /// Apply these preferences about terminals and keep them, as the theme.
     Terminal(TerminalPreferences),
+    /// Put these shortcuts in effect and keep them, as the theme.
+    Keymap(Keymap),
     /// Ask the daemon to check every provider's setup again; the result
     /// comes back as the providers' list ([`SettingsModel::show_providers`]).
     CheckProviders,
@@ -162,9 +165,9 @@ pub const SECTIONS: &[SectionDef] = &[
     SectionDef {
         id: SectionId::Keymap,
         label: "Keymap",
-        intro: "The keyboard shortcuts of this app on this device.",
-        keys: &[],
-        groups: &[],
+        intro: "Click a shortcut to change it. Your changes are kept in keymap.json.",
+        keys: &COMMAND_IDS,
+        groups: KEYMAP_GROUPS,
     },
     SectionDef {
         id: SectionId::WindowLayout,
@@ -239,6 +242,29 @@ pub const SECTIONS: &[SectionDef] = &[
     },
 ];
 
+/// The Keymap page's headings, each over its first command.
+const KEYMAP_GROUPS: &[(&str, Option<&str>)] = &{
+    const GROUPS: [Group; 6] = [
+        Group::App,
+        Group::Threads,
+        Group::Panels,
+        Group::TerminalPanel,
+        Group::Terminal,
+        Group::Settings,
+    ];
+    let mut groups = [("", None); GROUPS.len()];
+    let mut at = 0;
+    while at < GROUPS.len() {
+        let mut first = 0;
+        while COMMANDS[first].group as u8 != GROUPS[at] as u8 {
+            first += 1;
+        }
+        groups[at] = (GROUPS[at].label(), Some(COMMANDS[first].id));
+        at += 1;
+    }
+    groups
+};
+
 /// The theme's key: the client preference the Appearance section shows.
 pub const THEME_KEY: &str = "theme";
 
@@ -248,6 +274,7 @@ pub const THEME_KEY: &str = "theme";
 pub struct ClientPreferences {
     pub theme: ThemeId,
     pub terminal: TerminalPreferences,
+    pub keymap: Keymap,
 }
 
 /// One client preference the window shows: its key, its row, and what
@@ -258,18 +285,24 @@ pub enum ClientPreference {
     Theme,
     /// One about terminals.
     Terminal(&'static PreferenceRow),
+    /// A command's shortcuts; the row shows them, and
+    /// [`keymap::recording::Recording`] changes them.
+    Shortcut(&'static Command),
 }
 
 impl ClientPreference {
     /// Every one.
     pub fn all() -> impl Iterator<Item = ClientPreference> {
-        std::iter::once(Self::Theme).chain(PREFERENCES.iter().map(Self::Terminal))
+        std::iter::once(Self::Theme)
+            .chain(PREFERENCES.iter().map(Self::Terminal))
+            .chain(COMMANDS.iter().map(Self::Shortcut))
     }
 
     pub fn key(self) -> &'static str {
         match self {
             Self::Theme => THEME_KEY,
             Self::Terminal(row) => row.key,
+            Self::Shortcut(command) => command.id,
         }
     }
 
@@ -303,6 +336,16 @@ impl ClientPreference {
                 current.terminal.reset(row.key).is_some(),
                 terminal_control(row, &current.terminal),
             ),
+            Self::Shortcut(command) => (
+                command.title,
+                command.about,
+                current.keymap.is_changed(command),
+                RowControl::Keys(current.keymap.of(command.id).cloned().collect()),
+            ),
+        };
+        let note = match self {
+            Self::Shortcut(command) => current.keymap.overruled(command),
+            Self::Theme | Self::Terminal(_) => None,
         };
         Row {
             key: self.key().to_owned(),
@@ -315,7 +358,7 @@ impl ClientPreference {
             modified,
             overridden: None,
             control,
-            note: None,
+            note: note.map(|(text, danger)| ChoiceNote { text, danger }),
             enabled: true,
         }
     }
@@ -331,6 +374,7 @@ impl ClientPreference {
             Self::Theme => ThemeId::from_id(value)
                 .filter(|theme| *theme != current.theme)
                 .map(SettingsChange::Theme),
+            Self::Shortcut(_) => None,
         }
     }
 
@@ -343,7 +387,17 @@ impl ClientPreference {
                 .map(SettingsChange::Terminal),
             Self::Theme => (current.theme != ThemeId::default())
                 .then(|| SettingsChange::Theme(ThemeId::default())),
+            Self::Shortcut(command) => current.keymap.reset(command).map(SettingsChange::Keymap),
         }
+    }
+
+    /// Its keys are what `query` says.
+    fn has_keys(self, query: &str, current: &ClientPreferences) -> bool {
+        let Self::Shortcut(command) = self else {
+            return false;
+        };
+        let mut bindings = current.keymap.of(command.id);
+        bindings.any(|binding| binding.keys.matches(query))
     }
 }
 
@@ -386,6 +440,7 @@ fn terminal_control(row: &PreferenceRow, current: &TerminalPreferences) -> RowCo
 /// notice.
 const THEME_SUBJECT: &str = "Theme";
 const TERMINAL_SUBJECT: &str = "Terminal preference";
+const KEYMAP_SUBJECT: &str = "Shortcut";
 
 /// Where a row's value applies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -507,6 +562,8 @@ pub enum RowControl {
     Text(TextField),
     /// Names, each with a value; `None` until the daemon has sent them.
     Variables(Option<Vec<(String, String)>>),
+    /// The keys that do a command.
+    Keys(Vec<keymap::Binding>),
 }
 
 /// A number to type.
@@ -592,6 +649,12 @@ pub struct Page {
     /// The version control and source control providers the daemon
     /// found, under the rows; `None` on every page but Source Control.
     pub source_control: Option<SourceControl>,
+    /// What the keymap file holds that could not be used; on the Keymap
+    /// page, over the rows.
+    pub keymap_problems: Vec<String>,
+    /// How many commands are not at their default keys, on the Keymap page:
+    /// what resetting them all resets.
+    pub changed_shortcuts: usize,
     pub rows: Vec<Row>,
 }
 
@@ -629,6 +692,8 @@ pub struct SettingsModel {
     /// GitHub (and the user's `git`) as the daemon last sent it on this
     /// connection, for the Source Control section.
     github: Option<WireGithub>,
+    /// What this app's keymap file holds that could not be used.
+    keymap_problems: Vec<String>,
     next_submission: u64,
 }
 
@@ -644,6 +709,7 @@ impl Default for SettingsModel {
             theme_notice: None,
             providers: None,
             github: None,
+            keymap_problems: Vec::new(),
             next_submission: 1,
         }
     }
@@ -735,6 +801,16 @@ impl SettingsModel {
         self.kept(TERMINAL_SUBJECT, result);
     }
 
+    /// How keeping the last shortcut went, as [`Self::theme_saved`].
+    pub fn keymap_saved(&mut self, result: Result<(), String>) {
+        self.kept(KEYMAP_SUBJECT, result);
+    }
+
+    /// The keymap file was read: what of it could not be used, for people.
+    pub fn show_keymap_problems(&mut self, problems: Vec<String>) {
+        self.keymap_problems = problems;
+    }
+
     fn kept(&mut self, what: &str, result: Result<(), String>) {
         self.theme_notice = result
             .err()
@@ -814,7 +890,8 @@ impl SettingsModel {
                     has_problem: section.keys.iter().any(|key| {
                         self.status_of(key)
                             .is_some_and(|status| !status.problems.is_empty())
-                    }),
+                    }) || (id == SectionId::Keymap
+                        && !self.keymap_problems.is_empty()),
                     groups: groups
                         .map(|(label, _)| GroupItem {
                             label,
@@ -861,9 +938,12 @@ impl SettingsModel {
                         &self.status,
                     ));
                 }
+                SectionId::Keymap => {
+                    page.keymap_problems.clone_from(&self.keymap_problems);
+                    page.changed_shortcuts = current.keymap.changed();
+                }
                 SectionId::General
                 | SectionId::Appearance
-                | SectionId::Keymap
                 | SectionId::WindowLayout
                 | SectionId::Terminal => {}
             }
@@ -884,6 +964,8 @@ impl SettingsModel {
                     .into_iter()
                     .chain(texts)
                     .any(|text| text.to_lowercase().contains(&query))
+                    || ClientPreference::at(&row.key)
+                        .is_some_and(|preference| preference.has_keys(&query, &current))
             })
             .collect();
         let intro = match rows.len() {
@@ -938,6 +1020,8 @@ impl SettingsModel {
             notice: (!notices.is_empty()).then(|| notices.join("\n")),
             providers: None,
             source_control: None,
+            keymap_problems: Vec::new(),
+            changed_shortcuts: 0,
             rows,
         }
     }
@@ -1479,6 +1563,7 @@ mod tests {
         match change {
             SettingsChange::Write { id, write } => (id, write),
             SettingsChange::Terminal(_) => panic!("a preference about terminals"),
+            SettingsChange::Keymap(_) => panic!("shortcuts"),
             SettingsChange::Theme(theme) => panic!("a theme change: {theme:?}"),
             SettingsChange::CheckProviders => panic!("a check of the providers"),
         }
@@ -1580,6 +1665,97 @@ mod tests {
                 text.chars().count()
             );
         }
+    }
+
+    /// The Keymap page lists every command under its group's heading.
+    #[test]
+    fn the_keymap_page_lists_every_command_by_group() {
+        let model = SettingsModel::fixture(LogLevel::Info);
+        let page = page(&model, SectionId::Keymap, "");
+        assert_eq!(page.rows.len(), COMMANDS.len());
+        let mut heading = "";
+        for (row, command) in page.rows.iter().zip(COMMANDS) {
+            heading = row.group.unwrap_or(heading);
+            assert_eq!(
+                (row.key.as_str(), heading),
+                (command.id, command.group.label())
+            );
+            assert!(!row.modified && row.enabled, "{}", command.id);
+            assert_eq!(row.note, None);
+        }
+        assert_eq!(page.changed_shortcuts, 0);
+        assert_eq!(page.keymap_problems, Vec::<String>::new());
+    }
+
+    /// A changed shortcut shows its keys now, and resets.
+    #[test]
+    fn a_changed_shortcut_is_marked_and_resets() {
+        let palette = keymap::commands::COMMAND_PALETTE;
+        let default = Keymap::default();
+        let gone = default.of(palette).next().unwrap().clone();
+        let current = ClientPreferences {
+            keymap: default.without(&gone),
+            ..ClientPreferences::default()
+        };
+        let mut model = SettingsModel::fixture(LogLevel::Info);
+        let page = model.page(SectionId::Keymap, "", current.clone());
+        let row = page.rows.iter().find(|row| row.key == palette).unwrap();
+        assert!(row.modified);
+        assert_eq!(row.control, RowControl::Keys(Vec::new()));
+        assert_eq!(page.changed_shortcuts, 1);
+        assert_eq!(
+            model.reset(palette, current),
+            Some(SettingsChange::Keymap(default))
+        );
+    }
+
+    /// The search finds a command by its name and by its keys, beside the
+    /// settings it finds.
+    #[test]
+    fn the_search_finds_shortcuts() {
+        let model = SettingsModel::fixture(LogLevel::Info);
+        let palette = keymap::commands::COMMAND_PALETTE;
+        let found = |query: &str| -> Vec<String> {
+            let rows = page(&model, SectionId::General, query).rows;
+            rows.into_iter().map(|row| row.key).collect()
+        };
+        assert_eq!(found("command palette"), [palette]);
+        let keys = Keymap::default().of(palette).next().unwrap().keys.clone();
+        assert!(found(&keys.label()).contains(&palette.to_owned()));
+        assert!(found(&keys.to_string().replace('-', "+")).contains(&palette.to_owned()));
+        // With other settings.
+        let terminal = found("terminal");
+        assert!(terminal.contains(&"terminal.shell".to_owned()));
+        assert!(terminal.contains(&"terminal_panel::ToggleTerminal".to_owned()));
+        let page = page(&model, SectionId::General, "command palette");
+        assert_eq!(page.rows[0].section, Some("Keymap"));
+    }
+
+    /// What of the keymap file cannot be used shows on its page, which the
+    /// sidebar marks; why a shortcut was not kept shows there too.
+    #[test]
+    fn the_keymap_page_says_what_is_wrong_with_its_file() {
+        let mut model = SettingsModel::fixture(LogLevel::Info);
+        let marked = |model: &SettingsModel| {
+            let sections = model.sections((SectionId::General, None), &HashSet::new(), "");
+            let marked = sections.into_iter().filter(|section| section.has_problem);
+            marked.map(|section| section.id).collect::<Vec<_>>()
+        };
+        assert_eq!(marked(&model), []);
+        model.show_keymap_problems(vec!["“ctrl-” is no key".to_owned()]);
+        assert_eq!(marked(&model), [SectionId::Keymap]);
+        let shown = page(&model, SectionId::Keymap, "").keymap_problems;
+        assert_eq!(shown, ["“ctrl-” is no key"]);
+        assert!(
+            page(&model, SectionId::Appearance, "")
+                .keymap_problems
+                .is_empty()
+        );
+        model.keymap_saved(Err("the disk is full".to_owned()));
+        assert_eq!(
+            page(&model, SectionId::Keymap, "").notice.as_deref(),
+            Some("Shortcut not saved: the disk is full")
+        );
     }
 
     /// The Source Control section's settings: the setup script, typed as

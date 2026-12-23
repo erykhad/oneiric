@@ -26,6 +26,7 @@ use oneiric_ui::views::WorkspaceView;
 pub use oneiric_ui::test_support::{click, composer_text, status_label};
 
 use crate::AppView;
+use crate::keymap_file::KeymapFile;
 use crate::preferences::Preferences;
 
 /// A real daemon (server, engine, SQLite store) on its own runtime.
@@ -113,13 +114,13 @@ pub fn open_root<'a>(
     // The connection thread wakes GPUI tasks from outside the test scheduler.
     cx.executor().allow_parking();
     cx.update(oneiric_ui::init).unwrap();
-    cx.update(crate::app::bind_keys);
     cx.update(crate::app::set_menus);
     let connection = crate::connection::start(daemon.url()).unwrap();
     let mut root = None;
     let (_, cx) = cx.add_window_view(|window, cx| {
         let preferences = Preferences::load(&config_dir);
-        let app = cx.new(|cx| AppView::new(connection, preferences, window, cx));
+        let keymap_file = KeymapFile::load(&config_dir);
+        let app = cx.new(|cx| AppView::new(connection, preferences, keymap_file, window, cx));
         root = Some(app.clone());
         Root::new(app, window, cx)
     });

@@ -22,6 +22,7 @@ use oneiric_protocol::start::WireStartKind;
 use oneiric_protocol::{ThreadId, WireCommand};
 
 use crate::elements::frame_root;
+use crate::view_model::keymap::Keymap;
 use crate::view_model::pull_request_panel::PullRequestRequest;
 use crate::view_model::pull_request_panel::editing::OptionsRequest;
 use crate::view_model::terminals::TerminalRequest;
@@ -139,10 +140,7 @@ pub fn open(
     model: WorkspaceModel,
 ) -> (Entity<WorkspaceView>, Recorder, &mut VisualTestContext) {
     cx.update(crate::init).unwrap();
-    cx.update(|cx| {
-        cx.bind_keys(crate::views::key_bindings());
-        cx.bind_keys(crate::terminal::key_bindings());
-    });
+    cx.update(|cx| crate::keymap::set(Keymap::default(), cx));
     let recorder = Recorder::default();
     let sink = recorder.clone();
     let mut view = None;

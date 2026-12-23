@@ -15,7 +15,6 @@ use std::time::{Duration, Instant};
 
 use gpui::{TestAppContext, VisualTestContext};
 use oneiric::AppView;
-use oneiric::app::OPEN_SETTINGS_KEY;
 use oneiric::preferences::FILE_NAME;
 use oneiric::test_support::{Daemon, click, open_root, wait_for_app};
 use oneiric_ui::elements::selector;
@@ -26,6 +25,13 @@ use oneiric_ui::view_model::settings::{
     ClientPreferences, RowControl, SectionId, SettingsChange, THEME_KEY,
 };
 use oneiric_ui::views::settings::{SettingsEvent, SettingsView};
+
+/// What opens the settings by default.
+pub(super) const OPEN_SETTINGS_KEY: &str = if cfg!(target_os = "macos") {
+    "cmd-,"
+} else {
+    "ctrl-,"
+};
 
 /// The setting these tests change: a switch, on by default.
 const GUARD: &str = "git.confirmDefaultBranchCommit";
@@ -41,12 +47,15 @@ fn shown_guard(app: &AppView, cx: &gpui::App) -> Option<bool> {
 }
 
 /// A selector built at run time, as `click` needs a `'static` one.
-fn leak(selector: String) -> &'static str {
+pub(super) fn leak(selector: String) -> &'static str {
     Box::leak(selector.into_boxed_str())
 }
 
 /// A test context for the open settings window.
-fn settings_window(cx: &mut VisualTestContext, app: &gpui::Entity<AppView>) -> VisualTestContext {
+pub(super) fn settings_window(
+    cx: &mut VisualTestContext,
+    app: &gpui::Entity<AppView>,
+) -> VisualTestContext {
     wait_for_app(cx, app, "the settings window", |app, _| {
         app.settings_window().is_some()
     });

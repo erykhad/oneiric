@@ -32,6 +32,7 @@ pub mod commits;
 pub mod composer;
 pub mod context_meter;
 pub mod git_bar;
+pub mod keymap;
 pub mod mode_choice;
 pub mod model_choice;
 pub mod pull_request;

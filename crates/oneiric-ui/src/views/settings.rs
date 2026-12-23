@@ -14,8 +14,8 @@ use std::collections::{HashMap, HashSet};
 
 use gpui::{
     AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, Hsla, IntoElement,
-    KeyBinding, ParentElement, PathPromptOptions, Pixels, Render, Role, ScrollHandle, SharedString,
-    Size, Styled, Subscription, Window, WindowControlArea, actions, div, prelude::*, px, svg,
+    ParentElement, PathPromptOptions, Pixels, Render, Role, ScrollHandle, SharedString, Size,
+    Styled, Subscription, Window, WindowControlArea, actions, div, prelude::*, px, svg,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
@@ -23,21 +23,24 @@ use gpui_component::switch::Switch;
 use gpui_component::{Disableable as _, Icon, Sizable as _};
 
 use crate::components::{
-    AgentMark, IconButton, MenuTrigger, TRAFFIC_LIGHTS, TriggerFace, WindowCaptions,
+    AgentMark, IconButton, KeyCap, MenuTrigger, TRAFFIC_LIGHTS, TriggerFace, WindowCaptions,
 };
 use crate::elements::{Accessible as _, Tag, selector};
 use crate::theme::{
     ActiveColors as _, BarHeight, ControlSize, HEADING_WEIGHT, IconSize, OneiricColors, Radius,
     RowHeight, StyledTypography as _, TextSize, active_theme, colors_of,
 };
+use crate::view_model::keymap::commands;
 use crate::view_model::settings::card::{CardList, CardMark, StatusCard};
 use crate::view_model::settings::{
-    ChoiceOption, ClientPreferences, GroupItem, OWN_VARIABLES, PROVIDERS_SETUP, Page, PathValue,
-    Row, RowControl, SOURCE_CONTROL_PROVIDERS, SectionId, SectionItem, SettingsChange,
+    ChoiceNote, ChoiceOption, ClientPreferences, GroupItem, OWN_VARIABLES, PROVIDERS_SETUP, Page,
+    PathValue, Row, RowControl, SOURCE_CONTROL_PROVIDERS, SectionId, SectionItem, SettingsChange,
     SettingsModel, ThemeOption, VERSION_CONTROL,
 };
 use crate::view_model::{AgentKind, CommandOutcome, SubmissionId};
 use oneiric_protocol::usage::WireProvider;
+
+mod keymap;
 
 /// What the settings window asks of its owner, which sends changes to the
 /// daemon, applies and keeps the theme, and closes the window.
@@ -64,20 +67,6 @@ actions!(oneiric, [OpenSettings]);
 
 /// The key context of the settings window, for its bindings.
 pub const KEY_CONTEXT: &str = "SettingsWindow";
-
-/// The settings window's keys: Esc closes it, `Ctrl+F` (`Cmd+F` on macOS)
-/// goes to the search box.
-pub fn key_bindings() -> Vec<KeyBinding> {
-    let find = if cfg!(target_os = "macos") {
-        "cmd-f"
-    } else {
-        "ctrl-f"
-    };
-    vec![
-        KeyBinding::new("escape", CloseSettings, Some(KEY_CONTEXT)),
-        KeyBinding::new(find, FocusSearch, Some(KEY_CONTEXT)),
-    ]
-}
 
 /// The window's size when it opens, and the smallest it can be made.
 pub const SETTINGS_WINDOW: Size<Pixels> = Size {
@@ -123,6 +112,8 @@ pub struct SettingsView {
     /// is drawn next.
     scroll: ScrollHandle,
     go_to: Cell<Option<&'static str>>,
+    /// What the Keymap page is in the middle of.
+    editing: keymap::Editing,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -183,6 +174,7 @@ impl SettingsView {
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
             go_to: Cell::new(None),
+            editing: keymap::Editing::default(),
             _subscriptions: subscriptions,
         };
         view.sync_fields(window, cx);
@@ -213,6 +205,7 @@ impl SettingsView {
         }
         self.section = id;
         self.group = None;
+        self.stop_editing(cx);
         self.set_query("", window, cx);
     }
 
@@ -547,15 +540,7 @@ impl SettingsView {
                     ))
                     .flex_1(),
             )
-            .child(key_cap(
-                if cfg!(target_os = "macos") {
-                    "Cmd+F"
-                } else {
-                    "Ctrl+F"
-                },
-                colors,
-                cx,
-            ));
+            .children(crate::keymap::label(commands::FIND_SETTING, cx).map(KeyCap::new));
         let items: Vec<AnyElement> = sections
             .into_iter()
             .flat_map(|item| {
@@ -697,6 +682,8 @@ impl SettingsView {
             notice,
             providers,
             source_control,
+            keymap_problems,
+            changed_shortcuts,
             rows,
         } = model.page(self.section, query, client_preferences(cx));
         let header = div()
@@ -719,9 +706,22 @@ impl SettingsView {
         let plain = |element: AnyElement| -> Part { (None, element) };
         let mut parts = vec![plain(header.into_any_element())];
         if !problems.is_empty() {
-            parts.push(plain(
-                problem_banner(&problems, colors, cx).into_any_element(),
-            ));
+            parts.push(plain(problem_banner(
+                "oneiricd could not use all of settings.json",
+                selector::SETTINGS_PROBLEMS,
+                &problems,
+                colors,
+                cx,
+            )));
+        }
+        if !keymap_problems.is_empty() {
+            parts.push(plain(problem_banner(
+                "Some of keymap.json could not be used",
+                selector::SETTINGS_KEYMAP_PROBLEMS,
+                &keymap_problems,
+                colors,
+                cx,
+            )));
         }
         if let Some(notice) = notice {
             let shown = div()
@@ -731,6 +731,9 @@ impl SettingsView {
                 .child(notice.clone())
                 .tagged(Tag::new(selector::SETTINGS_NOTICE, Role::Status, notice));
             parts.push(plain(shown.into_any_element()));
+        }
+        if changed_shortcuts > 0 {
+            parts.push(plain(self.reset_all(changed_shortcuts, colors, cx)));
         }
         if let Some(list) = providers {
             parts.push(Self::heading(PROVIDERS_SETUP, colors, cx));
@@ -899,6 +902,7 @@ impl SettingsView {
     /// or the theme cards under them, across the row.
     fn row(&self, row: Row, colors: &OneiricColors, cx: &mut Context<Self>) -> AnyElement {
         let (beside, below) = match &row.control {
+            RowControl::Keys(bindings) => return self.shortcut_row(&row, bindings, colors, cx),
             RowControl::Theme(options) => (None, Some(self.themes(&row.key, options, colors, cx))),
             RowControl::Path(value) => (
                 Some(self.path(&row.key, value, row.enabled, colors, cx)),
@@ -1397,6 +1401,26 @@ impl SettingsView {
     }
 }
 
+/// The least a row's text is before its control goes under it.
+const ABOUT_MIN_WIDTH: Pixels = px(260.);
+
+/// What the value of the row at `key` means.
+fn choice_note(key: &str, note: ChoiceNote, colors: &OneiricColors, cx: &App) -> impl IntoElement {
+    div()
+        .typography(TextSize::Meta, cx)
+        .text_color(if note.danger {
+            colors.warning
+        } else {
+            colors.text_secondary
+        })
+        .child(note.text.clone())
+        .tagged(Tag::new(
+            selector::settings_note(key),
+            Role::Status,
+            note.text,
+        ))
+}
+
 /// A row's text: its section (in search results), its title with where it
 /// applies and whether it is modified, what it does, what outranks it, and
 /// its key.
@@ -1413,7 +1437,7 @@ fn about(row: &Row, colors: &OneiricColors, cx: &App) -> impl IntoElement {
         .when(row.modified, |name| name.child(dot(colors.accent)));
     div()
         .flex_1()
-        .min_w(px(260.))
+        .min_w(ABOUT_MIN_WIDTH)
         .flex()
         .flex_col()
         .gap(px(2.))
@@ -1435,22 +1459,7 @@ fn about(row: &Row, colors: &OneiricColors, cx: &App) -> impl IntoElement {
             )
         })
         .when_some(row.note.clone(), |about, note| {
-            let label = note.text.clone();
-            about.child(
-                div()
-                    .typography(TextSize::Meta, cx)
-                    .text_color(if note.danger {
-                        colors.warning
-                    } else {
-                        colors.text_secondary
-                    })
-                    .child(note.text)
-                    .tagged(Tag::new(
-                        selector::settings_note(&row.key),
-                        Role::Status,
-                        label,
-                    )),
-            )
+            about.child(choice_note(&row.key, note, colors, cx))
         })
         .when_some(row.overridden.clone(), |about, overridden| {
             about.child(
@@ -1597,6 +1606,7 @@ fn client_preferences(cx: &App) -> ClientPreferences {
     ClientPreferences {
         theme: active_theme(cx),
         terminal: crate::terminal::preferences(cx),
+        keymap: crate::keymap::current(cx),
     }
 }
 
@@ -1716,22 +1726,14 @@ fn chip(label: &'static str, colors: &OneiricColors, cx: &App) -> impl IntoEleme
         .child(label)
 }
 
-fn key_cap(label: &'static str, colors: &OneiricColors, cx: &App) -> impl IntoElement {
-    div()
-        .flex_none()
-        .h(px(18.))
-        .px(px(5.))
-        .flex()
-        .items_center()
-        .rounded(Radius::Control.px())
-        .border_1()
-        .border_color(colors.border_strong)
-        .typography(TextSize::Meta, cx)
-        .text_color(colors.text_muted)
-        .child(label)
-}
-
-fn problem_banner(problems: &[String], colors: &OneiricColors, cx: &App) -> AnyElement {
+/// What of a file could not be used, tagged `selector`.
+fn problem_banner(
+    headline: &'static str,
+    selector: &'static str,
+    problems: &[String],
+    colors: &OneiricColors,
+    cx: &App,
+) -> AnyElement {
     let summary = problems.join("\n");
     div()
         .mb_2()
@@ -1743,17 +1745,13 @@ fn problem_banner(problems: &[String], colors: &OneiricColors, cx: &App) -> AnyE
         .rounded(Radius::Block.px())
         .bg(colors.error_background)
         .typography(TextSize::Ui, cx)
-        .child(
-            div()
-                .text_color(colors.error)
-                .child("oneiricd could not use all of settings.json"),
-        )
+        .child(div().text_color(colors.error).child(headline))
         .children(problems.iter().map(|problem| {
             div()
                 .text_color(colors.text_secondary)
                 .child(problem.clone())
         }))
-        .tagged(Tag::new(selector::SETTINGS_PROBLEMS, Role::Status, summary))
+        .tagged(Tag::new(selector, Role::Status, summary))
         .into_any_element()
 }
 

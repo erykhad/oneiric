@@ -88,10 +88,10 @@ use std::time::Instant;
 use gpui::{
     Action, Anchor, AnyElement, App, AppContext as _, Context, DismissEvent, Entity, EventEmitter,
     ExternalPaths, FocusHandle, Focusable, FollowMode, InteractiveElement as _, IntoElement,
-    KeyBinding, Keystroke, ListAlignment, ListState, Menu, MenuItem, OsAction, OwnedMenu,
-    OwnedMenuItem, ParentElement, PathPromptOptions, Pixels, Render, Role, SharedString, Size,
-    StatefulInteractiveElement as _, Styled, Subscription, Task, UniformListScrollHandle,
-    WeakEntity, Window, actions, div, prelude::FluentBuilder as _, px, size,
+    ListAlignment, ListState, Menu, MenuItem, OsAction, OwnedMenu, OwnedMenuItem, ParentElement,
+    PathPromptOptions, Pixels, Render, Role, SharedString, Size, StatefulInteractiveElement as _,
+    Styled, Subscription, Task, UniformListScrollHandle, WeakEntity, Window, actions, div,
+    prelude::FluentBuilder as _, px, size,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::command::{Command, CommandGroup, CommandItem, CommandState};
@@ -123,14 +123,16 @@ use crate::clock::{unix_now_ms, utc_offset_ms};
 use crate::components::{
     ActionButton, AgentMark, Approval, Bar, Dot, EmptyState, IconButton, ListRow, MenuTrigger,
     Notice, Pane, PanelTabs, PlaceholderRow, SearchBox, StatusBar, TitleBar, TriggerFace,
-    UsageIndicator, key_text,
+    UsageIndicator,
 };
 use crate::elements::{Accessible as _, Tag, selector};
+use crate::keymap;
 use crate::theme::{
     ActiveColors as _, Color, ControlSize, HEADING_WEIGHT, IconSize, RowHeight,
     StyledTypography as _, TextSize,
 };
 use crate::view_model::cards::{PendingAsk, plan_answer};
+use crate::view_model::keymap::commands;
 use crate::view_model::start_from::{NoStartPoints, StartPoints};
 use crate::view_model::transcript::Row as TranscriptRow;
 use crate::view_model::{
@@ -227,23 +229,19 @@ actions!(
     workspace,
     [
         /// Rename what is selected: the thread shown, or the project a new
-        /// thread is being written in. Bound to F2.
+        /// thread is being written in.
         Rename,
         /// Rename the thread shown (Thread › Rename); available only while
         /// a thread is selected.
         RenameThread,
         /// Delete the thread shown, after asking; available only while a
         /// thread is selected (a project is deleted from its row's menu).
-        /// Bound to Del, and to Ctrl+Backspace (Cmd+Shift+Backspace on
-        /// macOS) as in Zed's sidebar.
         Delete,
         /// Archive the thread shown (Thread › Archive thread); available
-        /// only while a thread is selected. Bound to Shift+Backspace, as in
-        /// Zed's sidebar.
+        /// only while a thread is selected.
         ArchiveThread,
         /// Show the archive in the sidebar, or the projects again, as the
-        /// clock in its footer does. Bound to Ctrl+G (Cmd+G on macOS), as
-        /// Zed's thread history is.
+        /// clock in its footer does.
         ToggleArchive,
         /// Start a new thread where the selection is
         /// ([`WorkspaceModel::current_group`]).
@@ -254,83 +252,19 @@ actions!(
         ToggleSidebar,
         /// Show or hide the right pane.
         ToggleRightPanel,
-        /// Open the command palette. Bound to Ctrl+K (Cmd+K on macOS).
+        /// Open the command palette.
         CommandPalette,
         /// Stop the selected thread's running turn, as its Stop button
-        /// does. Bound to Ctrl+. (Cmd+. on macOS).
+        /// does.
         StopTurn,
         /// Quit the app; the app handles it.
         Quit
     ]
 );
 
-/// The key context of the workspace, for its bindings.
+/// The key context of the workspace, for its bindings
+/// ([`crate::view_model::keymap::Context`]).
 pub const KEY_CONTEXT: &str = "Workspace";
-/// Where the keys that archive or delete a row act: the workspace, but
-/// never while a text field (gpui-component's `Input`, anywhere in the
-/// focus path) has focus, so Backspace with a modifier only ever edits
-/// text there, on every platform.
-const ROW_KEY_CONTEXT: &str = "Workspace && !Input && !Terminal";
-/// Where the workspace's other keys act: anywhere but in a terminal, whose
-/// program may know them.
-const SHORTCUT_CONTEXT: &str = "Workspace && !Terminal";
-
-/// A keystroke with the platform's main modifier: Cmd on macOS, Ctrl
-/// elsewhere.
-macro_rules! secondary {
-    ($key:literal) => {
-        if cfg!(target_os = "macos") {
-            concat!("cmd-", $key)
-        } else {
-            concat!("ctrl-", $key)
-        }
-    };
-}
-
-/// The keystroke that opens the command palette (Ctrl+K, Cmd+K on macOS).
-const COMMAND_PALETTE_KEY: &str = secondary!("k");
-/// The keystroke that adds a project (Ctrl+O, Cmd+O on macOS).
-const ADD_PROJECT_KEY: &str = secondary!("o");
-/// The keystroke that stops the selected thread's turn (Ctrl+., Cmd+. on
-/// macOS), as the design's Stop button names it.
-const STOP_TURN_KEY: &str = secondary!(".");
-/// Zed's sidebar keys: Ctrl+G (Cmd+G) shows or hides the thread history,
-/// Shift+Backspace archives the thread shown, and Ctrl+Backspace
-/// (Cmd+Shift+Backspace on macOS) deletes it.
-const TOGGLE_ARCHIVE_KEY: &str = secondary!("g");
-const ARCHIVE_THREAD_KEY: &str = "shift-backspace";
-const DELETE_THREAD_KEY: &str = if cfg!(target_os = "macos") {
-    "cmd-shift-backspace"
-} else {
-    "ctrl-backspace"
-};
-
-/// How a key cap shows `keys` ([`crate::components::key_text`]).
-fn key_label(keys: &'static str) -> SharedString {
-    Keystroke::parse(keys).map_or_else(|_| keys.into(), |keystroke| key_text(&keystroke))
-}
-
-/// The workspace's keys: F2 renames what is selected, Del or
-/// Ctrl+Backspace deletes it (after asking), Shift+Backspace archives it,
-/// Ctrl+G shows or hides the archive, Ctrl+K opens the command palette,
-/// Ctrl+O adds a project, Ctrl+. stops the selected thread's turn, and
-/// Ctrl+` shows or hides its terminals. A field that has focus takes Del
-/// and Backspace first, and a terminal every key but its panel's.
-pub fn key_bindings() -> Vec<KeyBinding> {
-    let mut bindings = vec![
-        KeyBinding::new("f2", Rename, Some(SHORTCUT_CONTEXT)),
-        KeyBinding::new("delete", Delete, Some(SHORTCUT_CONTEXT)),
-        KeyBinding::new(DELETE_THREAD_KEY, Delete, Some(ROW_KEY_CONTEXT)),
-        KeyBinding::new(ARCHIVE_THREAD_KEY, ArchiveThread, Some(ROW_KEY_CONTEXT)),
-        KeyBinding::new(TOGGLE_ARCHIVE_KEY, ToggleArchive, Some(SHORTCUT_CONTEXT)),
-        KeyBinding::new(COMMAND_PALETTE_KEY, CommandPalette, Some(SHORTCUT_CONTEXT)),
-        KeyBinding::new(ADD_PROJECT_KEY, AddProject, Some(SHORTCUT_CONTEXT)),
-        KeyBinding::new(STOP_TURN_KEY, StopTurn, Some(SHORTCUT_CONTEXT)),
-    ];
-    bindings.extend(terminals::key_bindings());
-    bindings
-}
-
 /// The app's menus, for `cx.set_menus`: the title bar draws them on
 /// Windows behind its hamburger (as Zed's does), macOS shows them in its
 /// menu bar. Each item is
@@ -1872,7 +1806,7 @@ impl WorkspaceView {
                         ADD_PROJECT_LABEL,
                     ))
                     .subtle()
-                    .keys(key_label(ADD_PROJECT_KEY))
+                    .when_some(keymap::label(commands::ADD_PROJECT, cx), ActionButton::keys)
                     .full_width()
                     .on_click(
                         cx.listener(|this, _, window, cx| this.pick_project_folder(window, cx)),
