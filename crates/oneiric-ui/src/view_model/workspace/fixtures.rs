@@ -2271,14 +2271,22 @@ impl WorkspaceModel {
                 ]));
                 Some(model)
             }
+            // The canvas's sidebar: the project's open pull requests and
+            // issues under its threads.
+            "sidebar-open-items" => {
+                let mut model = Self::fixture_github("sidebar-pull-requests")?;
+                model.select_thread(ThreadId::new(4));
+                model.set_open_items(ProjectId::new(1), crate::view_model::open_items::fixture());
+                Some(model)
+            }
             _ => None,
         }
     }
 }
 
 /// Where pull requests show, as the gallery renders it: the sidebar's
-/// rows.
-pub const GITHUB_FIXTURES: [&str; 1] = ["sidebar-pull-requests"];
+/// rows, and the open items under them.
+pub const GITHUB_FIXTURES: [&str; 2] = ["sidebar-pull-requests", "sidebar-open-items"];
 
 /// The Changes tab's states the gallery renders: files changed, a clean
 /// worktree behind its upstream, a folder in no repository, a list

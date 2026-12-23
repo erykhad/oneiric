@@ -3,8 +3,9 @@
 //! what is attached as chips over the field, and under it a toolbar: at its
 //! start what adds to the message (`+` files, `@` mentions, `/` commands),
 //! the permission mode and, for a draft in a repository, the issue it
-//! starts from; at its end the model with how hard it thinks, how full the
-//! thread's context is, and Send or Stop. Typing `@` or `/` opens a list
+//! starts from; at its end how full the thread's context is, what a draft
+//! runs, the model with how hard it thinks (`model_picker`), and Send or
+//! Stop. Typing `@` or `/` opens a list
 //! over the box, which the field's own keys move through.
 //!
 //! The words, the chips and the lists' rows come from
@@ -37,7 +38,7 @@ use super::{
     SHIELD_ICON, STOP_TURN_LABEL, StopTurn, TERMINAL_ICON, WorkspaceEvent, WorkspaceView, X_ICON,
     described_item, setup,
 };
-use crate::components::{AgentMark, IconButton, MenuTrigger, SendButton, StopButton, TriggerFace};
+use crate::components::{IconButton, MenuTrigger, SendButton, StopButton, TriggerFace};
 use crate::elements::{Accessible as _, Tag, selector};
 use crate::theme::{
     ActiveColors as _, Color, ControlSize, Elevation, IconSize, Radius, StyledTypography as _,
@@ -48,7 +49,7 @@ use crate::view_model::composer::{
     attachment_at, origin_note,
 };
 use crate::view_model::start_from::StartList;
-use crate::view_model::{AgentKind, MESSAGE_PLACEHOLDER, NEW_THREAD_LABEL, TASK_PLACEHOLDER, Tone};
+use crate::view_model::{MESSAGE_PLACEHOLDER, NEW_THREAD_LABEL, TASK_PLACEHOLDER, Tone};
 
 /// A draft's choice of what its thread runs.
 const RUNS_CLAUDE_LABEL: &str = "Claude";
@@ -61,9 +62,6 @@ const SLASH_ICON: &str = "icons/slash.svg";
 const ATTACH_LABEL: &str = "Attach files";
 const MENTION_LABEL: &str = "Mention a file or issue";
 const COMMANDS_LABEL: &str = "Commands and skills";
-/// The headings in the model picker's menu, once it offers levels too.
-const MODEL_HEADING: &str = "Model";
-const EFFORT_HEADING: &str = "Effort";
 /// The keys that send and that start a line, as the hint names them.
 const SEND_KEY: &str = "Enter";
 const SEND_HINT: &str = " send · ";
@@ -530,7 +528,7 @@ impl WorkspaceView {
         self.emit_submitted(submitted, cx);
     }
 
-    fn choose_effort(&mut self, effort: Option<&str>, cx: &mut Context<Self>) {
+    pub(super) fn choose_effort(&mut self, effort: Option<&str>, cx: &mut Context<Self>) {
         let submitted = self.model.choose_effort(effort);
         self.emit_submitted(submitted, cx);
     }
@@ -909,7 +907,7 @@ impl WorkspaceView {
             .mx_1p5()
             .bg(cx.colors().border_variant);
         let mode = self.render_mode_picker(cx);
-        let model = self.render_model_picker(cx);
+        let model = self.render_model_picker(kind, cx);
         let ring = (kind == ComposerKind::Message)
             .then(|| self.render_context(cx))
             .flatten();
@@ -927,7 +925,6 @@ impl WorkspaceView {
             .flex_wrap()
             .items_center()
             .gap_0p5()
-            .children(runs)
             .when(to_claude, |toolbar| {
                 toolbar
                     .child(attach)
@@ -943,8 +940,9 @@ impl WorkspaceView {
                     .flex()
                     .items_center()
                     .gap_0p5()
-                    .children(model.filter(|_| to_claude))
                     .children(ring)
+                    .children(runs)
+                    .children(model.filter(|_| to_claude))
                     .child(div().flex_none().ml_1p5().child(send)),
             )
             .into_any_element()
@@ -1031,63 +1029,6 @@ impl WorkspaceView {
             )
         })
         .into_any_element()
-    }
-
-    /// The model the thread runs and how hard it thinks, on a button that
-    /// opens the models and levels to choose from; nothing while no models
-    /// are known.
-    fn render_model_picker(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let choice = self.model.model_choice()?;
-        let view = cx.entity().downgrade();
-        let name = match &choice.effort {
-            Some(effort) => format!("Model: {}, {effort} effort", choice.label),
-            None => format!("Model: {}", choice.label),
-        };
-        let trigger = MenuTrigger::new(
-            Tag::new(selector::MODEL_PICKER, Role::Button, name),
-            TriggerFace::Picker,
-        )
-        .text(choice.label.clone())
-        .note(choice.effort.clone())
-        .leading(AgentMark::new(AgentKind::ClaudeCode));
-        Some(
-            trigger
-                .dropdown_menu_with_anchor(Anchor::BottomRight, move |menu, _, _| {
-                    let levels = !choice.efforts.is_empty();
-                    let menu = menu
-                        .check_side(gpui_component::Side::Right)
-                        .when(levels, |menu| menu.label(MODEL_HEADING));
-                    let menu = choice.options.iter().fold(menu, |menu, option| {
-                        let view = view.clone();
-                        let value = option.value.clone();
-                        menu.item(
-                            described_item(
-                                option.label.clone(),
-                                option.description.clone().map(Into::into),
-                            )
-                            .checked(option.checked)
-                            .on_click(move |_, _, cx| {
-                                let _ = view.update(cx, |this, cx| this.choose_model(&value, cx));
-                            }),
-                        )
-                    });
-                    let menu = menu.when(levels, |menu| menu.separator().label(EFFORT_HEADING));
-                    choice.efforts.iter().fold(menu, |menu, option| {
-                        let view = view.clone();
-                        let value = option.value.clone();
-                        menu.item(
-                            described_item(option.label.clone(), None)
-                                .checked(option.checked)
-                                .on_click(move |_, _, cx| {
-                                    let _ = view.update(cx, |this, cx| {
-                                        this.choose_effort(value.as_deref(), cx);
-                                    });
-                                }),
-                        )
-                    })
-                })
-                .into_any_element(),
-        )
     }
 
     /// How full the thread's context is: a ring, the numbers under the

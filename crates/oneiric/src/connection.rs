@@ -34,6 +34,7 @@ use oneiric_protocol::composer::{WireFoundFile, WirePlace, WireSlashCommand};
 use oneiric_protocol::git::{
     WireChangeSources, WireChangesSource, WireGitStatus, WireSourceChanges,
 };
+use oneiric_protocol::open_items::{WireOpenItemKind, WireOpenItems};
 use oneiric_protocol::providers::WireProviderStatus;
 use oneiric_protocol::pull_requests::{
     WireDetailOptions, WirePullRequestChanges, WirePullRequestList, WirePullRequestView,
@@ -214,6 +215,12 @@ pub enum Update {
         thread_id: ThreadId,
         list: WirePullRequestList,
     },
+    /// The open pull requests and issues of the project followed
+    /// ([`CommandSender::watch_open_items`]), as far as they were read.
+    OpenItems {
+        project_id: ProjectId,
+        items: WireOpenItems,
+    },
     /// What became of request `id` on pull request `key`
     /// ([`CommandSender::act_on_pull_request`]).
     PullRequestActed {
@@ -285,6 +292,9 @@ enum Submission {
     CheckProviders,
     /// Read the pull requests again; nothing replies but them.
     RefreshPullRequests,
+    /// Read the next page of this kind of a project's open items; nothing
+    /// replies but them.
+    ReadMoreOpenItems(ProjectId, WireOpenItemKind),
     /// Do this to a pull request.
     ActOnPullRequest(PullRequestRequest),
     /// Read what a pull request's detail can be set to.
@@ -314,6 +324,8 @@ enum Submission {
     /// Follow this thread's pull requests, this one of them (or none), and
     /// its diffs or not; kept across reconnects.
     FollowPullRequests(Followed),
+    /// Follow this project's open items (or none); kept across reconnects.
+    FollowOpenItems(Option<ProjectId>),
     /// Read the page of a thread's turns before `before`.
     ReadTranscript {
         thread_id: ThreadId,
@@ -403,12 +415,14 @@ impl Submission {
             | Submission::CheckProviders
             | Submission::Reconnect
             | Submission::RefreshPullRequests
+            | Submission::ReadMoreOpenItems(..)
             | Submission::StageFiles { .. }
             | Submission::ReadChanges { .. }
             | Submission::ReadChangeSources(_)
             | Submission::Follow(_)
             | Submission::FollowSubagent(_)
             | Submission::FollowPullRequests(..)
+            | Submission::FollowOpenItems(_)
             | Submission::ReadTranscript { .. } => None,
         }
     }
@@ -619,6 +633,19 @@ impl CommandSender {
         let _ = self.submit(Submission::FollowPullRequests(followed));
     }
 
+    /// Follow the open pull requests and issues of `project_id`'s
+    /// repository (`None`: stop): they arrive as [`Update::OpenItems`],
+    /// now, every minute and after every reconnect.
+    pub fn watch_open_items(&self, project_id: Option<ProjectId>) {
+        let _ = self.submit(Submission::FollowOpenItems(project_id));
+    }
+
+    /// Read the next page of `kind` of the open items followed; they
+    /// arrive as [`Update::OpenItems`]. Dropped while not connected.
+    pub fn read_more_open_items(&self, project_id: ProjectId, kind: WireOpenItemKind) {
+        let _ = self.submit(Submission::ReadMoreOpenItems(project_id, kind));
+    }
+
     /// Ask for the page of `thread_id`'s turns before `before`; it arrives
     /// as [`Update::TranscriptPage`], if the connection holds.
     pub fn read_transcript(&self, thread_id: ThreadId, before: u64) {
@@ -727,12 +754,14 @@ pub fn start(url: String) -> std::io::Result<Connection> {
 
 /// What the UI follows, followed again on every connection: a thread's
 /// transcript (with its tasks), a subagent, the Pull requests panel's
-/// thread and pull request, and a thread's terminals.
+/// thread and pull request, a project's open items, and a thread's
+/// terminals.
 #[derive(Debug, Default)]
 struct Following {
     thread: Option<ThreadId>,
     subagent: Option<(ThreadId, String)>,
     pull_requests: Followed,
+    open_items: Option<ProjectId>,
     terminals: Option<ThreadId>,
 }
 
@@ -841,6 +870,11 @@ async fn serve(
     {
         return Stop::Lost(err.to_string());
     }
+    if following.open_items.is_some()
+        && let Err(err) = client.watch_open_items(following.open_items).await
+    {
+        return Stop::Lost(err.to_string());
+    }
     if following.terminals.is_some()
         && let Err(err) = client.watch_terminals(following.terminals).await
     {
@@ -937,6 +971,9 @@ async fn serve(
                     Ok(Incoming::Message(ServerMessage::PullRequests { thread_id, list })) => {
                         Update::PullRequests { thread_id, list }
                     }
+                    Ok(Incoming::Message(ServerMessage::OpenItems { project_id, items })) => {
+                        Update::OpenItems { project_id, items }
+                    }
                     Ok(Incoming::Message(ServerMessage::PullRequest { thread_id, number, view })) => {
                         Update::PullRequest { thread_id, number, view }
                     }
@@ -1014,6 +1051,13 @@ async fn serve(
                     Submission::FollowPullRequests(followed) => {
                         following.pull_requests = followed;
                         watch(&mut client, followed).await
+                    }
+                    Submission::FollowOpenItems(project_id) => {
+                        following.open_items = project_id;
+                        client.watch_open_items(project_id).await
+                    }
+                    Submission::ReadMoreOpenItems(project_id, kind) => {
+                        client.read_more_open_items(project_id, kind).await
                     }
                     Submission::FollowTerminals(thread_id) => {
                         following.terminals = thread_id;
@@ -1146,9 +1190,18 @@ async fn watch(
     client: &mut Client<Origin>,
     followed: Followed,
 ) -> Result<(), oneiric_client::ClientError> {
-    client
-        .watch_pull_requests(followed.thread_id, followed.number, followed.changes)
-        .await
+    match (followed.thread_id, followed.number) {
+        (Some(thread_id), Some(number)) if followed.of_origin => {
+            client
+                .watch_pull_request_of_origin(thread_id, number, followed.changes)
+                .await
+        }
+        (thread_id, number) => {
+            client
+                .watch_pull_requests(thread_id, number, followed.changes)
+                .await
+        }
+    }
 }
 
 /// The size a terminal opens in: the view that shows it gives it its own at
@@ -1291,6 +1344,7 @@ async fn refusing<T>(
                     Submission::Follow(thread_id) => following.thread = thread_id,
                     Submission::FollowSubagent(subagent) => following.subagent = subagent,
                     Submission::FollowPullRequests(followed) => following.pull_requests = followed,
+                    Submission::FollowOpenItems(project_id) => following.open_items = project_id,
                     Submission::FollowTerminals(thread_id) => following.terminals = thread_id,
                     // An earlier page, a check of the providers and a git
                     // status refresh are dropped: the next connection sends

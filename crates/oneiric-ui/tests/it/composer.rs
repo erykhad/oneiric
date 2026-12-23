@@ -585,6 +585,7 @@ fn a_new_worktree_and_its_base_branch_are_picked_under_the_input_box(cx: &mut Te
     let branch = WireStartPoint::Branch {
         name: "release/2".into(),
         local: false,
+        commit: None,
     };
     answer(&view, &recorder, cx, repository(vec![branch]));
     cx.simulate_keystrokes("down enter");
@@ -652,7 +653,11 @@ fn give_models(view: &Entity<WorkspaceView>, cx: &mut VisualTestContext) {
         sign_in: WireSignIn::Unknown,
         models: models
             .map(|(value, label)| WireModel {
-                efforts: Vec::new(),
+                efforts: if value == "opus" {
+                    ["low", "high"].map(Into::into).into()
+                } else {
+                    Vec::new()
+                },
                 value: value.into(),
                 label: label.into(),
                 description: None,
@@ -675,7 +680,8 @@ fn the_model_is_picked_in_the_input_box(cx: &mut TestAppContext) {
     );
     give_models(&view, cx);
     click(cx, selector::MODEL_PICKER);
-    cx.simulate_keystrokes("down down enter");
+    // The first model is highlighted as it opens.
+    cx.simulate_keystrokes("down enter");
     cx.run_until_parked();
     assert!(recorder.sent().is_empty(), "kept for the thread");
     click(cx, selector::COMPOSER_INPUT);
@@ -689,7 +695,85 @@ fn the_model_is_picked_in_the_input_box(cx: &mut TestAppContext) {
 
     click(cx, "thread-row-1");
     click(cx, selector::MODEL_PICKER);
-    cx.simulate_keystrokes("down down enter");
+    cx.simulate_keystrokes("down enter");
+    cx.run_until_parked();
+    assert_eq!(
+        recorder.sent().last(),
+        Some(&WireCommand::SetThreadModel {
+            thread_id: ThreadId::new(1),
+            model: Some("opus".into()),
+        })
+    );
+}
+
+/// The picker is right before the send button. It lists the provider's
+/// models beside it, finds one as it is typed, and offers how hard a model
+/// that takes a level thinks.
+#[gpui::test]
+fn the_model_picker_searches_and_sets_the_effort(cx: &mut TestAppContext) {
+    let (view, recorder, cx) = open(cx, WorkspaceModel::fixture(1));
+    give_models(&view, cx);
+    click(cx, "thread-row-1");
+    let picker = cx.debug_bounds(selector::MODEL_PICKER).unwrap();
+    let send = cx.debug_bounds(selector::SEND_MESSAGE_BUTTON).unwrap();
+    assert!(send.left() - picker.right() <= gpui::px(10.));
+
+    let claude: &'static str = selector::model_provider("Claude").leak();
+    assert!(cx.debug_bounds(claude).is_none());
+    click(cx, selector::MODEL_PICKER);
+    assert!(cx.debug_bounds(claude).is_some());
+    let high: &'static str = selector::model_effort(Some("high")).leak();
+    assert!(cx.debug_bounds(high).is_none(), "the default takes none");
+    cx.simulate_input("opu");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    let thread_id = ThreadId::new(1);
+    assert_eq!(
+        recorder.sent(),
+        [WireCommand::SetThreadModel {
+            thread_id,
+            model: Some("opus".into()),
+        }]
+    );
+    assert!(cx.debug_bounds(claude).is_none(), "it closed");
+
+    cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.set_model_setting(Some("opus".into()), cx)
+        })
+    });
+    cx.run_until_parked();
+    click(cx, selector::MODEL_PICKER);
+    click(cx, high);
+    assert_eq!(
+        recorder.sent().last(),
+        Some(&WireCommand::SetThreadEffort {
+            thread_id,
+            effort: Some("high".into()),
+        })
+    );
+    // Esc closes it.
+    click(cx, selector::MODEL_PICKER);
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds(claude).is_none());
+}
+
+/// The picker opens on the model in effect, so Enter alone keeps it.
+#[gpui::test]
+fn the_model_picker_opens_on_the_model_in_effect(cx: &mut TestAppContext) {
+    let (view, recorder, cx) = open(cx, WorkspaceModel::fixture(1));
+    give_models(&view, cx);
+    click(cx, "thread-row-1");
+    cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.set_model_setting(Some("opus".into()), cx)
+        })
+    });
+    cx.run_until_parked();
+    click(cx, selector::MODEL_PICKER);
+    cx.simulate_keystrokes("enter");
     cx.run_until_parked();
     assert_eq!(
         recorder.sent().last(),

@@ -19,7 +19,7 @@ use oneiric_core::{IssueRef, ProjectRoot, StartFrom};
 use oneiric_git::{Checkout, Git, ORIGIN};
 use oneiric_github::{Gh, IssueText, Repo};
 use oneiric_protocol::ServerMessage;
-use oneiric_protocol::start::{WireStartKind, WireStartPoint};
+use oneiric_protocol::start::{WireBranchCommit, WireStartKind, WireStartPoint};
 
 /// The most start points one `find_start_points` lists.
 pub(crate) const MAX_START_POINTS: usize = 20;
@@ -266,6 +266,11 @@ pub(crate) async fn find(
                 .map(|branch| WireStartPoint::Branch {
                     name: branch.name,
                     local: branch.local,
+                    commit: branch.commit.map(|commit| WireBranchCommit {
+                        author: commit.author,
+                        committed_at_ms: commit.committed_at_ms,
+                        subject: commit.subject,
+                    }),
                 })
                 .collect()
         }

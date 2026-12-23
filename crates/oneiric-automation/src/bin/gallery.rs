@@ -104,7 +104,7 @@ const COMPONENTS: &str = "workspace, workspace-empty, first-run, project-without
                           thread-selected, thread-running, thread-needs-approval, thread-queued, \
                           thread-queue-sending, thread-queue-paused, sidebar-archived-finishing, project-renaming, \
                           thread-renaming, thread-setup-progress, thread-setup-failed-retry, \
-                          sidebar-archived, delete-project, delete-thread, command-palette, \
+                          sidebar-archived, delete-project, delete-thread, command-palette, model-picker, model-picker-draft, \
                           composer-in-project, composer-typed, \
                           composer-rejected, composer-not-sent, \
                           settings, settings-modified, settings-overridden, settings-problems, \
@@ -112,7 +112,7 @@ const COMPONENTS: &str = "workspace, workspace-empty, first-run, project-without
                           settings-auto-resume, settings-auto-resume-off, auto-resume-menu, \
                           settings-source-control, settings-source-control-set, \
                           settings-source-control-signed-out, settings-source-control-missing, \
-                          thread-setting-up, thread-setup-failed, sidebar-pull-requests, \
+                          thread-setting-up, thread-setup-failed, sidebar-pull-requests, sidebar-open-items, \
                           settings-providers, settings-providers-path, settings-providers-newer, \
                           settings-providers-too-old, settings-providers-not-found, \
                           settings-providers-launcher, settings-providers-no-plan, \
@@ -217,6 +217,8 @@ enum Component {
     Deleting(Box<WorkspaceModel>, Target),
     /// The workspace over a model, with the command palette open.
     Palette(Box<WorkspaceModel>),
+    /// The workspace over a model, with the composer's model picker open.
+    Models(Box<WorkspaceModel>),
     /// The workspace over a draft, what it searches for found at once,
     /// with one of its pickers' lists open, if any.
     Draft(Box<WorkspaceModel>, Option<StartList>),
@@ -339,6 +341,17 @@ fn component(name: &str) -> Option<Component> {
         "command-palette" => Some(Component::Palette(Box::new(
             WorkspaceModel::fixture_with_projects(),
         ))),
+        "model-picker" | "model-picker-draft" => {
+            let mut model = WorkspaceModel::fixture_with_projects();
+            model.set_providers(&[claude_with_models()]);
+            model.set_model_setting(Some("opus".into()));
+            if name == "model-picker" {
+                model.select_thread(ThreadId::new(4));
+            } else {
+                model.start_draft(Group::Project(ProjectId::new(1)));
+            }
+            Some(Component::Models(Box::new(model)))
+        }
         "delete-thread" => Some(Component::Deleting(
             Box::new(WorkspaceModel::fixture_with_projects()),
             Target::Thread(ThreadId::new(3)),
@@ -712,14 +725,28 @@ fn found_at_once(
 fn start_points(kind: WireStartKind) -> StartPoints {
     let points = match kind {
         WireStartKind::Branch => [
-            ("main", true),
-            ("release/2.4", true),
-            ("eng-412-rate-limit", false),
+            ("main", true, "Eryk", 2, "Merge pull request #131"),
+            ("release/2.4", true, "ana-r", 26, "Cut 2.4"),
+            (
+                "eng-412-rate-limit",
+                false,
+                "mo-k",
+                75,
+                "Count requests to /api/export in Redis, so every server sees the same number",
+            ),
+            ("docs/limits", false, "ana-r", 400, "Say what 429 means"),
         ]
-        .map(|(name, local)| WireStartPoint::Branch {
-            name: name.into(),
-            local,
-        })
+        .map(
+            |(name, local, author, hours, subject)| WireStartPoint::Branch {
+                name: name.into(),
+                local,
+                commit: Some(oneiric_protocol::start::WireBranchCommit {
+                    author: author.into(),
+                    committed_at_ms: unix_now_ms() - hours * 60 * 60_000,
+                    subject: subject.into(),
+                }),
+            },
+        )
         .into(),
         WireStartKind::Issue => [
             (418, "CSV export breaks on emoji"),
@@ -1074,6 +1101,7 @@ fn main() {
                 | Component::Renaming(..)
                 | Component::Deleting(..)
                 | Component::Palette(..)
+                | Component::Models(..)
                 | Component::Draft(..)
                 | Component::Pointing(..)
                 | Component::Suggesting(..)
@@ -1106,6 +1134,7 @@ fn main() {
                         component,
                         Component::Deleting(..)
                             | Component::Palette(..)
+                            | Component::Models(..)
                             | Component::Draft(..)
                             | Component::Suggesting(..)
                             | Component::TerminalSettings(..)
@@ -1249,6 +1278,14 @@ fn main() {
                                 typing.update(cx, |view, cx| {
                                     view.type_in_composer(typed, window, cx);
                                 });
+                            });
+                            cx.new(|cx| Root::new(view, window, cx))
+                        }
+                        Component::Models(model) => {
+                            let view = cx.new(|cx| WorkspaceView::new(*model, window, cx));
+                            let opening = view.clone();
+                            window.defer(cx, move |window, cx| {
+                                opening.update(cx, |view, cx| view.open_model_picker(window, cx));
                             });
                             cx.new(|cx| Root::new(view, window, cx))
                         }

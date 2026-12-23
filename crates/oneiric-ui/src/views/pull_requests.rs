@@ -373,7 +373,9 @@ impl WorkspaceView {
         let panel = self.model.pull_request_panel();
         let shown = panel.opened().map(|number| (number, panel.tab()));
         let items = panel.overview(self.model.now_ms());
-        if shown != self.pull_request_shown {
+        // One that was not read yet starts at its top too: a splice into an
+        // empty list would leave it scrolled past everything that came.
+        if shown != self.pull_request_shown || self.pull_request_rows.is_empty() {
             self.pull_request_shown = shown;
             self.pull_request_list.reset(items.len());
         } else if items != self.pull_request_rows {

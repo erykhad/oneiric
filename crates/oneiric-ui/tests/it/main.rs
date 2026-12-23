@@ -11,6 +11,7 @@ mod conversation;
 mod delete;
 mod history;
 mod no_colour_literals;
+mod open_items;
 mod pull_requests;
 mod rename;
 mod sidebar;

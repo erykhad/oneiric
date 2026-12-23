@@ -51,15 +51,15 @@ use std::rc::Rc;
 
 use gpui::{
     Action, AnyElement, App, ClickEvent, Context, Div, ElementId, Hsla, IntoElement, KeyContext,
-    Keystroke, MouseButton, ParentElement, Pixels, RenderOnce, SharedString, Stateful, Styled,
-    Window, WindowControlArea, div, prelude::*, px, relative, svg,
+    Keystroke, MouseButton, ParentElement, Pixels, RenderOnce, Role, SharedString, Stateful,
+    Styled, Window, WindowControlArea, div, prelude::*, px, relative, svg,
 };
 use gpui_component::kbd::Kbd;
 use gpui_component::menu::{ContextMenuExt as _, DropdownMenu, PopupMenu};
 use gpui_component::tooltip::Tooltip;
 use gpui_component::{Icon, Selectable};
 
-use crate::elements::{Accessible as _, Tag};
+use crate::elements::{Accessible as _, Tag, selector};
 use crate::theme::{
     ActiveColors as _, BarHeight, Color, ControlSize, HEADING_WEIGHT, IconSize, Radius, RowHeight,
     StyledTypography as _, TextSize,
@@ -161,22 +161,27 @@ const CONTENT_HEADER_RIGHT: Pixels = px(8.);
 const STRIP_INSET: Pixels = px(6.);
 /// The gap between buttons in a bar.
 const BUTTON_GAP: Pixels = px(2.);
-/// A row's left inset (a nested row's too, so a thread's mark starts where
-/// its project's name does), a top-level row's right inset and the gap
-/// between its parts.
+/// The gap between a strip's parts, and the line that sets some apart, as
+/// Zed's status bar has them.
+const STRIP_GAP: Pixels = px(4.);
+const STRIP_DIVIDER_HEIGHT: Pixels = px(16.);
+/// A row's left inset (a nested row's too, so a thread's mark sits under
+/// its project's folder), a top-level row's right inset and the gap
+/// between its parts: Zed's thread rows' `gap_1p5`.
 const ROW_LEFT: Pixels = px(8.);
 const ROW_RIGHT: Pixels = px(6.);
-const ROW_GAP: Pixels = px(7.);
-/// A pane's row ([`ListRow::pane_inset`]) ends 10 from the pane's edge.
+const ROW_GAP: Pixels = px(6.);
+/// A pane's row ([`ListRow::pane_inset`]) ends 10 from the pane's edge, and
+/// its marker is 10 from its label.
 const PANE_ROW_RIGHT: Pixels = px(10.);
+const PANE_MARKER_GAP: Pixels = px(10.);
 /// The gap between a row's label and the chevron after it: Zed's `gap_1`.
 const DISCLOSURE_GAP: Pixels = px(4.);
-/// A nested row's right inset, the width of the marker column (where a
-/// thread's agent mark or a project's folder goes) and the gap after it,
+/// A nested row's right inset, and the width of the marker column (where a
+/// thread's agent mark or a project's folder goes): Zed's 16px icon slot,
 /// on any row, so a project's name starts where its threads' titles do.
 const NESTED_RIGHT: Pixels = px(10.);
-const MARKER_WIDTH: Pixels = px(15.);
-const NESTED_GAP: Pixels = px(10.);
+const MARKER_WIDTH: Pixels = px(16.);
 /// A two-line row's padding over and under its lines (5 + 20 + 18 + 5 =
 /// [`RowHeight::Thread`]).
 const TWO_LINE_Y: Pixels = px(5.);
@@ -369,11 +374,12 @@ impl RenderOnce for TitleBar {
                             .window_control_area(WindowControlArea::Drag)
                             .children(self.title.map(|title| {
                                 div()
-                                    .min_w_0()
                                     .truncate()
                                     .typography(TextSize::Ui, cx)
                                     .text_color(colors.text)
-                                    .child(title)
+                                    .child(title.clone())
+                                    .tagged(Tag::new(selector::TITLE, Role::Label, title))
+                                    .min_w_0()
                             })),
                     )
                     .child(
@@ -658,6 +664,13 @@ impl StatusBar {
         self.end.push(element.into_any_element());
         self
     }
+
+    /// A line between what is at the end so far and what comes next, as
+    /// Zed's status bar sets one dock's buttons apart from another's.
+    pub fn end_divider(self, cx: &App) -> Self {
+        let line = cx.colors().border;
+        self.end(div().flex_none().w(px(1.)).h(STRIP_DIVIDER_HEIGHT).bg(line))
+    }
 }
 
 impl RenderOnce for StatusBar {
@@ -669,7 +682,7 @@ impl RenderOnce for StatusBar {
             .px(STRIP_INSET)
             .flex()
             .items_center()
-            .gap(BUTTON_GAP)
+            .gap(STRIP_GAP)
             .when(self.window, |bar| bar.bg(colors.window_background))
             .border_t_1()
             .border_color(colors.border)
@@ -1011,7 +1024,7 @@ impl RenderOnce for ListRow {
             })
             .map(|row| {
                 if self.nested {
-                    row.pl(ROW_LEFT).pr(NESTED_RIGHT).gap(NESTED_GAP)
+                    row.pl(ROW_LEFT).pr(NESTED_RIGHT).gap(ROW_GAP)
                 } else if self.pane_inset {
                     row.pl(SIDEBAR_HEADER_LEFT).pr(PANE_ROW_RIGHT).gap(ROW_GAP)
                 } else {
@@ -1026,9 +1039,9 @@ impl RenderOnce for ListRow {
                     div()
                         .flex_none()
                         .w(MARKER_WIDTH)
-                        // A top row's parts are ROW_GAP apart; the column
-                        // is NESTED_GAP from the label on every row.
-                        .when(!self.nested, |column| column.mr(NESTED_GAP - ROW_GAP))
+                        .when(self.pane_inset, |column| {
+                            column.mr(PANE_MARKER_GAP - ROW_GAP)
+                        })
                         .h(TextSize::Ui.line_height())
                         .flex()
                         .items_center()
@@ -1120,9 +1133,9 @@ struct ButtonTooltip {
 /// A ghost square button with an icon, named by its [`Tag`] (whose label is
 /// what assistive technology announces): the icon in [`Color::Secondary`]
 /// on nothing, filled and brighter under the pointer. A button that shows
-/// or hides a panel ([`IconButton::toggle_state`]) stays filled while the
-/// panel is shown, as Zed's dock buttons do; a disabled one is dim and
-/// takes no clicks. It may have a tooltip naming what it does and its key,
+/// or hides a panel ([`IconButton::toggle_state`]) has its icon in the
+/// accent while the panel is shown, with nothing behind it, as Zed's dock
+/// buttons do; a disabled one is dim and takes no clicks. It may have a tooltip naming what it does and its key,
 /// be reached with Tab ([`IconButton::tab_stop`]), and be hidden until its
 /// row is pointed at ([`IconButton::reveal_in`]).
 #[derive(IntoElement)]
@@ -1217,7 +1230,8 @@ impl IconButton {
         self
     }
 
-    /// Whether what it toggles is shown; filled while it is.
+    /// Whether what it toggles is shown; its icon is in the accent while it
+    /// is.
     pub fn toggle_state(mut self, toggled: bool) -> Self {
         self.toggled = toggled;
         self
@@ -1246,16 +1260,13 @@ impl RenderOnce for IconButton {
         let color = if self.disabled {
             colors.color(Color::Disabled)
         } else if toggled {
-            colors.text
+            colors.accent
         } else {
             colors.color(Color::Secondary)
         };
-        let text = colors.text;
-        let fill = if toggled {
-            colors.element_hover
-        } else {
-            colors.ghost_element_hover
-        };
+        // One that is on keeps its colour under the pointer.
+        let pointed = if toggled { colors.accent } else { colors.text };
+        let fill = colors.ghost_element_hover;
         let handler = self.on_click;
         let disabled = self.disabled;
         let button = div().id(ElementId::Name(self.tag.selector.clone()));
@@ -1280,7 +1291,6 @@ impl RenderOnce for IconButton {
         let (row_fill, focused) = (colors.ghost_element_hover, colors.accent);
         button
             .text_color(color)
-            .when(toggled, |button| button.bg(colors.element_selected))
             .when_some(self.reveal_in, |button, group| {
                 button
                     .bg(row_fill)
@@ -1299,7 +1309,7 @@ impl RenderOnce for IconButton {
             .when(!disabled, |button| {
                 button
                     .cursor_pointer()
-                    .hover(move |style| style.bg(fill).text_color(text))
+                    .hover(move |style| style.bg(fill).text_color(pointed))
                     .on_click(button_click(handler))
             })
             .when_some(self.tooltip, |button, tooltip| {
@@ -1644,7 +1654,7 @@ impl RenderOnce for PlaceholderRow {
             .pr(NESTED_RIGHT)
             .flex()
             .items_center()
-            .gap(NESTED_GAP)
+            .gap(ROW_GAP)
             .child(
                 div()
                     .flex_none()
@@ -2264,11 +2274,21 @@ impl RenderOnce for Dot {
 #[derive(IntoElement)]
 pub struct AgentMark {
     agent: AgentKind,
+    size: IconSize,
 }
 
 impl AgentMark {
     pub fn new(agent: AgentKind) -> Self {
-        Self { agent }
+        Self {
+            agent,
+            size: IconSize::Small,
+        }
+    }
+
+    /// How big it is: [`IconSize::Small`] (14) unless told.
+    pub fn size(mut self, size: IconSize) -> Self {
+        self.size = size;
+        self
     }
 }
 
@@ -2280,7 +2300,7 @@ impl RenderOnce for AgentMark {
         svg()
             .flex_none()
             .path(path)
-            .size(IconSize::Small.px())
+            .size(self.size.px())
             .text_color(cx.colors().color(Color::Tone(Tone::Agent(self.agent))))
     }
 }

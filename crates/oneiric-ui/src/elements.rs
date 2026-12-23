@@ -43,6 +43,7 @@ use gpui_component::input::{Input, Textarea};
 /// `settings-section-<id>`.
 pub mod selector {
     use oneiric_protocol::ThreadId;
+    use oneiric_protocol::open_items::WireOpenItemKind;
 
     use crate::view_model::Group;
 
@@ -67,6 +68,8 @@ pub mod selector {
     /// worktree) and its new branch's base (ADR 0022).
     pub const MODE_PICKER: &str = "mode-picker";
     pub const MODEL_PICKER: &str = "model-picker";
+    /// The open model picker's column of providers.
+    pub const MODEL_PROVIDERS: &str = "model-providers";
     pub const DRAFT_ISSUE: &str = "draft-issue";
     pub const DRAFT_PLACE: &str = "draft-place";
     pub const DRAFT_BASE: &str = "draft-base";
@@ -93,6 +96,8 @@ pub mod selector {
     /// tabs.
     pub const RIGHT_PANEL_FULL_SCREEN: &str = "right-panel-full-screen";
     pub const RIGHT_PANEL_MORE: &str = "right-panel-more";
+    /// The title bar's title: what the centre shows, while no menu is open.
+    pub const TITLE: &str = "title-bar-title";
     /// The title bar's search box, over the sidebar, which opens the
     /// command palette.
     pub const SEARCH_BOX: &str = "search-box";
@@ -338,6 +343,32 @@ pub mod selector {
     /// Which subagent asks an approval, by the request.
     pub fn asker(request_id: &str) -> String {
         format!("asker-{request_id}")
+    }
+
+    /// A provider in the open model picker, by its name, and a level of
+    /// effort (`None`: the model's own).
+    pub fn model_provider(name: &str) -> String {
+        format!("model-provider-{}", name.to_lowercase())
+    }
+
+    pub fn model_effort(level: Option<&str>) -> String {
+        format!("model-effort-{}", level.unwrap_or("default"))
+    }
+
+    /// The open pull requests and issues at the sidebar's foot (a
+    /// virtualized list): each kind's title, its "Show more", and an item.
+    pub const OPEN_ITEMS: &str = "open-items";
+
+    pub fn open_items_section(kind: WireOpenItemKind) -> String {
+        format!("open-items-section-{kind:?}").to_lowercase()
+    }
+
+    pub fn open_items_more(kind: WireOpenItemKind) -> String {
+        format!("open-items-more-{kind:?}").to_lowercase()
+    }
+
+    pub fn open_item(kind: WireOpenItemKind, number: u64) -> String {
+        format!("open-item-{kind:?}-{number}").to_lowercase()
     }
 
     /// The status bar's button that shows the Pull requests panel; the

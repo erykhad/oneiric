@@ -472,6 +472,9 @@ pub struct PullRequestRequest {
 pub struct Followed {
     pub thread_id: Option<ThreadId>,
     pub number: Option<u64>,
+    /// `number` is one of the repository `origin` points at, not of the
+    /// one the thread's branches are pushed to.
+    pub of_origin: bool,
     pub changes: bool,
 }
 
@@ -535,6 +538,9 @@ pub struct PullRequestPanel {
     thread_id: Option<ThreadId>,
     list: Option<WirePullRequestList>,
     open: Option<u64>,
+    /// The open one is of the repository `origin` points at
+    /// ([`Self::open_of_origin`]).
+    of_origin: bool,
     view: Option<(u64, WirePullRequestView)>,
     tab: PullRequestTab,
     /// Each check is listed under the checks' line.
@@ -590,6 +596,7 @@ impl PullRequestPanel {
         Followed {
             thread_id: self.thread_id,
             number,
+            of_origin: number.is_some() && self.of_origin,
             changes: number.is_some() && self.tab == PullRequestTab::Changes,
         }
     }
@@ -641,17 +648,30 @@ impl PullRequestPanel {
         self.refreshing
     }
 
-    /// Open pull request `number`.
+    /// Open pull request `number` of the repository of the one open now,
+    /// which its stack and links are in, or else of the list's.
     pub fn open(&mut self, number: u64) {
-        if self.open != Some(number) {
+        self.open_in(number, self.of_origin);
+    }
+
+    /// Open pull request `number` of the repository the project's `origin`
+    /// points at, whatever the thread's branches are pushed to.
+    pub fn open_of_origin(&mut self, number: u64) {
+        self.open_in(number, true);
+    }
+
+    fn open_in(&mut self, number: u64, of_origin: bool) {
+        if (self.open, self.of_origin) != (Some(number), of_origin) {
             self.back();
             self.open = Some(number);
+            self.of_origin = of_origin;
         }
     }
 
     /// Back to the list.
     pub fn back(&mut self) {
         self.open = None;
+        self.of_origin = false;
         self.view = None;
         self.tab = PullRequestTab::default();
         self.checks_open = false;

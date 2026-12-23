@@ -34,6 +34,7 @@ pub mod context_meter;
 pub mod git_bar;
 pub mod mode_choice;
 pub mod model_choice;
+pub mod open_items;
 pub mod pull_request;
 pub mod pull_request_panel;
 pub mod settings;

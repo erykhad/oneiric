@@ -18,6 +18,7 @@ use oneiric_protocol::pull_requests::{
 use oneiric_ui::elements::selector;
 use oneiric_ui::test_support::{Recorder, click, open};
 use oneiric_ui::view_model::pull_request_panel::editing::EditTarget;
+use oneiric_ui::view_model::pull_request_panel::fixtures::fixture_view;
 use oneiric_ui::view_model::{CommandOutcome, WorkspaceModel};
 use oneiric_ui::views::WorkspaceView;
 
@@ -64,6 +65,22 @@ fn a_row_opens_its_pull_request_and_the_chevron_goes_back(cx: &mut TestAppContex
     click(cx, selector::PULL_REQUEST_BACK);
     assert_eq!(opened(&view, cx), None);
     assert!(cx.debug_bounds(selector::PULL_REQUESTS).is_some());
+}
+
+/// One opened before it was read shows its top once it is, not its end.
+#[gpui::test]
+fn a_pull_request_opens_at_its_top(cx: &mut TestAppContext) {
+    let (view, _recorder, cx) = open(cx, panel("pull-requests-list"));
+    click(cx, "pull-request-31");
+    assert!(cx.debug_bounds(selector::PULL_REQUEST_ON_GITHUB).is_none());
+    cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            let read = fixture_view(THREAD, view.model().now_ms()).unwrap();
+            view.pull_request(THREAD, 31, read, cx);
+        });
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds(selector::PULL_REQUEST_ON_GITHUB).is_some());
 }
 
 #[gpui::test]

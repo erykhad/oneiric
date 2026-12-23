@@ -32,6 +32,40 @@ pub struct BranchRef {
     /// Whether there is a local branch of that name; else only `origin`
     /// has it.
     pub local: bool,
+    /// The commit it is at; `None` when git did not say who made it when.
+    pub commit: Option<TipCommit>,
+}
+
+/// The commit a branch is at.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TipCommit {
+    /// Its author's name.
+    pub author: String,
+    /// When it was committed, in milliseconds since the Unix epoch.
+    pub committed_at_ms: u64,
+    /// Its message's first line.
+    pub subject: String,
+}
+
+/// What [`Git::branches`] asks of each branch, and reads back with
+/// [`branch_line`]: its ref, then its commit, NUL between them.
+const BRANCH_FORMAT: &str =
+    "--format=%(refname)%00%(authorname)%00%(committerdate:unix)%00%(contents:subject)";
+
+/// A branch's ref and commit from a line in [`BRANCH_FORMAT`].
+fn branch_line(line: &str) -> (&str, Option<TipCommit>) {
+    let mut fields = line.splitn(4, '\0');
+    let name = fields.next().unwrap_or_default().trim();
+    let commit = (|| {
+        let author = fields.next()?;
+        let seconds: u64 = fields.next()?.trim().parse().ok()?;
+        Some(TipCommit {
+            author: author.to_owned(),
+            committed_at_ms: seconds.saturating_mul(1000),
+            subject: fields.next()?.trim().to_owned(),
+        })
+    })();
+    (name, commit)
 }
 
 impl Git {
@@ -238,9 +272,10 @@ impl Git {
     }
 
     /// The branches of `repo` a worktree can check out whose names hold
-    /// `query` (in any case), most recently committed to first, at most
-    /// `limit`: local ones, and [`ORIGIN`]'s that have no local branch of
-    /// their name. No network: `origin`'s are as last fetched.
+    /// `query` (in any case), at most `limit`: local ones, then
+    /// [`ORIGIN`]'s that have no local branch of their name, each most
+    /// recently committed to first. No network: `origin`'s are as last
+    /// fetched.
     pub fn branches(
         &self,
         repo: &Path,
@@ -252,7 +287,7 @@ impl Git {
             [
                 "for-each-ref",
                 "--sort=-committerdate",
-                "--format=%(refname)",
+                BRANCH_FORMAT,
                 "refs/heads",
                 &format!("refs/remotes/{ORIGIN}"),
             ],
@@ -261,16 +296,15 @@ impl Git {
         let remote_prefix = format!("refs/remotes/{ORIGIN}/");
         let local: Vec<&str> = out
             .lines()
-            .filter_map(|line| line.trim().strip_prefix("refs/heads/"))
+            .filter_map(|line| branch_line(line).0.strip_prefix("refs/heads/"))
             .collect();
         let query = query.trim().to_lowercase();
-        // In date order, local or not; a remote branch with a local one
-        // of its name is that one.
+        // A remote branch with a local one of its name is that one.
         let mut found: Vec<BranchRef> = Vec::new();
-        for line in out.lines().map(str::trim) {
-            let (name, is_local) = if let Some(name) = line.strip_prefix("refs/heads/") {
+        for (full, commit) in out.lines().map(branch_line) {
+            let (name, is_local) = if let Some(name) = full.strip_prefix("refs/heads/") {
                 (name, true)
-            } else if let Some(name) = line.strip_prefix(&remote_prefix) {
+            } else if let Some(name) = full.strip_prefix(&remote_prefix) {
                 if name == "HEAD" || local.contains(&name) {
                     continue;
                 }
@@ -284,11 +318,12 @@ impl Git {
             found.push(BranchRef {
                 name: name.to_owned(),
                 local: is_local,
+                commit,
             });
-            if found.len() == limit {
-                break;
-            }
         }
+        // Stable: each of the two stays in date order.
+        found.sort_by_key(|branch| !branch.local);
+        found.truncate(limit);
         Ok(found)
     }
 }
@@ -637,7 +672,37 @@ mod tests {
         assert!(!all.iter().any(|(name, _)| name == "HEAD"));
         assert_eq!(all.iter().filter(|(name, _)| name == "main").count(), 1);
         assert_eq!(names("csv", 10), [("Fix-CSV".to_owned(), true)]);
+        // Each says who committed to it last, when, and what.
+        let fix = git.branches(&work, "csv", 1).unwrap().remove(0);
+        let commit = fix.commit.unwrap();
+        assert_eq!(
+            commit.author,
+            run(&git, &work, &["log", "-1", "--format=%an", "Fix-CSV"])
+        );
+        assert_eq!(commit.subject, "fix");
+        assert_eq!(
+            (commit.committed_at_ms / 1000).to_string(),
+            run(&git, &work, &["log", "-1", "--format=%ct", "Fix-CSV"])
+        );
         assert_eq!(names("", 1).len(), 1);
+        // However many of origin's were committed to later, the local ones
+        // come first.
+        run(&git, &work, &["switch", "-q", "-c", "later"]);
+        let later = "--date=2040-01-01T00:00:00Z";
+        run(
+            &git,
+            &work,
+            &["commit", "-q", "--allow-empty", later, "-m", "later"],
+        );
+        let by_date = ["rebase", "-q", "--committer-date-is-author-date", "-f"];
+        run(&git, &work, &[&by_date[..], &["HEAD~1"]].concat());
+        let name = "refs/remotes/origin/later";
+        run(&git, &work, &["update-ref", name, "later"]);
+        run(&git, &work, &["switch", "-q", "main"]);
+        run(&git, &work, &["branch", "-q", "-D", "later"]);
+        let all = names("", 10);
+        assert_eq!(all[2], ("later".to_owned(), false), "{all:?}");
+        assert!(names("", 2).iter().all(|(_, local)| *local));
         assert!(
             git.remote_url(&work, "origin")
                 .unwrap()

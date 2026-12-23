@@ -4,7 +4,9 @@
 //! every branch asked about in one batched GraphQL query
 //! ([`pull_requests`]); a repository's open issues and pull requests, and
 //! one issue's text, for what a thread starts from ([`open_issues`],
-//! [`open_pulls`], [`issue`]); and, on demand for the Pull requests panel
+//! [`open_pulls`], [`issue`]), and a page at a time, by GitHub's cursors,
+//! for the list under a client's threads ([`open_items`], ADR 0028); and,
+//! on demand for the Pull requests panel
 //! (ADR 0023), the pull requests of the branches a thread works on
 //! ([`thread_pull_requests`]) and one pull request in full with the stack
 //! it sits in ([`pull_request_overview`]), its diffs
@@ -26,6 +28,7 @@ mod changes;
 mod closing;
 mod details;
 mod diff;
+mod open_items;
 mod overview;
 mod pulls;
 mod remote;
@@ -44,6 +47,7 @@ pub use auth::{GhCheck, SignIn, check};
 pub use changes::{FileDiff, NoDiff, PullChanges, pull_request_changes};
 pub use details::{DetailField, DetailOption, DetailOptions, pull_request_options};
 pub use diff::{DiffLine, Hunk, LineKind};
+pub use open_items::{MAX_PAGE, OpenIssue, OpenItems, Page, PageOf, open_items};
 pub use overview::{
     ACTIVITY, Activity, ChangedFile, Check, CheckState, Commit, FileChange, IssueRef, Label,
     MergeBlock, Merging, PullOverview, ReviewThread, Reviewer, ThreadComment, Verdict, WhenReady,
