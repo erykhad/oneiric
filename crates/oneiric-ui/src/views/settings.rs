@@ -31,10 +31,11 @@ use crate::theme::{
     RowHeight, StyledTypography as _, TextSize, active_theme, colors_of,
 };
 use crate::view_model::settings::card::{CardList, CardMark, StatusCard};
+use crate::view_model::settings::providers::names;
 use crate::view_model::settings::{
-    ChoiceOption, ClientPreferences, GroupItem, OWN_VARIABLES, PROVIDERS_SETUP, Page, PathValue,
-    Row, RowControl, SOURCE_CONTROL_PROVIDERS, SectionId, SectionItem, SettingsChange,
-    SettingsModel, ThemeOption, VERSION_CONTROL,
+    CLAUDE, ChoiceOption, ClientPreferences, GroupItem, OWN_VARIABLES, Page, PathValue, Row,
+    RowControl, SOURCE_CONTROL_PROVIDERS, SectionId, SectionItem, SettingsChange, SettingsModel,
+    ThemeOption, VERSION_CONTROL,
 };
 use crate::view_model::{AgentKind, CommandOutcome, SubmissionId};
 use oneiric_protocol::usage::WireProvider;
@@ -115,6 +116,9 @@ pub struct SettingsView {
     group: Option<&'static str>,
     /// The sections whose headings the sidebar lists.
     expanded: HashSet<SectionId>,
+    /// The cards the user opened or folded, by id; the others are as their
+    /// list starts them.
+    cards_open: HashMap<&'static str, bool>,
     focus: FocusHandle,
     /// The fields of the rows that take text, by what each is for
     /// ([`Self::sync_fields`]).
@@ -180,6 +184,7 @@ impl SettingsView {
             section: SectionId::default(),
             group: None,
             expanded: HashSet::new(),
+            cards_open: HashMap::new(),
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
             go_to: Cell::new(None),
@@ -228,6 +233,9 @@ impl SettingsView {
         self.group = Some(group);
         self.expanded.insert(id);
         self.go_to.set(Some(group));
+        if group == CLAUDE {
+            self.cards_open.insert(names(WireProvider::Claude).1, true);
+        }
     }
 
     /// List section `id`'s headings in the sidebar, or stop listing them.
@@ -240,6 +248,12 @@ impl SettingsView {
         } else {
             self.expanded.insert(id);
         }
+        cx.notify();
+    }
+
+    /// Open the card `id`, or fold it if it is `open`.
+    fn toggle_card(&mut self, id: &'static str, open: bool, cx: &mut Context<Self>) {
+        self.cards_open.insert(id, !open);
         cx.notify();
     }
 
@@ -732,10 +746,31 @@ impl SettingsView {
                 .tagged(Tag::new(selector::SETTINGS_NOTICE, Role::Status, notice));
             parts.push(plain(shown.into_any_element()));
         }
+        // Without cards to be in, their settings show as any other.
+        let cards: Vec<&'static str> = providers
+            .iter()
+            .chain(
+                source_control
+                    .iter()
+                    .flat_map(|found| [&found.version_control, &found.providers]),
+            )
+            .flat_map(|list| match list {
+                CardList::Cards(cards) => cards.as_slice(),
+                CardList::Placeholder(_) => &[],
+            })
+            .map(|card| card.id)
+            .collect();
+        let (mut in_cards, rows): (Vec<Row>, Vec<Row>) = rows
+            .into_iter()
+            .partition(|row| row.card.is_some_and(|card| cards.contains(&card)));
         if let Some(list) = providers {
-            parts.push(Self::heading(PROVIDERS_SETUP, colors, cx));
-            let cards = self.cards(list, selector::SETTINGS_PROVIDERS, colors, cx);
-            parts.extend(cards.into_iter().map(plain));
+            parts.extend(self.cards(
+                list,
+                &mut in_cards,
+                selector::SETTINGS_PROVIDERS,
+                colors,
+                cx,
+            ));
         }
         for row in rows {
             parts.extend(row.group.map(|group| Self::heading(group, colors, cx)));
@@ -756,8 +791,7 @@ impl SettingsView {
             ];
             for (heading, list, placeholder) in lists {
                 parts.push(Self::heading(heading, colors, cx));
-                let cards = self.cards(list, placeholder, colors, cx);
-                parts.extend(cards.into_iter().map(plain));
+                parts.extend(self.cards(list, &mut in_cards, placeholder, colors, cx));
             }
         }
         if let Some(group) = self.go_to.take()
@@ -784,32 +818,51 @@ impl SettingsView {
             .into_any_element()
     }
 
-    /// A list of cards, or why there is none (tagged `placeholder`).
+    /// A list of cards, each with its own of `rows`, or why there is none
+    /// (tagged `placeholder`). A card is a place the sidebar can go to, by
+    /// its name.
     fn cards(
         &self,
         list: CardList,
+        rows: &mut Vec<Row>,
         placeholder: &'static str,
         colors: &OneiricColors,
         cx: &mut Context<Self>,
-    ) -> Vec<AnyElement> {
+    ) -> Vec<Part> {
+        let starts_open = list.starts_open();
         match list {
             CardList::Cards(cards) => cards
                 .into_iter()
-                .map(|card| self.status_card(card, colors, cx))
+                .map(|card| {
+                    let (own, others) = std::mem::take(rows)
+                        .into_iter()
+                        .partition(|row| row.card == Some(card.id));
+                    *rows = others;
+                    let open = self.cards_open.get(card.id).copied();
+                    let open = open.unwrap_or(starts_open);
+                    let name = card.name;
+                    (Some(name), self.status_card(card, open, own, colors, cx))
+                })
                 .collect(),
-            CardList::Placeholder(why) => vec![cards_placeholder(why, placeholder, colors, cx)],
+            CardList::Placeholder(why) => {
+                vec![(None, cards_placeholder(why, placeholder, colors, cx))]
+            }
         }
     }
 
     /// A program's setup, a provider's or git's or GitHub's, all drawn
-    /// alike: its mark, name and where it stands, with Check again, and
-    /// the lines under it, as the model words them.
+    /// alike: its mark, name and where it stands, with Check again; while
+    /// `open`, the lines under it, as the model words them, and `rows`, the
+    /// settings that go with it. A click on its header opens or folds it.
     fn status_card(
         &self,
         card: StatusCard,
+        open: bool,
+        rows: Vec<Row>,
         colors: &OneiricColors,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let id = card.id;
         let (status, check) = match card.mark {
             CardMark::Provider(_) => (
                 selector::settings_provider(card.id),
@@ -826,6 +879,8 @@ impl SettingsView {
             card.check_label,
             card.can_check,
             cx.listener(move |this, _, _, cx| {
+                // Not a click on the header too.
+                cx.stop_propagation();
                 if provider {
                     this.check_providers(cx);
                 } else {
@@ -853,10 +908,28 @@ impl SettingsView {
         let tone = card
             .tone
             .map_or(colors.text_muted, |tone| colors.tone(tone));
+        let (verb, chevron) = if open {
+            ("Collapse", CHEVRON_DOWN_ICON)
+        } else {
+            ("Expand", CHEVRON_RIGHT_ICON)
+        };
+        let toggle = selector::settings_card_toggle(id);
         let header = div()
+            .id(SharedString::from(toggle.clone()))
             .flex()
             .items_center()
             .gap_2()
+            .p_2()
+            .cursor_pointer()
+            .hover(|style| style.bg(colors.ghost_element_hover))
+            .on_click(cx.listener(move |this, _, _, cx| this.toggle_card(id, open, cx)))
+            .child(
+                svg()
+                    .flex_none()
+                    .path(chevron)
+                    .size(IconSize::XSmall.px())
+                    .text_color(colors.text_muted),
+            )
             .child(mark)
             .child(div().typography(TextSize::Ui, cx).child(card.name))
             .child(dot(tone))
@@ -872,26 +945,46 @@ impl SettingsView {
                     )),
             )
             .child(div().flex_1())
-            .child(check);
-        let lines = card.details.into_iter().map(|line| {
+            .child(check)
+            .tagged(Tag::new(
+                toggle,
+                Role::DisclosureTriangle,
+                format!("{verb} {}", card.name),
+            ));
+        let body = open.then(|| {
+            let lines: Vec<AnyElement> = card
+                .details
+                .into_iter()
+                .map(|line| {
+                    let tone = line.tone.map(|tone| colors.tone(tone));
+                    div()
+                        .typography(TextSize::Meta, cx)
+                        .text_color(tone.unwrap_or(colors.text_muted))
+                        .child(line.text)
+                        .into_any_element()
+                })
+                .collect();
+            let rows: Vec<AnyElement> = rows
+                .into_iter()
+                .map(|row| self.row(row, colors, cx))
+                .collect();
             div()
-                .pl(IconSize::Small.px() + px(8.))
-                .typography(TextSize::Meta, cx)
-                .text_color(
-                    line.tone
-                        .map_or(colors.text_muted, |tone| colors.tone(tone)),
-                )
-                .child(line.text)
+                .px_4()
+                .border_t_1()
+                .border_color(colors.border)
+                .child(div().flex().flex_col().gap(px(2.)).py_3().children(lines))
+                .children(rows)
         });
         div()
+            .mb_2()
             .flex()
             .flex_col()
-            .gap(px(2.))
-            .py_3p5()
-            .border_t_1()
+            .rounded(Radius::Block.px())
+            .border_1()
             .border_color(colors.border)
+            .overflow_hidden()
             .child(header)
-            .children(lines)
+            .children(body)
             .into_any_element()
     }
 
@@ -945,7 +1038,7 @@ impl SettingsView {
                     cx,
                 )),
             ),
-            RowControl::Command(_) => (None, self.command_field(&row, colors, cx)),
+            RowControl::Command(_) => (None, Some(self.command_field(&row, colors, cx))),
             RowControl::Note(text) => (
                 Some(
                     div()
@@ -1037,7 +1130,7 @@ impl SettingsView {
         &self,
         id: &FieldId,
         title: &str,
-        width: Pixels,
+        width: impl Into<gpui::Length> + Clone,
         unit: Option<&str>,
         enabled: bool,
         colors: &OneiricColors,
@@ -1276,26 +1369,14 @@ impl SettingsView {
 
     /// A command setting's field, across the row under its text, in the
     /// code font: what is typed is sent on Enter or on leaving it.
-    fn command_field(
-        &self,
-        row: &Row,
-        colors: &OneiricColors,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        let field = self.fields.get(&FieldId::Row(row.key.clone()))?;
-        let selector = selector::settings_field(&row.key);
-        Some(
-            div()
-                .typography(TextSize::CodeSmall, cx)
-                .text_color(colors.text)
-                .child(
-                    Input::new(&field.input)
-                        .with_size(gpui_component::Size::Small)
-                        .disabled(!row.enabled)
-                        .tagged(Tag::new(selector, Role::TextInput, row.title.clone())),
-                )
-                .into_any_element(),
-        )
+    fn command_field(&self, row: &Row, colors: &OneiricColors, cx: &App) -> AnyElement {
+        let id = FieldId::Row(row.key.clone());
+        let whole = gpui::relative(1.);
+        div()
+            .typography(TextSize::CodeSmall, cx)
+            .text_color(colors.text)
+            .child(self.field(&id, &row.title, whole, None, row.enabled, colors, cx))
+            .into_any_element()
     }
 
     /// A card per theme, each drawing a small window in its own colours.

@@ -323,6 +323,18 @@ fn the_providers_page_checks_claudes_setup(cx: &mut TestAppContext) {
     wait_for_app(cx, &app, "Claude's setup again", |app, cx| {
         headline(app, cx).as_deref() == Some("Not found")
     });
+
+    // Its settings fold away with its card, which a check did not fold.
+    let path = leak(selector::settings_change("providers.claude.path"));
+    let toggle = leak(selector::settings_card_toggle("claude"));
+    settings.run_until_parked();
+    assert!(settings.debug_bounds(path).is_some());
+    click(&mut settings, toggle);
+    settings.run_until_parked();
+    assert!(settings.debug_bounds(path).is_none());
+    click(&mut settings, toggle);
+    settings.run_until_parked();
+    assert!(settings.debug_bounds(path).is_some());
 }
 
 /// The sidebar lists a section's headings by its chevron alone, and one of

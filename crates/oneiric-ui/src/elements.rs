@@ -635,6 +635,11 @@ pub mod selector {
         format!("settings-provider-{id}")
     }
 
+    /// The header that folds or unfolds a card (`claude`, `git`).
+    pub fn settings_card_toggle(id: &str) -> String {
+        format!("settings-card-toggle-{id}")
+    }
+
     /// A provider's Check again button.
     pub fn settings_provider_check(id: &str) -> String {
         format!("settings-provider-check-{id}")

@@ -1,7 +1,8 @@
 //! The card the settings window shows for a program the daemon checks:
 //! a provider's (Providers), and git's and GitHub's (Source Control). One
 //! shape, so every such card looks the same: a mark, a name, where it
-//! stands in a tone, lines under it, and Check again.
+//! stands in a tone, and Check again; open, lines under it and the settings
+//! that go with it.
 
 use oneiric_protocol::usage::WireProvider;
 
@@ -15,6 +16,14 @@ pub enum CardList {
     /// No list to show, and why: one muted line, as Zed draws an empty
     /// panel.
     Placeholder(&'static str),
+}
+
+impl CardList {
+    /// Whether its cards start open: one alone does, several start folded
+    /// so the list reads at a glance.
+    pub fn starts_open(&self) -> bool {
+        matches!(self, Self::Cards(cards) if cards.len() == 1)
+    }
 }
 
 /// What a card's header starts with.
@@ -82,5 +91,28 @@ impl CardLine {
             text: text.into(),
             tone: Some(tone),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_card_alone_starts_open_and_several_folded() {
+        let card = |id| StatusCard {
+            mark: CardMark::Git,
+            id,
+            name: "Git",
+            headline: String::new(),
+            tone: None,
+            details: Vec::new(),
+            checking: false,
+            check_label: check_label(false),
+            can_check: true,
+        };
+        assert!(CardList::Cards(vec![card("git")]).starts_open());
+        assert!(!CardList::Cards(vec![card("git"), card("jj")]).starts_open());
+        assert!(!CardList::Placeholder("Connecting…").starts_open());
     }
 }

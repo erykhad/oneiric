@@ -131,9 +131,17 @@ pub struct SectionDef {
     pub groups: &'static [(&'static str, Option<&'static str>)],
 }
 
-/// The headings over what the daemon found, not over a setting: the
-/// providers', and Source Control's two.
-pub const PROVIDERS_SETUP: &str = "Setup";
+/// The settings that go with one card, by the card's id and what their keys
+/// start with: they show in the card, so each provider's (and each version
+/// control's) fold away with it.
+const CARD_SETTINGS: &[(&str, &str)] = &[
+    ("claude", "providers.claude."),
+    ("git", "git.confirmDefaultBranchCommit"),
+];
+
+/// The headings over what the daemon found, not over a setting: each
+/// provider's card, and Source Control's two.
+pub const CLAUDE: &str = "Claude";
 pub const VERSION_CONTROL: &str = "Version control";
 pub const SOURCE_CONTROL_PROVIDERS: &str = "Source control providers";
 
@@ -183,11 +191,7 @@ pub const SECTIONS: &[SectionDef] = &[
             "providers.claude.permissionMode",
             "providers.claude.autoResume",
         ],
-        groups: &[
-            (PROVIDERS_SETUP, None),
-            ("Defaults", Some("providers.claude.model")),
-            ("Usage limits", Some("providers.claude.autoResume")),
-        ],
+        groups: &[(CLAUDE, None)],
     },
     SectionDef {
         id: SectionId::SourceControl,
@@ -195,7 +199,7 @@ pub const SECTIONS: &[SectionDef] = &[
         intro: "How threads use git, and where pull requests come from.",
         keys: &["git.setupScript", "git.confirmDefaultBranchCommit"],
         groups: &[
-            ("Repositories", Some("git.setupScript")),
+            ("Worktrees", Some("git.setupScript")),
             (VERSION_CONTROL, None),
             (SOURCE_CONTROL_PROVIDERS, None),
         ],
@@ -311,6 +315,7 @@ impl ClientPreference {
             scope: RowScope::ClientPreference,
             section,
             group: None,
+            card: None,
             under: self.key() == CUSTOM_LINE_HEIGHT,
             modified,
             overridden: None,
@@ -471,6 +476,8 @@ pub struct Row {
     pub section: Option<&'static str>,
     /// The heading over it, if it is the first under one.
     pub group: Option<&'static str>,
+    /// The card it is in, by its id, on a page that has cards.
+    pub card: Option<&'static str>,
     /// It says more of the row before it, which it is drawn under.
     pub under: bool,
     /// It is not at its default: the settings file sets it, or a client
@@ -847,6 +854,10 @@ impl SettingsModel {
                         .find(|(_, first)| *first == Some(*key));
                     let mut row = self.row(key, None, &current)?;
                     row.group = group.map(|(group, _)| *group);
+                    row.card = CARD_SETTINGS
+                        .iter()
+                        .find(|(_, start)| key.starts_with(start))
+                        .map(|(card, _)| *card);
                     Some(row)
                 })
                 .collect();
@@ -1029,6 +1040,7 @@ impl SettingsModel {
             scope: def.scope.into(),
             section,
             group: None,
+            card: None,
             under: def.under.is_some(),
             modified: status.is_some_and(|status| status.set_in_file),
             overridden: status
@@ -1648,6 +1660,22 @@ mod tests {
         // Blank and not set: nothing to do.
         let mut model = SettingsModel::fixture_with_git(GitSettings::default());
         assert_eq!(model.set_text("git.setupScript", ""), None);
+    }
+
+    /// A provider's settings are in its card, and so is what is git's own;
+    /// a search has no cards.
+    #[test]
+    fn what_goes_with_a_card_is_in_it() {
+        let model = SettingsModel::fixture_with_git(GitSettings::default());
+        let cards = |section, query| -> Vec<Option<&'static str>> {
+            let rows = page(&model, section, query).rows;
+            rows.iter().map(|row| row.card).collect()
+        };
+        let providers = cards(SectionId::Providers, "");
+        assert!(!providers.is_empty());
+        assert!(providers.iter().all(|card| *card == Some("claude")));
+        assert_eq!(cards(SectionId::SourceControl, ""), [None, Some("git")]);
+        assert_eq!(cards(SectionId::Providers, "default branch"), [None]);
     }
 
     #[test]
