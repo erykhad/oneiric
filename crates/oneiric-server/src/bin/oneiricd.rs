@@ -33,6 +33,13 @@
 //! leaves the file unusable keeps the last good settings; every problem is
 //! logged as a warning.
 //!
+//! An installed daemon keeps itself up to date (ADR 0030,
+//! [`oneiric_server::updates`]): it has the installed `oneiric-updater` check
+//! for a release and stage it, and, once a client asks, take over; then the
+//! daemon stops as for Ctrl+C. One that finds its state fenced by an update
+//! whose updater died has it `recover` first, and if that update had gone
+//! through starts the new version's daemon in its place.
+//!
 //! With `--log-file` the daemon writes its log there (appending) instead of
 //! to stdout; the updater starts daemons that way, with no inherited
 //! handles at all.
@@ -56,13 +63,16 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, bail};
 use clap::Parser;
 use oneiric_engine::SystemClock;
+use oneiric_install::Installed;
 use oneiric_install::custody::{self, CustodyError, DbLock, Fence, RealTime, Role};
-use oneiric_install::launch::{self, TrialLaunch, flag};
+use oneiric_install::launch::{self, DaemonLaunch, TrialLaunch, flag};
 use oneiric_install::run::RunToken;
 use oneiric_install::trial::{Ready, TRIAL_COMMIT_TIMEOUT, TrialDir};
 use oneiric_protocol::settings::{LogLevel, SettingOverride};
+use oneiric_protocol::updates::WireNoUpdates;
 use oneiric_provider_claude::UsersClaude;
-use oneiric_server::{ClaudeExecutor, DaemonExecutor};
+use oneiric_server::updates::{InstalledUpdater, Recovered, recover_at_start};
+use oneiric_server::{ClaudeExecutor, DaemonExecutor, Updates};
 use oneiric_settings::{Loaded, Watched};
 use oneiric_store::Store;
 use tokio::net::TcpListener;
@@ -308,7 +318,7 @@ fn main() -> ExitCode {
     };
     let daemon = async {
         follow_settings(changes, settings_file, log);
-        run(args, daemon_settings).await
+        run(args, config_dir, daemon_settings).await
     };
     match runtime.block_on(daemon) {
         Ok(()) => ExitCode::SUCCESS,
@@ -320,7 +330,11 @@ fn main() -> ExitCode {
     }
 }
 
-async fn run(args: Args, settings: oneiric_server::DaemonSettings) -> anyhow::Result<()> {
+async fn run(
+    args: Args,
+    config_dir: PathBuf,
+    settings: oneiric_server::DaemonSettings,
+) -> anyhow::Result<()> {
     if !args.listen.ip().is_loopback() {
         tracing::warn!(
             listen = %args.listen,
@@ -328,14 +342,43 @@ async fn run(args: Args, settings: oneiric_server::DaemonSettings) -> anyhow::Re
         );
     }
     let trial = args.trial();
+    let installed = Installed::running();
     let state_dir = args
         .state_dir
         .unwrap_or_else(oneiric_install::default_state_dir);
+    // As another daemon would be started in this one's place, which runs in
+    // another working directory.
+    let same_again = DaemonLaunch {
+        state_dir: std::path::absolute(&state_dir).context("finding the state directory")?,
+        config_dir: Some(std::path::absolute(&config_dir).context("finding the config directory")?),
+        listen: Some(args.listen.to_string()),
+        log_file: args
+            .log_file
+            .as_deref()
+            .map(std::path::absolute)
+            .transpose()
+            .context("finding the log file")?,
+        trial: None,
+    };
     std::fs::create_dir_all(&state_dir)
         .with_context(|| format!("creating {}", state_dir.display()))?;
     let db = launch::state_db(&state_dir);
     // Held until the process exits.
-    let _lock = take_custody(&db, &state_dir, trial.clone()).await?;
+    let _lock = match take_custody(
+        &db,
+        &state_dir,
+        trial.clone(),
+        installed.as_ref(),
+        &same_again,
+    )
+    .await?
+    {
+        Custody::Taken(lock) => lock,
+        Custody::Replaced { version, pid } => {
+            tracing::info!(%version, pid, "the update had gone through; its oneiricd runs instead");
+            return Ok(());
+        }
+    };
     // Opening the store migrates it; the write probe proves the migrated
     // state still takes appends; starting the engine replays the whole log.
     // A version that cannot read or write the state fails here, before it
@@ -384,6 +427,27 @@ async fn run(args: Args, settings: oneiric_server::DaemonSettings) -> anyhow::Re
         hold_trial_gate(trial, addr, timeout).await?;
     }
     tracing::info!(%addr, state = %state_dir.display(), "oneiricd listening");
+    // Keeps the install up to date; a development build has none.
+    let updates = match installed {
+        Some(installed) => Updates::start(
+            installed.version.clone(),
+            InstalledUpdater {
+                installed,
+                state_dir: same_again.state_dir,
+                config_dir: same_again.config_dir.unwrap_or(config_dir),
+                // Where it really listens: `--listen` may leave the port to
+                // the system, and clients come back to this one.
+                listen: addr.to_string(),
+            },
+            settings.changes.clone(),
+            oneiric_server::updates::UpdateOptions::default(),
+        ),
+        None => Updates::unavailable(env!("CARGO_PKG_VERSION"), WireNoUpdates::Development),
+    };
+    let handed_over = {
+        let updates = updates.clone();
+        async move { updates.handed_over().await }
+    };
     // Reads the plan usage from the user's own claude, only while a client
     // watches it.
     let usage = oneiric_provider_claude::monitor_usage(
@@ -415,7 +479,13 @@ async fn run(args: Args, settings: oneiric_server::DaemonSettings) -> anyhow::Re
         github,
         streaming,
         terminals.clone(),
-        stop_signal(),
+        updates,
+        async {
+            tokio::select! {
+                () = stop_signal() => {}
+                () = handed_over => {}
+            }
+        },
     )
     .await;
     tracing::info!("oneiricd stopping");
@@ -482,17 +552,54 @@ async fn ctrl_c() {
     }
 }
 
+/// Who uses the state once this daemon has asked for it.
+enum Custody {
+    /// This daemon, for as long as the lock lives.
+    Taken(DbLock),
+    /// The daemon of `version`, started in this one's place: an update to it
+    /// had gone through.
+    Replaced { version: String, pid: u32 },
+}
+
 /// Take custody of the state (see [`custody::admit`]): as a normal daemon,
 /// refused while an update has fenced the state; as the trial of a run of
-/// an update, which may wait a while for the lock, so off the async
-/// threads.
+/// an update. An installed daemon first has the updater end an update that
+/// was left half done, and goes on `same_again` as whichever version that
+/// leaves current.
 async fn take_custody(
     db: &Path,
     state_dir: &Path,
     trial: Option<TrialLaunch>,
-) -> anyhow::Result<DbLock> {
+    installed: Option<&Installed>,
+    same_again: &DaemonLaunch,
+) -> anyhow::Result<Custody> {
+    let found = match admit(db, trial.clone()).await? {
+        Ok(lock) => return Ok(Custody::Taken(lock)),
+        Err(CustodyError::Fenced { found, .. }) => found,
+        Err(err) => return Err(not_admitted(db, state_dir, err)),
+    };
+    let Some(installed) = installed else {
+        return Err(fenced(db, state_dir, &found));
+    };
+    tracing::warn!(by = %found, "the state is fenced by an update; having it finished or undone");
+    match recover_at_start(installed, same_again.clone()).await {
+        Ok(Recovered::Replaced { version, pid }) => Ok(Custody::Replaced { version, pid }),
+        Ok(Recovered::Continue) => match admit(db, trial).await? {
+            Ok(lock) => Ok(Custody::Taken(lock)),
+            Err(err) => Err(not_admitted(db, state_dir, err)),
+        },
+        Err(reason) => Err(fenced(db, state_dir, &found).context(reason)),
+    }
+}
+
+/// [`custody::admit`], which may wait a while for the lock, so off the
+/// async threads.
+async fn admit(
+    db: &Path,
+    trial: Option<TrialLaunch>,
+) -> anyhow::Result<Result<DbLock, CustodyError>> {
     let owned = db.to_owned();
-    let admitted = tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         let role = match &trial {
             Some(trial) => Role::Trial {
                 update_id: &trial.update_id,
@@ -503,17 +610,20 @@ async fn take_custody(
         custody::admit(&owned, role, &mut RealTime)
     })
     .await
-    .context("taking custody of the state")?;
-    match admitted {
-        Ok(lock) => Ok(lock),
-        Err(CustodyError::Fenced { found, .. }) => Err(fenced(db, state_dir, &found)),
-        Err(err @ CustodyError::NotFencedFor { .. }) => Err(err.into()),
+    .context("taking custody of the state")
+}
+
+/// Why this daemon does not get the state, for people.
+fn not_admitted(db: &Path, state_dir: &Path, err: CustodyError) -> anyhow::Error {
+    match err {
+        CustodyError::Fenced { found, .. } => fenced(db, state_dir, &found),
+        err @ CustodyError::NotFencedFor { .. } => err.into(),
         // A fence that cannot be read is reported as it is; the lock's
         // own failures say they were locking the state.
-        Err(err) if matches!(&err, CustodyError::Io { path, .. } if *path == custody::fence_path(db)) => {
-            Err(err.into())
+        err if matches!(&err, CustodyError::Io { path, .. } if *path == custody::fence_path(db)) => {
+            err.into()
         }
-        Err(err) => Err(err).context("locking the state"),
+        err => anyhow::Error::from(err).context("locking the state"),
     }
 }
 

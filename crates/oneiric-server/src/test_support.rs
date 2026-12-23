@@ -25,7 +25,9 @@ use oneiric_core::{Effect, Timestamp};
 use oneiric_engine::{Clock, EffectContext, EffectFuture, EngineHandle, Executor};
 pub use oneiric_github::testing::{FakeGh, recorded};
 pub use oneiric_github::{Checks, IssueText, OpenPull, PrState, PullRequest, Review};
+use oneiric_install::updater::{ReleaseReport, UpdaterStatus};
 use oneiric_protocol::settings::SettingOverride;
+use oneiric_protocol::updates::WireNoUpdates;
 pub use oneiric_provider_claude::testing::{
     Drafted, FakeClaude, NOT_LOGGED_IN_OUTPUT, Recorded, draft_output,
 };
@@ -147,6 +149,123 @@ impl StatusSource for FakeStatus {
     }
 }
 
+/// The version a test daemon with a [`FakeUpdater`] is.
+pub const FAKE_VERSION: &str = "0.1.0";
+
+/// An updater for a test daemon, in place of the installed one: it answers
+/// what a test tells it to, and starts nothing. Clones share the answers.
+#[derive(Clone)]
+pub struct FakeUpdater(Arc<Mutex<FakeInstall>>);
+
+/// What a [`FakeUpdater`] answers, and what it was asked.
+#[derive(Debug, Clone)]
+pub struct FakeInstall {
+    pub status: Result<UpdaterStatus, String>,
+    pub check: Result<ReleaseReport, String>,
+    pub stage: Result<ReleaseReport, String>,
+    /// How long staging takes, for a test that watches it.
+    pub stage_takes: Duration,
+    pub hand_over: Result<(), String>,
+    pub recover: Result<(), String>,
+    pub checks: u32,
+    pub stages: u32,
+    pub recovers: u32,
+    /// The versions it was handed the daemon over for.
+    pub handed_over: Vec<String>,
+}
+
+impl FakeUpdater {
+    /// [`FAKE_VERSION`] installed, and nothing newer out.
+    pub fn up_to_date() -> Self {
+        Self(Arc::new(Mutex::new(FakeInstall {
+            status: Ok(UpdaterStatus {
+                current: Some(FAKE_VERSION.into()),
+                has_key: true,
+                ..UpdaterStatus::default()
+            }),
+            check: Ok(ReleaseReport::UpToDate),
+            stage: Ok(ReleaseReport::UpToDate),
+            stage_takes: Duration::ZERO,
+            hand_over: Ok(()),
+            recover: Ok(()),
+            checks: 0,
+            stages: 0,
+            recovers: 0,
+            handed_over: Vec::new(),
+        })))
+    }
+
+    /// [`FAKE_VERSION`] installed, and `version` out.
+    pub fn offering(version: &str) -> Self {
+        let updater = Self::up_to_date();
+        updater.with(|install| install.offer(version));
+        updater
+    }
+
+    /// Read, or change, what it answers and was asked.
+    pub fn with<T>(&self, look: impl FnOnce(&mut FakeInstall) -> T) -> T {
+        look(&mut self.0.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+}
+
+impl FakeInstall {
+    /// `version` is out, and can be staged.
+    pub fn offer(&mut self, version: &str) {
+        self.check = Ok(ReleaseReport::Available {
+            version: version.into(),
+        });
+        self.stage = Ok(ReleaseReport::Staged {
+            version: version.into(),
+        });
+    }
+}
+
+impl crate::updates::Updater for FakeUpdater {
+    fn status(&self) -> crate::updates::Asked<UpdaterStatus> {
+        let answer = self.with(|install| install.status.clone());
+        Box::pin(async { answer })
+    }
+
+    fn check(&self) -> crate::updates::Asked<ReleaseReport> {
+        let answer = self.with(|install| {
+            install.checks += 1;
+            install.check.clone()
+        });
+        Box::pin(async { answer })
+    }
+
+    fn stage(&self) -> crate::updates::Asked<ReleaseReport> {
+        let (answer, takes) = self.with(|install| {
+            install.stages += 1;
+            (install.stage.clone(), install.stage_takes)
+        });
+        Box::pin(async move {
+            tokio::time::sleep(takes).await;
+            answer
+        })
+    }
+
+    /// Ends what was pending, unless it is told to fail.
+    fn recover(&self) -> crate::updates::Asked<()> {
+        let answer = self.with(|install| {
+            install.recovers += 1;
+            if let (Ok(()), Ok(status)) = (&install.recover, &mut install.status) {
+                status.pending = None;
+            }
+            install.recover.clone()
+        });
+        Box::pin(async { answer })
+    }
+
+    fn hand_over(&self, version: String) -> crate::updates::Asked<()> {
+        let answer = self.with(|install| {
+            install.handed_over.push(version);
+            install.hand_over.clone()
+        });
+        Box::pin(async { answer })
+    }
+}
+
 /// Drafts no commit message and lists no commands: there is no `claude`,
 /// as on a machine without it.
 struct NoClaude;
@@ -219,6 +338,8 @@ pub struct TestDaemon {
     /// What reads GitHub; kept across restarts.
     github: crate::GithubServices,
     effects: Effects,
+    /// Its own updates; unavailable without an updater.
+    updates: crate::Updates,
 }
 
 /// Terminals that keep what they show next to `config`'s settings.
@@ -228,6 +349,8 @@ fn terminals(config: &tempfile::TempDir, settings: &Watched) -> crate::Terminals
 
 struct Running {
     task: JoinHandle<()>,
+    /// Told once `task` no longer serves.
+    served: oneshot::Receiver<()>,
     stop: Option<oneshot::Sender<()>>,
     /// Stopped after the server, so the store is closed before the next
     /// daemon opens it.
@@ -266,6 +389,39 @@ impl TestDaemon {
         let store = Store::open_in_memory().expect("in-memory store");
         daemon.run_again(store).await;
         daemon
+    }
+
+    /// A daemon of [`FAKE_VERSION`], on disk, that updates itself through
+    /// `updater`, checking when `options` say. It stops once the updater has
+    /// taken over; [`Self::restart_as`] is what comes back.
+    pub async fn start_with_updater(
+        updater: FakeUpdater,
+        options: crate::updates::UpdateOptions,
+    ) -> Self {
+        let mut daemon = Self::start_on_disk().await;
+        daemon.restart_as(FAKE_VERSION, updater, options).await;
+        daemon
+    }
+
+    /// Stop the daemon, if it has not stopped, and start it again on the
+    /// same port and the same log as one of `version`.
+    pub async fn restart_as(
+        &mut self,
+        version: &str,
+        updater: FakeUpdater,
+        options: crate::updates::UpdateOptions,
+    ) {
+        let settings = self.settings.subscribe();
+        self.updates = crate::Updates::start(version, updater, settings, options);
+        self.restart().await;
+    }
+
+    /// Wait (up to 10 s) until the daemon has stopped by itself.
+    pub async fn until_stopped(&mut self) {
+        tokio::time::timeout(Duration::from_secs(10), &mut self.running.served)
+            .await
+            .expect("the daemon never stopped")
+            .expect("the daemon's end is told");
     }
 
     /// An in-memory daemon where `overrides` outrank its settings file, as
@@ -328,6 +484,10 @@ impl TestDaemon {
             claude_config: None,
             github: github_services(FakeGh::not_installed()),
             effects: Effects::default(),
+            updates: crate::Updates::unavailable(
+                env!("CARGO_PKG_VERSION"),
+                WireNoUpdates::Development,
+            ),
         };
         daemon.running = Running::serve(
             listener,
@@ -344,6 +504,7 @@ impl TestDaemon {
             ),
             Arc::clone(&daemon.effects),
             daemon.terminals.clone(),
+            daemon.updates.clone(),
         );
         daemon
     }
@@ -499,6 +660,7 @@ impl TestDaemon {
             ),
             Arc::clone(&self.effects),
             self.terminals.clone(),
+            self.updates.clone(),
         );
     }
 }
@@ -508,6 +670,7 @@ impl Running {
     fn idle() -> Self {
         Self {
             task: tokio::spawn(async {}),
+            served: oneshot::channel().1,
             stop: None,
             engine: None,
         }
@@ -526,6 +689,7 @@ impl Running {
         executor: crate::DaemonExecutor,
         effects: Effects,
         terminals: crate::Terminals,
+        updates: crate::Updates,
     ) -> Self {
         let clock = FixedClock(Timestamp::from_millis(FIXED_NOW_MS));
         let streaming = executor.streaming();
@@ -533,17 +697,27 @@ impl Running {
         let engine = oneiric_engine::spawn(store, clock, executor).expect("engine");
         let (stop, stopped) = oneshot::channel::<()>();
         let served = engine.clone();
+        let (end, ended) = oneshot::channel::<()>();
         let task = tokio::spawn(async move {
+            let handed_over = {
+                let updates = updates.clone();
+                async move { updates.handed_over().await }
+            };
             let shutdown = async move {
-                let _ = stopped.await;
+                tokio::select! {
+                    _ = stopped => {}
+                    () = handed_over => {}
+                }
             };
             let _ = crate::serve_until(
-                listener, served, settings, claude, github, streaming, terminals, shutdown,
+                listener, served, settings, claude, github, streaming, terminals, updates, shutdown,
             )
             .await;
+            let _ = end.send(());
         });
         Self {
             task,
+            served: ended,
             stop: Some(stop),
             engine: Some(engine),
         }

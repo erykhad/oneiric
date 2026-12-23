@@ -101,6 +101,9 @@ pub enum Reply {
         terminal_ids: Vec<TerminalId>,
         running: Vec<TerminalId>,
     },
+    /// An `install_update` that asked did nothing: this many threads are
+    /// working.
+    UpdateWouldInterrupt(u64),
     /// What a pull request's detail can be set to, for a
     /// `read_pull_request_options`.
     PullRequestOptions(oneiric_protocol::pull_requests::WireDetailOptions),
@@ -370,6 +373,31 @@ impl<K> Client<K> {
     /// clients get the result as it changes.
     pub async fn check_providers(&mut self) -> Result<(), ClientError> {
         self.send(&ClientMessage::CheckProviders).await
+    }
+
+    /// Ask for the daemon's version and how it stands with a newer one, now
+    /// and whenever that changes ([`ServerMessage::Update`]).
+    pub async fn watch_updates(&mut self) -> Result<(), ClientError> {
+        self.send(&ClientMessage::WatchUpdates).await
+    }
+
+    /// Ask the daemon to check for a newer version of itself now; watching
+    /// clients get the result as it changes.
+    pub async fn check_for_updates(&mut self) -> Result<(), ClientError> {
+        self.send(&ClientMessage::CheckForUpdates).await
+    }
+
+    /// Have the daemon switch to the version that is ready, with `ask`
+    /// only if no thread is working. Its reply arrives as
+    /// [`Incoming::Reply`] with `key`: [`Reply::Accepted`] (the daemon then
+    /// exits and the connection is lost), [`Reply::UpdateWouldInterrupt`],
+    /// or why it did not ([`Reply::Rejected`], [`Reply::Failed`]).
+    pub async fn install_update(&mut self, ask: bool, key: K) -> Result<(), ClientError> {
+        self.request(key, |request_id| ClientMessage::InstallUpdate {
+            request_id,
+            ask,
+        })
+        .await
     }
 
     /// Ask for GitHub as the daemon sees it through the user's `gh`
@@ -752,6 +780,10 @@ impl<K> Client<K> {
                     running: running.clone(),
                 },
             ),
+            ServerMessage::UpdateWouldInterrupt {
+                request_id,
+                threads,
+            } => (request_id, Reply::UpdateWouldInterrupt(threads)),
             ServerMessage::PullRequestOptions {
                 request_id,
                 ref options,

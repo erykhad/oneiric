@@ -32,8 +32,10 @@
 //! for it alone ([`pull_requests`]: at once, every minute while it follows
 //! them, and when it refreshes), and can comment on one, merge it or close
 //! it (ADR 0023). One that follows a thread's terminals gets their list
-//! and screens, then what they write ([`Terminals`], ADR 0027). The
-//! connection only translates frames; [`wire`] maps
+//! and screens, then what they write ([`Terminals`], ADR 0027). One that
+//! asks to watch the daemon's own updates gets its version and how it
+//! stands with a newer one, and can have that installed ([`updates`], ADR
+//! 0030). The connection only translates frames; [`wire`] maps
 //! domain types to wire types.
 //!
 //! Effects run on [`DaemonExecutor`]: a thread's worktree through the
@@ -66,6 +68,8 @@ use tokio::net::TcpListener;
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::JoinSet;
 
+use crate::updates::NotInstalled;
+
 mod attachments;
 mod claude;
 mod commit;
@@ -80,6 +84,7 @@ mod terminals;
 #[cfg(feature = "test-support")]
 pub mod test_support;
 mod transcript;
+pub mod updates;
 mod wire;
 mod worktrees;
 
@@ -87,6 +92,7 @@ pub use claude::{ClaudeExecutor, IDLE_STOP_AFTER};
 pub use github::{GithubServices, PULL_REQUESTS_INTERVAL};
 pub use terminals::Terminals;
 pub use transcript::{LiveStreaming, StreamingFeed};
+pub use updates::Updates;
 pub use worktrees::DaemonExecutor;
 
 /// What every connection shares: the engine, the settings, the plan usage,
@@ -103,6 +109,7 @@ struct Shared {
     commands: composer::Commands,
     streaming: StreamingFeed,
     terminals: Terminals,
+    updates: Updates,
     /// Becomes `true` when the server shuts down.
     shutdown: watch::Receiver<bool>,
 }
@@ -209,6 +216,10 @@ fn claude_config(mut changes: watch::Receiver<Loaded>) -> ConfigFeed {
 /// Serve until the listener fails. `streaming` is what the executor's
 /// turns stream ([`ClaudeExecutor::streaming`]); `github` is what reads
 /// the threads' pull requests while clients watch them.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each is a service of its own the daemon starts"
+)]
 pub async fn serve(
     listener: TcpListener,
     engine: EngineHandle,
@@ -217,6 +228,7 @@ pub async fn serve(
     github: GithubServices,
     streaming: StreamingFeed,
     terminals: Terminals,
+    updates: Updates,
 ) -> std::io::Result<()> {
     serve_until(
         listener,
@@ -226,6 +238,7 @@ pub async fn serve(
         github,
         streaming,
         terminals,
+        updates,
         std::future::pending(),
     )
     .await
@@ -246,6 +259,7 @@ pub async fn serve_until(
     github: GithubServices,
     streaming: StreamingFeed,
     terminals: Terminals,
+    updates: Updates,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
     let (closing, closed) = watch::channel(false);
@@ -262,6 +276,7 @@ pub async fn serve_until(
         commands,
         streaming,
         terminals,
+        updates,
         shutdown: closed,
     });
     axum::serve(listener, app)
@@ -377,6 +392,9 @@ struct Connection {
     terminals: Terminals,
     /// The thread whose terminals the client follows, if any.
     following_terminals: Option<terminals::Following>,
+    updates_feed: Updates,
+    /// How the daemon stands with a newer version, once the client asked.
+    updates: Option<watch::Receiver<oneiric_protocol::updates::WireUpdate>>,
     shutdown: watch::Receiver<bool>,
 }
 
@@ -465,6 +483,8 @@ impl Connection {
             reads: JoinSet::new(),
             terminals: shared.terminals,
             following_terminals: None,
+            updates_feed: shared.updates,
+            updates: None,
             shutdown: shared.shutdown,
         }
     }
@@ -488,7 +508,7 @@ impl Connection {
         let mut shutdown = self.shutdown.clone();
         loop {
             tokio::select! {
-                () = until_closing(&mut shutdown) => return Ok(()),
+                () = until_closing(&mut shutdown) => return self.farewell().await,
                 incoming = self.socket.recv() => {
                     match incoming {
                         Some(Ok(Message::Text(text))) => self.handle_text(text.as_str()).await?,
@@ -523,6 +543,13 @@ impl Connection {
                         Ok(()) => self.send_github().await?,
                         // The monitor stopped.
                         Err(_) => self.github = None,
+                    }
+                }
+                changed = changed(&mut self.updates) => {
+                    match changed {
+                        Ok(()) => self.send_update().await?,
+                        // Nothing tells of updates any more.
+                        Err(_) => self.updates = None,
                     }
                 }
                 followed = transcript_changed(&mut self.transcript) => {
@@ -904,6 +931,22 @@ impl Connection {
                 terminal_ids,
                 ask,
             }) => self.close_terminals(request_id, terminal_ids, ask).await,
+            Ok(ClientMessage::WatchUpdates) => {
+                self.updates = Some(self.updates_feed.watch());
+                self.send_update().await
+            }
+            Ok(ClientMessage::CheckForUpdates) => {
+                self.updates_feed.check_now();
+                Ok(())
+            }
+            Ok(ClientMessage::InstallUpdate { request_id, ask }) => {
+                let updates = self.updates_feed.clone();
+                let (engine, terminals) = (self.engine.clone(), self.terminals.clone());
+                self.reads.spawn(async move {
+                    install_update(request_id, ask, &updates, &engine, terminals).await
+                });
+                Ok(())
+            }
             Ok(ClientMessage::ReadScripts { thread_id }) => {
                 self.read_scripts(wire::thread_from_wire(thread_id)).await
             }
@@ -1051,6 +1094,37 @@ impl Connection {
             Some(message) => self.send(&message).await,
             None => Ok(()),
         }
+    }
+
+    /// Send how the daemon stands with a newer version; a change before
+    /// this is covered.
+    async fn send_update(&mut self) -> Result<(), ConnectionError> {
+        let message = self
+            .updates
+            .as_mut()
+            .map(|updates| ServerMessage::Update(updates.borrow_and_update().clone()));
+        match message {
+            Some(message) => self.send(&message).await,
+            None => Ok(()),
+        }
+    }
+
+    /// What the client must still hear before the daemon closes the
+    /// connection: that it is being updated, which is why.
+    async fn farewell(&mut self) -> Result<(), ConnectionError> {
+        while let Some(done) = self.reads.try_join_next() {
+            if let Ok(reply) = done {
+                self.send(&reply).await?;
+            }
+        }
+        let unsaid = self
+            .updates
+            .as_ref()
+            .is_some_and(|updates| updates.has_changed().unwrap_or(false));
+        if unsaid {
+            self.send_update().await?;
+        }
+        Ok(())
     }
 
     /// Send GitHub as the monitor last read it; a change before this is
@@ -1307,6 +1381,44 @@ async fn changed<T>(
     match watched {
         Some(watched) => watched.changed().await,
         None => std::future::pending().await,
+    }
+}
+
+/// Do an `install_update`: with `ask`, only if nothing would be
+/// interrupted by it.
+async fn install_update(
+    request_id: u64,
+    ask: bool,
+    updates: &Updates,
+    engine: &EngineHandle,
+    terminals: Terminals,
+) -> ServerMessage {
+    if ask {
+        let mut working = match engine.working_threads().await {
+            Ok(working) => working,
+            Err(err) => {
+                return ServerMessage::Failed {
+                    request_id,
+                    reason: err.to_string(),
+                };
+            }
+        };
+        let in_terminals = tokio::task::spawn_blocking(move || terminals.working_threads()).await;
+        working.extend(in_terminals.unwrap_or_default());
+        if !working.is_empty() {
+            return ServerMessage::UpdateWouldInterrupt {
+                request_id,
+                threads: working.len() as u64,
+            };
+        }
+    }
+    match updates.install().await {
+        Ok(()) => ServerMessage::Accepted {
+            request_id,
+            created_thread: None,
+        },
+        Err(NotInstalled::Rejected(reason)) => ServerMessage::Rejected { request_id, reason },
+        Err(NotInstalled::Failed(reason)) => ServerMessage::Failed { request_id, reason },
     }
 }
 

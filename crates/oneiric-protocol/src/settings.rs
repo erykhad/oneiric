@@ -34,6 +34,23 @@ pub struct Settings {
     pub providers: ProvidersSettings,
     /// The terminals oneiricd runs: a thread's own, and its scripts'.
     pub terminal: TerminalSettings,
+    /// Oneiric's own updates.
+    pub updates: UpdateSettings,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, rename_all = "camelCase")]
+pub struct UpdateSettings {
+    /// Checks for a new version every hour and downloads it. It is
+    /// installed only when you restart to update.
+    #[schemars(title = "Auto update", extend("x-oneiric-scope" = "machine"))]
+    pub auto: bool,
+}
+
+impl Default for UpdateSettings {
+    fn default() -> Self {
+        Self { auto: true }
+    }
 }
 
 /// How terminals run. How they look is each client's own.
@@ -578,6 +595,7 @@ mod tests {
                 "terminal.restore",
                 "terminal.shell",
                 "terminal.workingDirectory",
+                "updates.auto",
             ]
         );
         let control = |key: &str| {
@@ -661,6 +679,22 @@ mod tests {
         let set: Settings = serde_json::from_str(r#"{"git":{"setupScript":"pnpm i"}}"#).unwrap();
         assert_eq!(set.git.setup_script.as_deref(), Some("pnpm i"));
         assert!(set.git.confirm_default_branch_commit);
+    }
+
+    #[test]
+    fn auto_update_is_a_switch_of_the_machine_on_by_default() {
+        let definitions = definitions();
+        let auto = definitions
+            .iter()
+            .find(|def| def.key == "updates.auto")
+            .unwrap();
+        assert_eq!(
+            (auto.title.as_str(), auto.scope, auto.control.clone()),
+            ("Auto update", Scope::Machine, SettingControl::Switch)
+        );
+        assert!(Settings::default().updates.auto);
+        let off: Settings = serde_json::from_str(r#"{"updates":{"auto":false}}"#).unwrap();
+        assert!(!off.updates.auto);
     }
 
     #[test]

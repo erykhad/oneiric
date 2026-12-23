@@ -56,3 +56,5 @@ oneiric-core.workspace = true
 oneiric-update = { workspace = true, features = ["test-support"] }
 semver.workspace = true
 tempfile.workspace = true
+minisign.workspace = true
+zip.workspace = true

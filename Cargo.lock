@@ -4775,6 +4775,7 @@ dependencies = [
  "clap",
  "dirs",
  "jsonc-parser",
+ "minisign",
  "oneiric-client",
  "oneiric-core",
  "oneiric-engine",
@@ -4798,6 +4799,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "whoami",
+ "zip",
 ]
 
 [[package]]
