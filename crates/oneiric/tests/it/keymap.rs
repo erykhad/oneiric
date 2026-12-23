@@ -90,6 +90,21 @@ fn every_shortcut_of_the_app_is_in_the_table(cx: &mut TestAppContext) {
     });
 }
 
+/// Nothing has been clicked since the app started.
+#[gpui::test]
+fn shortcuts_work_as_soon_as_the_window_opens(cx: &mut TestAppContext) {
+    let daemon = Daemon::start();
+    let (app, cx) = open_root(cx, &daemon);
+    assert!(sidebar_shown(&app, cx));
+    cx.simulate_keystrokes("ctrl-k");
+    cx.run_until_parked();
+    cx.simulate_input("toggle sidebar");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert!(!sidebar_shown(&app, cx), "the palette ran the command");
+}
+
 #[gpui::test]
 fn a_recorded_shortcut_works_at_once_and_is_kept(cx: &mut TestAppContext) {
     let daemon = Daemon::start();

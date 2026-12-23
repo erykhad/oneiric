@@ -7,9 +7,9 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use gpui::{
-    App, AppContext as _, Bounds, Context, Entity, FocusHandle, Focusable as _,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, Styled as _, Subscription,
-    Task, TitlebarOptions, Window, WindowBounds, WindowHandle, WindowOptions,
+    App, AppContext as _, Bounds, Context, Entity, Focusable as _, InteractiveElement as _,
+    IntoElement, ParentElement as _, Render, Styled as _, Subscription, Task, TitlebarOptions,
+    Window, WindowBounds, WindowHandle, WindowOptions,
 };
 use gpui_component::Root;
 use oneiric_ui::elements::frame_root;
@@ -80,9 +80,6 @@ pub struct AppView {
     saving: Option<Task<()>>,
     commands: CommandSender,
     relaunch: Relaunch,
-    /// Focused when the window opens, so the app's keys work before
-    /// anything is clicked.
-    focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
     _updates: Task<()>,
 }
@@ -173,8 +170,9 @@ impl AppView {
             }
         })
         .detach();
-        let focus = cx.focus_handle();
-        window.focus(&focus, cx);
+        // So the app's keys work before anything is clicked: they are bound
+        // where the workspace is.
+        window.focus(&workspace.focus_handle(cx), cx);
         Self {
             workspace,
             settings,
@@ -186,7 +184,6 @@ impl AppView {
             saving: None,
             commands,
             relaunch: Relaunch::of_this_app(),
-            focus,
             _subscriptions: subscriptions,
             _updates: updates,
         }
@@ -951,7 +948,6 @@ async fn finish(saving: Option<Task<()>>) {
 impl Render for AppView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         frame_root(cx)
-            .track_focus(&self.focus)
             .size_full()
             .on_action(cx.listener(|this, _: &OpenSettings, _, cx| this.open_settings(cx)))
             .child(self.workspace.clone())
