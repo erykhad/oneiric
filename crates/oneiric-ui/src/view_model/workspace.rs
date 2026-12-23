@@ -38,8 +38,9 @@ use std::collections::{HashMap, HashSet};
 use oneiric_protocol::composer::{WireAttachment, WirePlace, WireThreadSetup, WireUserMessage};
 use oneiric_protocol::git::{WireChangesSource, WireGitAction, WireGitRun, WireGitStatus};
 use oneiric_protocol::github::{WireGithub, WirePullRequest};
-use oneiric_protocol::providers::{WireModel, WireProviderStatus};
-use oneiric_protocol::usage::{WireProvider, WireUsage};
+use oneiric_protocol::open_items::{WireOpenItemKind, WireOpenItems};
+use oneiric_protocol::providers::WireProviderStatus;
+use oneiric_protocol::usage::WireUsage;
 use oneiric_protocol::{
     ProjectId, ThreadId, WireApproval, WireApprovalDecision, WireCommand, WireContextUse,
     WireCreatedBy, WireMachine, WirePermissionMode, WireProject, WireQueuedMessage, WireThread,
@@ -56,7 +57,8 @@ use super::composer::{Chosen, ComposerList, ComposerModel, MentionSearch, Sugges
 use super::context_meter::ContextMeter;
 use super::git_panel::DateFormat;
 use super::mode_choice::{self, ModeChoice};
-use super::model_choice::{self, ModelChoice};
+use super::model_choice::{self, ModelChoice, ProviderModels};
+use super::open_items::{OpenItemRow, OpenItemsModel, OpenedItem};
 use super::pull_request_panel::{Followed, PullRequestPanel};
 use super::start_from::{
     NoStartPoints, StartList, StartPick, StartPicker, StartPoints, StartSearch,
@@ -97,6 +99,7 @@ mod tasks;
 mod title_bar;
 mod unsent;
 
+pub(super) use self::approvals::one_line;
 pub use self::approvals::{ALLOW_ALL_EDITS_LABEL, ALWAYS_ALLOW_LABEL, AlwaysButton, ApprovalCard};
 pub use self::queue::{QUEUE_PLACEHOLDER, QueueEntry, QueueList};
 use self::settings::ThreadSettings;
@@ -479,7 +482,7 @@ pub struct WorkspaceModel {
     last_draft: Option<Selection>,
     /// The models the provider's program offers, as the daemon last sent
     /// them.
-    models: Vec<WireModel>,
+    models: Vec<ProviderModels>,
     /// What the daemon's settings say for threads with no choice of their
     /// own, by project.
     settings: ThreadSettings,
@@ -550,6 +553,8 @@ pub struct WorkspaceModel {
     /// Counts what may have changed in the panel, so its rows are laid out
     /// only then.
     pull_request_revision: u64,
+    /// The open pull requests and issues at the sidebar's foot.
+    open_items: OpenItemsModel,
     /// The selected thread's terminals, and each thread's panel.
     terminals: TerminalsModel,
     /// The draft's thread is to run a program in a terminal.
@@ -604,6 +609,7 @@ impl Default for WorkspaceModel {
             pull_request_panel: PullRequestPanel::default(),
             pull_requests_followed: Followed::default(),
             pull_request_revision: 0,
+            open_items: OpenItemsModel::default(),
             terminals: TerminalsModel::default(),
             draft_in_terminal: false,
         }
@@ -831,6 +837,68 @@ impl WorkspaceModel {
     /// Changes whenever what the panel shows may have.
     pub fn pull_request_revision(&self) -> u64 {
         self.pull_request_revision
+    }
+
+    /// The project whose open pull requests and issues the sidebar's foot
+    /// lists: the selected thread's, or the one a draft is for.
+    pub fn open_items_project(&self) -> Option<ProjectId> {
+        self.current_group().project_id()
+    }
+
+    /// The project whose open items the daemon should follow, if that
+    /// changed since it was last asked: none while the sidebar is hidden,
+    /// so GitHub is asked nothing for a list nobody sees.
+    pub fn follow_open_items(&mut self) -> Option<Option<ProjectId>> {
+        let wanted = self.open_items_project().filter(|_| self.sidebar_shown());
+        self.open_items.follow(wanted)
+    }
+
+    /// `project_id`'s open items came.
+    pub fn set_open_items(&mut self, project_id: ProjectId, items: WireOpenItems) {
+        self.open_items.set(project_id, items);
+    }
+
+    /// The rows at the sidebar's foot; `None` when there is no list: no
+    /// project, or its repository is not on GitHub.
+    pub fn open_item_rows(&self) -> Option<Vec<OpenItemRow>> {
+        let project = self.open_items_project()?;
+        self.open_items
+            .is_listed(project)
+            .then(|| self.open_items.rows(project))
+    }
+
+    /// Whether the repository of the project shown is known to be on
+    /// GitHub.
+    pub fn on_github(&self) -> bool {
+        self.open_items_project()
+            .is_some_and(|project| self.open_items.is_listed(project))
+    }
+
+    /// The user asked for the next page of `kind`: whose to ask the daemon
+    /// for. It shows as being read at once.
+    pub fn read_more_open_items(&mut self, kind: WireOpenItemKind) -> Option<ProjectId> {
+        let project = self.open_items_project()?;
+        self.open_items.reading_more(project, kind);
+        Some(project)
+    }
+
+    /// Hide the open items of a kind, or show them again.
+    pub fn toggle_open_items(&mut self, kind: WireOpenItemKind) {
+        self.open_items.toggle(kind);
+    }
+
+    /// Show open item `number`: a pull request in the Pull requests panel,
+    /// which shows it for a thread, so while one is selected; anything
+    /// else on its page, `url`.
+    pub fn open_item(&mut self, kind: WireOpenItemKind, number: u64, url: &str) -> OpenedItem {
+        if kind != WireOpenItemKind::PullRequest || self.selected_thread().is_none() {
+            return OpenedItem::Page(url.to_owned());
+        }
+        self.pull_request_panel_mut().open_of_origin(number);
+        if !self.shows_panel(RightPanel::PullRequests) {
+            self.toggle_panel(RightPanel::PullRequests);
+        }
+        OpenedItem::Panel
     }
 
     /// What the daemon should follow for the Pull requests panel, if that
@@ -1233,6 +1301,26 @@ impl WorkspaceModel {
         self.opened.take()
     }
 
+    /// The thread the user can see: the selected one, unless the right pane
+    /// covers it.
+    pub fn thread_on_screen(&self) -> Option<ThreadId> {
+        self.selected_thread()
+            .filter(|_| !self.right_panel_full_screen())
+    }
+
+    /// Show thread `id` where the user can see it: a right pane that covers
+    /// it goes back in its place. One in the archive, unlike in
+    /// [`Self::open_thread`], stays there and nothing happens: a link got
+    /// the user here, and anyone can make one, so it must change nothing.
+    pub fn bring_up_thread(&mut self, id: ThreadId) {
+        if self.thread(id).is_none() || self.in_archive(id) {
+            return;
+        }
+        self.right_panel_full_screen = false;
+        self.archived_open = false;
+        self.select_thread(id);
+    }
+
     /// Show `thread` in the centre pane.
     pub fn select_thread(&mut self, id: ThreadId) {
         if self.threads.iter().any(|thread| thread.id == id) {
@@ -1615,9 +1703,11 @@ impl WorkspaceModel {
     pub fn set_providers(&mut self, providers: &[WireProviderStatus]) {
         self.models = providers
             .iter()
-            .find(|status| status.provider == WireProvider::Claude)
-            .map(|status| status.models.clone())
-            .unwrap_or_default();
+            .map(|status| ProviderModels {
+                provider: status.provider,
+                models: status.models.clone(),
+            })
+            .collect();
     }
 
     /// The composer's model picker, for the selected thread or the draft;
@@ -2667,6 +2757,7 @@ impl WorkspaceModel {
         if reset {
             self.projects.clear();
             self.threads.clear();
+            self.open_items.clear();
             self.notice = None;
             self.rebuild();
         }
@@ -2944,8 +3035,9 @@ mod tests {
 
     use super::*;
     use crate::view_model::Tone;
-    use oneiric_protocol::providers::{WireProgram, WireSignIn};
+    use oneiric_protocol::providers::{WireModel, WireProgram, WireSignIn};
     use oneiric_protocol::start::{WireStartFrom, WireStartKind, WireStartPoint};
+    use oneiric_protocol::usage::WireProvider;
 
     #[test]
     fn the_account_is_the_daemons_user_and_machine() {
@@ -2994,6 +3086,7 @@ mod tests {
 
     fn thread(id: u64, project_id: Option<u64>, title: &str) -> WireThread {
         WireThread {
+            ended_turn: None,
             created_by: None,
             context: None,
             effort: None,
@@ -5304,6 +5397,7 @@ mod tests {
         let followed = |number| Followed {
             thread_id: Some(thread),
             number,
+            of_origin: false,
             changes: false,
         };
         assert_eq!(model.follow_pull_requests(), Some(followed(None)));
@@ -5312,6 +5406,32 @@ mod tests {
         assert_eq!(model.follow_pull_requests(), Some(followed(Some(31))));
         model.toggle_panel(RightPanel::PullRequests);
         assert_eq!(model.follow_pull_requests(), Some(Followed::default()));
+    }
+
+    /// One opened from the sidebar's list is of the repository `origin`
+    /// points at, as are those opened from it; one from the panel's own
+    /// list, of the one the thread's branches are pushed to.
+    #[test]
+    fn an_open_item_is_followed_in_the_repository_it_was_listed_of() {
+        let mut model = WorkspaceModel::fixture_with_projects();
+        model.select_thread(ThreadId::new(4));
+        model.pull_request_panel_mut().show(Some(ThreadId::new(4)));
+        let kind = WireOpenItemKind::PullRequest;
+        assert_eq!(model.open_item(kind, 31, ""), OpenedItem::Panel);
+        let followed = |model: &mut WorkspaceModel| {
+            let followed = model.follow_pull_requests().unwrap();
+            (followed.number, followed.of_origin)
+        };
+        assert_eq!(followed(&mut model), (Some(31), true));
+        model.pull_request_panel_mut().open(30);
+        assert_eq!(followed(&mut model), (Some(30), true));
+        model.pull_request_panel_mut().back();
+        assert_eq!(followed(&mut model), (None, false));
+        model.pull_request_panel_mut().open(31);
+        assert_eq!(followed(&mut model), (Some(31), false));
+        // The same number, of the other repository.
+        assert_eq!(model.open_item(kind, 31, ""), OpenedItem::Panel);
+        assert_eq!(followed(&mut model), (Some(31), true));
     }
 
     /// The right pane starts on Changes and keeps the tab picked.
@@ -5775,6 +5895,36 @@ mod tests {
         assert_eq!(model.open_thread(ThreadId::new(1)), None);
         assert_eq!(model.selection(), Selection::Thread(ThreadId::new(1)));
         assert!(!model.archived_open());
+    }
+
+    #[test]
+    fn a_thread_brought_up_takes_the_place_of_what_covers_it() {
+        let mut model = WorkspaceModel::fixture_with_projects();
+        model.toggle_right_panel_full_screen();
+        model.toggle_archived();
+        model.bring_up_thread(ThreadId::new(2));
+        assert_eq!(model.thread_on_screen(), Some(ThreadId::new(2)));
+        assert!(!model.archived_open());
+    }
+
+    /// Anyone can make a link to a thread, so following one changes nothing
+    /// in the daemon.
+    #[test]
+    fn a_thread_in_the_archive_is_not_brought_up() {
+        let mut model = WorkspaceModel::default();
+        model.connected(false);
+        model.show_snapshot(
+            &[project(1, "oneiric"), archived_project(2, "old")],
+            &[
+                archived_thread(4, Some(1), "done"),
+                thread(3, Some(2), "in old"),
+            ],
+        );
+        let before = model.selection();
+        for id in [4, 3, 99] {
+            model.bring_up_thread(ThreadId::new(id));
+            assert_eq!(model.selection(), before);
+        }
     }
 
     /// While not connected, opening an archived thread sends nothing and

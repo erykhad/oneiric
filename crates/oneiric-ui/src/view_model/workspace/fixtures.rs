@@ -31,6 +31,7 @@ impl WorkspaceModel {
         // Thread 1 changed most recently, so it is first.
         let threads: Vec<WireThread> = (1..=count)
             .map(|id| WireThread {
+                ended_turn: None,
                 created_by: None,
                 context: None,
                 effort: None,
@@ -72,6 +73,7 @@ impl WorkspaceModel {
             new_threads_in_worktree: false,
         };
         let thread = |thread_id: u64, project_id: Option<u64>, title: &str, minutes| WireThread {
+            ended_turn: None,
             created_by: None,
             context: None,
             effort: None,
@@ -139,6 +141,7 @@ impl WorkspaceModel {
         });
         let mut model = Self::fixture_with_projects();
         model.upsert_thread(&WireThread {
+            ended_turn: None,
             created_by: None,
             context: None,
             effort: None,
@@ -191,6 +194,7 @@ impl WorkspaceModel {
             new_threads_in_worktree: false,
         });
         model.upsert_thread(&WireThread {
+            ended_turn: None,
             created_by: None,
             context: None,
             effort: None,
@@ -213,6 +217,7 @@ impl WorkspaceModel {
             terminal: None,
         });
         model.upsert_thread(&WireThread {
+            ended_turn: None,
             created_by: None,
             context: None,
             effort: None,
@@ -248,6 +253,7 @@ impl WorkspaceModel {
         let mut model = Self::fixture_with_projects();
         let now = unix_now_ms();
         model.upsert_thread(&WireThread {
+            ended_turn: None,
             created_by: None,
             context: None,
             effort: None,
@@ -272,6 +278,7 @@ impl WorkspaceModel {
             terminal: None,
         });
         model.upsert_thread(&WireThread {
+            ended_turn: None,
             created_by: None,
             context: None,
             effort: None,
@@ -296,6 +303,7 @@ impl WorkspaceModel {
             terminal: None,
         });
         model.upsert_thread(&WireThread {
+            ended_turn: None,
             created_by: None,
             context: None,
             effort: None,
@@ -318,6 +326,7 @@ impl WorkspaceModel {
             terminal: None,
         });
         model.upsert_thread(&WireThread {
+            ended_turn: None,
             created_by: None,
             context: None,
             effort: None,
@@ -350,6 +359,7 @@ impl WorkspaceModel {
         let mut model = Self::fixture_with_projects();
         let now = unix_now_ms();
         model.upsert_thread(&WireThread {
+            ended_turn: None,
             created_by: None,
             context: None,
             effort: None,
@@ -409,6 +419,7 @@ impl WorkspaceModel {
             ]
         };
         model.upsert_thread(&WireThread {
+            ended_turn: None,
             created_by: None,
             context: None,
             effort: None,
@@ -1709,6 +1720,7 @@ impl WorkspaceModel {
         let mut model = Self::fixture_with_projects();
         let thread_id = ThreadId::new(4);
         model.upsert_thread(&WireThread {
+            ended_turn: None,
             created_by: None,
             context: Some(WireContextUse {
                 tokens: 374_000,
@@ -2266,14 +2278,22 @@ impl WorkspaceModel {
                 ]));
                 Some(model)
             }
+            // The canvas's sidebar: the project's open pull requests and
+            // issues under its threads.
+            "sidebar-open-items" => {
+                let mut model = Self::fixture_github("sidebar-pull-requests")?;
+                model.select_thread(ThreadId::new(4));
+                model.set_open_items(ProjectId::new(1), crate::view_model::open_items::fixture());
+                Some(model)
+            }
             _ => None,
         }
     }
 }
 
 /// Where pull requests show, as the gallery renders it: the sidebar's
-/// rows.
-pub const GITHUB_FIXTURES: [&str; 1] = ["sidebar-pull-requests"];
+/// rows, and the open items under them.
+pub const GITHUB_FIXTURES: [&str; 2] = ["sidebar-pull-requests", "sidebar-open-items"];
 
 /// The Changes tab's states the gallery renders: files changed, a clean
 /// worktree behind its upstream, a folder in no repository, a list
@@ -2430,6 +2450,7 @@ impl WorkspaceModel {
     /// A thread as the daemon sends one, with nothing to say of it.
     fn fixture_thread(id: u64) -> WireThread {
         WireThread {
+            ended_turn: None,
             created_by: None,
             thread_id: ThreadId::new(id),
             project_id: None,

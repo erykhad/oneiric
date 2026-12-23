@@ -34,7 +34,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use oneiric_core::{ThreadId, WorkingFolder};
 use oneiric_engine::{EngineError, EngineHandle};
-use oneiric_git::{Git, GitError, WorktreeTargets};
+use oneiric_git::{Git, GitError, ORIGIN, WorktreeTargets};
 use oneiric_github::{Checks, GhCheck, Head, PrState, PullRequest, Repo, Review, SignIn};
 use oneiric_protocol::git::WireGitProgram;
 use oneiric_protocol::github::{
@@ -375,6 +375,22 @@ pub(crate) fn thread_branches(
         Err(GitError::Failed(message)) if message.contains("not a git repository") => Ok(None),
         Err(err) => Err(err.to_string()),
     }
+}
+
+/// The GitHub repository the `origin` of the one at `root` points at;
+/// `Ok(None)` when there is none to list: no git, no repository, no
+/// `origin`, or one on another host.
+pub(crate) fn origin_on_github(root: &std::path::Path) -> Result<Option<Repo>, String> {
+    let Ok(git) = Git::find() else {
+        return Ok(None);
+    };
+    if !git.is_repository(root).map_err(|err| err.to_string())? {
+        return Ok(None);
+    }
+    let url = git
+        .remote_url(root, ORIGIN)
+        .map_err(|err| err.to_string())?;
+    Ok(url.and_then(|url| Repo::from_remote_url(&url)))
 }
 
 /// The GitHub branches `worked` go to, in one repository.

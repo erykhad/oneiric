@@ -1,7 +1,8 @@
 //! This app's client preferences: what it keeps on this device apart from
 //! the daemon's settings, which only the daemon reads and writes (ADR 0006:
 //! appearance belongs to the client): the theme, how terminals look and
-//! behave (ADR 0027), and what the title bar and the git panel show.
+//! behave (ADR 0027), what the title bar and the git panel show, and which
+//! notifications it posts (ADR 0033).
 //!
 //! They live in [`FILE_NAME`] in the app's local config directory
 //! (`oneiric_install::default_local_config_dir`: `%LOCALAPPDATA%\oneiric`
@@ -17,6 +18,7 @@ use std::path::{Path, PathBuf};
 
 use oneiric_ui::view_model::ThemeId;
 use oneiric_ui::view_model::git_panel::GitPanelPreferences;
+use oneiric_ui::view_model::notifications::NotificationPreferences;
 use oneiric_ui::view_model::preferences::PreferenceGroup;
 use oneiric_ui::view_model::terminal_preferences::TerminalPreferences;
 use oneiric_ui::view_model::title_bar::TitleBarPreferences;
@@ -42,6 +44,7 @@ const THEME: &str = "theme";
 const TERMINAL: &str = "terminal";
 const TITLE_BAR: &str = "titleBar";
 const GIT_PANEL: &str = "gitPanel";
+const NOTIFICATIONS: &str = "notifications";
 
 /// What [`FILE_NAME`] holds.
 #[derive(Debug, Default, Clone, PartialEq, Deserialize)]
@@ -51,9 +54,11 @@ struct PreferencesFile {
     theme: Option<String>,
     /// What of [`TerminalPreferences`] is not at its default, by name.
     terminal: Map<String, Value>,
-    /// The same of [`TitleBarPreferences`] and [`GitPanelPreferences`].
+    /// The same of [`TitleBarPreferences`], [`GitPanelPreferences`] and
+    /// [`NotificationPreferences`].
     title_bar: Map<String, Value>,
     git_panel: Map<String, Value>,
+    notifications: Map<String, Value>,
 }
 
 /// Say in the log what of `kept`, a file's preferences of group `T`, cannot
@@ -152,6 +157,7 @@ impl Preferences {
         check::<TerminalPreferences>(&file.terminal);
         check::<TitleBarPreferences>(&file.title_bar);
         check::<GitPanelPreferences>(&file.git_panel);
+        check::<NotificationPreferences>(&file.notifications);
         Self { path, file, loaded }
     }
 
@@ -191,6 +197,22 @@ impl Preferences {
         let changed = git_panel.changed();
         let save = self.save(GIT_PANEL, group(&changed))?;
         self.file.git_panel = changed;
+        Ok(save)
+    }
+
+    /// Which notifications are shown.
+    pub fn notifications(&self) -> NotificationPreferences {
+        NotificationPreferences::from_changed(&self.file.notifications).0
+    }
+
+    /// Choose `notifications`, returning the write that keeps them.
+    pub fn set_notifications(
+        &mut self,
+        notifications: &NotificationPreferences,
+    ) -> Result<Save, SaveError> {
+        let changed = notifications.changed();
+        let save = self.save(NOTIFICATIONS, group(&changed))?;
+        self.file.notifications = changed;
         Ok(save)
     }
 
@@ -345,6 +367,23 @@ mod tests {
         std::fs::write(dir.path().join(FILE_NAME), "{").unwrap();
         let err = one.set_theme(ThemeId::Delta).unwrap().run().unwrap_err();
         assert!(matches!(err, SaveError::Invalid), "{err}");
+    }
+
+    #[test]
+    fn notifications_turned_off_stay_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut preferences = Preferences::load(dir.path());
+        assert!(preferences.notifications().show);
+        let off = NotificationPreferences {
+            show: false,
+            ..NotificationPreferences::default()
+        };
+        preferences.set_notifications(&off).unwrap().run().unwrap();
+        assert_eq!(
+            written(dir.path()),
+            serde_json::json!({ "notifications": { "show": false } })
+        );
+        assert_eq!(Preferences::load(dir.path()).notifications(), off);
     }
 
     #[test]

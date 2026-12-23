@@ -7,6 +7,7 @@ mod click_through;
 mod connection;
 mod conversation;
 mod keymap;
+mod notifications;
 mod settings_window;
 mod terminal;
 mod updates;

@@ -12,13 +12,17 @@ use gpui::{
     Window, WindowBounds, WindowHandle, WindowOptions,
 };
 use gpui_component::Root;
+use oneiric_protocol::{ThreadId, WireThread};
 use oneiric_ui::elements::frame_root;
 use oneiric_ui::keymap;
-use oneiric_ui::preferences::set_preferences;
+use oneiric_ui::preferences::{preferences, set_preferences};
 use oneiric_ui::terminal::GridSize;
 use oneiric_ui::theme;
 use oneiric_ui::view_model::git_panel::GitPanelPreferences;
 use oneiric_ui::view_model::keymap::Keymap;
+use oneiric_ui::view_model::notifications::{
+    About, Looking, NotificationPreferences, NotificationsModel,
+};
 use oneiric_ui::view_model::settings::scope::SettingsScope;
 use oneiric_ui::view_model::settings::{SettingsChange, SettingsModel};
 use oneiric_ui::view_model::terminal_preferences::TerminalPreferences;
@@ -34,6 +38,7 @@ use oneiric_ui::views::{self, WorkspaceEvent, WorkspaceView};
 
 use crate::connection::{CommandSender, Connection, Update};
 use crate::keymap_file::{KeymapError, KeymapFile};
+use crate::notify;
 use crate::pasted;
 use crate::preferences::{Preferences, Save, SaveError};
 use crate::relaunch::Relaunch;
@@ -69,6 +74,12 @@ pub struct AppView {
     /// up to date.
     settings: Entity<SettingsModel>,
     settings_window: Option<SettingsWindow>,
+    /// The threads' notifications.
+    notifications: NotificationsModel,
+    /// The daemon has sent its threads.
+    loaded: bool,
+    /// The thread to show once it has.
+    opening: Option<ThreadId>,
     /// The settings window is being opened.
     opening_settings: bool,
     preferences: Preferences,
@@ -87,6 +98,9 @@ pub struct AppView {
     /// The new version could not be started, and the user was asked to do
     /// it: what is not sent is kept as this window closes.
     restart_by_hand: bool,
+    /// The new version was started and this one is quitting, which takes a
+    /// moment: whatever comes in it starts no other.
+    restarted: bool,
     _subscriptions: Vec<Subscription>,
     _updates: Task<()>,
 }
@@ -111,6 +125,7 @@ impl AppView {
         set_preferences(preferences.terminal(), cx);
         set_preferences(preferences.title_bar(), cx);
         set_preferences(preferences.git_panel(), cx);
+        set_preferences(preferences.notifications(), cx);
         let workspace = cx.new(|cx| WorkspaceView::new(WorkspaceModel::default(), window, cx));
         keymap::set(keymap_file.keymap().clone(), cx);
         let settings = cx.new(|_| {
@@ -140,6 +155,10 @@ impl AppView {
                 {
                     this.commands.watch_pull_requests(followed);
                 }
+                // And whatever showed another project.
+                if let Some(project_id) = workspace.update(cx, |view, _| view.follow_open_items()) {
+                    this.commands.watch_open_items(project_id);
+                }
             }),
             // Which key a shortcut is depends on the keyboard's layout.
             cx.on_keyboard_layout_change(|cx| keymap::set(keymap::current(cx), cx)),
@@ -149,6 +168,11 @@ impl AppView {
                     this.read_keymap_again(cx);
                 }
             }),
+            // A thread the user has come to see needs no notification.
+            cx.observe_in(&workspace, window, |this, _, window, cx| {
+                this.see_thread(window, cx);
+            }),
+            cx.observe_window_activation(window, Self::see_thread),
             // Quitting waits for the last save (within GPUI's shutdown
             // timeout), so a theme chosen just before is kept.
             cx.on_app_quit(|this: &mut Self, cx| {
@@ -156,6 +180,20 @@ impl AppView {
                 finish(this.saving.take())
             }),
         ];
+        let app = cx.weak_entity();
+        notify::on_click(window, cx, move |thread_id, window, cx| {
+            let _ = app.update(cx, |this, cx| this.open_thread(thread_id, window, cx));
+        });
+        if let Some(earlier) = notify::earlier(cx) {
+            cx.spawn_in(window, async move |this, cx| {
+                if let Ok(threads) = earlier.await {
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        this.earlier_notifications(threads, window, cx);
+                    });
+                }
+            })
+            .detach();
+        }
         let updates = cx.spawn_in(window, async move |this, cx| {
             while let Some(update) = updates.recv().await {
                 let applied = this.update_in(cx, |this, window, cx| this.apply(update, window, cx));
@@ -189,6 +227,9 @@ impl AppView {
             workspace,
             settings,
             settings_window: None,
+            notifications: NotificationsModel::default(),
+            loaded: false,
+            opening: None,
             opening_settings: false,
             preferences,
             keymap_file,
@@ -198,6 +239,7 @@ impl AppView {
             relaunch: Relaunch::of_this_app(),
             unsent,
             restart_by_hand: false,
+            restarted: false,
             _subscriptions: subscriptions,
             _updates: updates,
         }
@@ -221,6 +263,18 @@ impl AppView {
     /// The settings window, if it is open.
     pub fn settings_window(&self) -> Option<WindowHandle<Root>> {
         self.settings_window.as_ref().map(|open| open.handle)
+    }
+
+    /// Open thread `id` where the user can see it, as soon as the daemon has
+    /// sent it: they clicked its notification.
+    pub fn open_thread(&mut self, id: ThreadId, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.loaded {
+            self.opening = Some(id);
+            return;
+        }
+        self.workspace
+            .update(cx, |view, cx| view.bring_up_thread(id, window, cx));
+        notify::apply(self.notifications.seen(id), window, cx);
     }
 
     /// Open the settings window, or bring it forward if it is open.
@@ -414,6 +468,88 @@ impl AppView {
         self.keymap_file = file;
     }
 
+    /// Show the notifications `preferences` ask for and keep them, as the
+    /// theme. Turned off, those already shown go.
+    fn choose_notifications(
+        &mut self,
+        preferences: NotificationPreferences,
+        cx: &mut Context<Self>,
+    ) {
+        if !preferences.show {
+            for change in self.notifications.dismiss_all() {
+                notify::show(change, false, cx);
+            }
+        }
+        let save = self.preferences.set_notifications(&preferences);
+        set_preferences(preferences, cx);
+        self.keep(save, SettingsModel::notifications_saved, cx);
+    }
+
+    /// What the user can see of the app now.
+    fn looking(&self, window: &Window, cx: &mut Context<Self>) -> Looking {
+        let active = window.is_window_active();
+        let settings = self.settings_window.as_ref().is_some_and(|open| {
+            let active = open
+                .handle
+                .update(cx, |_, window, _| window.is_window_active());
+            active.unwrap_or(false)
+        });
+        let on_screen = self.workspace.read(cx).model().thread_on_screen();
+        Looking {
+            in_front: active || settings,
+            at: on_screen.filter(|_| active),
+        }
+    }
+
+    /// The system still shows an earlier run's notifications of `threads`.
+    fn earlier_notifications(
+        &mut self,
+        threads: Vec<ThreadId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let model = self.workspace.read(cx).model();
+        let changes = self
+            .notifications
+            .left_by_earlier_run(threads, |id| model.in_archive(id));
+        notify::apply(changes, window, cx);
+        // Turned off, or come to see, before the system said so.
+        if !preferences::<NotificationPreferences>(cx).show {
+            notify::apply(self.notifications.dismiss_all(), window, cx);
+        }
+        self.see_thread(window, cx);
+    }
+
+    /// Take back the notification of the thread the user looks at.
+    fn see_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let seen = self.looking(window, cx).at;
+        let dismissed = seen.and_then(|id| self.notifications.seen(id));
+        notify::apply(dismissed, window, cx);
+    }
+
+    /// Tell the user of what is new in `thread`, whose row the workspace
+    /// has by now.
+    fn tell_of(&mut self, thread: &WireThread, window: &mut Window, cx: &mut Context<Self>) {
+        let looking = self.looking(window, cx);
+        let about = about(self.workspace.read(cx).model(), thread.thread_id);
+        let preferences = preferences(cx);
+        let change = self
+            .notifications
+            .thread_changed(thread, about, looking, &preferences);
+        notify::apply(change, window, cx);
+    }
+
+    /// [`Self::tell_of`] for every thread at once.
+    fn tell_of_all(&mut self, threads: &[WireThread], window: &mut Window, cx: &mut Context<Self>) {
+        let looking = self.looking(window, cx);
+        let preferences = preferences(cx);
+        let model = self.workspace.read(cx).model();
+        let changes =
+            self.notifications
+                .show_snapshot(threads, |id| about(model, id), looking, &preferences);
+        notify::apply(changes, window, cx);
+    }
+
     /// Write this app's preferences, after any write still running, and
     /// have `told` say how that went.
     fn keep(
@@ -522,12 +658,15 @@ impl AppView {
     /// app again in the new version and quit. What is not sent goes along;
     /// if it cannot be written down, this window stays, which has it.
     fn follow_update(&mut self, cx: &mut Context<Self>) {
-        if !self.updating(cx) {
+        if self.restarted || !self.updating(cx) {
             return;
         }
         let keep = || self.unsent.keep(&self.workspace.read(cx).unsent(cx));
         match self.relaunch.into_current_version(keep) {
-            Ok(true) => cx.quit(),
+            Ok(true) => {
+                self.restarted = true;
+                cx.quit();
+            }
             Ok(false) => {}
             Err(err) => {
                 self.restart_by_hand = true;
@@ -576,6 +715,9 @@ impl AppView {
             Update::Connected { reset, machine } => {
                 let host = machine.host.clone();
                 self.settings.update(cx, |model, _| model.set_machine(host));
+                if reset {
+                    notify::apply(self.notifications.reset(), window, cx);
+                }
                 self.workspace
                     .update(cx, |view, cx| view.connected(reset, machine, cx));
                 self.set_settings_status(ConnectionStatus::Connected, cx);
@@ -590,23 +732,37 @@ impl AppView {
                         .restore(|unsent| view.restore_unsent(unsent, window, cx));
                 });
                 self.list_projects(cx);
+                self.tell_of_all(&threads, window, cx);
+                self.loaded = true;
+                if let Some(id) = self.opening.take() {
+                    self.open_thread(id, window, cx);
+                }
             }
             Update::ProjectUpserted(project) => {
                 self.workspace
                     .update(cx, |view, cx| view.upsert_project(&project, cx));
                 self.list_projects(cx);
+                let model = self.workspace.read(cx).model();
+                let changes = self
+                    .notifications
+                    .project_changed(|id| model.in_archive(id));
+                notify::apply(changes, window, cx);
             }
-            Update::ThreadUpserted(thread) => self
-                .workspace
-                .update(cx, |view, cx| view.upsert_thread(&thread, window, cx)),
+            Update::ThreadUpserted(thread) => {
+                self.workspace
+                    .update(cx, |view, cx| view.upsert_thread(&thread, window, cx));
+                self.tell_of(&thread, window, cx);
+            }
             Update::ProjectRemoved(id) => {
                 self.workspace
                     .update(cx, |view, cx| view.remove_project(id, cx));
                 self.list_projects(cx);
             }
-            Update::ThreadRemoved(id) => self
-                .workspace
-                .update(cx, |view, cx| view.remove_thread(id, cx)),
+            Update::ThreadRemoved(id) => {
+                self.workspace
+                    .update(cx, |view, cx| view.remove_thread(id, cx));
+                notify::apply(self.notifications.remove(id), window, cx);
+            }
             Update::Outcome(id, outcome) => self.workspace.update(cx, |view, cx| {
                 view.command_outcome(id, outcome, window, cx);
             }),
@@ -711,6 +867,9 @@ impl AppView {
             Update::PullRequests { thread_id, list } => self
                 .workspace
                 .update(cx, |view, cx| view.pull_requests(thread_id, list, cx)),
+            Update::OpenItems { project_id, items } => self
+                .workspace
+                .update(cx, |view, cx| view.set_open_items(project_id, items, cx)),
             Update::PullRequestActed { key, id, outcome } => {
                 self.workspace.update(cx, |view, cx| {
                     view.pull_request_acted(key, id, outcome, cx);
@@ -832,6 +991,9 @@ impl AppView {
                 self.commands.draft_commit_message(*thread_id);
             }
             WorkspaceEvent::RefreshPullRequests => self.commands.refresh_pull_requests(),
+            WorkspaceEvent::ReadMoreOpenItems { project_id, kind } => {
+                self.commands.read_more_open_items(*project_id, *kind);
+            }
             WorkspaceEvent::ActOnPullRequest(request) => {
                 if let Err(reason) = self.commands.act_on_pull_request(request.clone()) {
                     let (key, id) = ((request.thread_id, request.number), request.id);
@@ -939,6 +1101,9 @@ impl AppView {
             SettingsEvent::Change(SettingsChange::Keymap(keymap)) => {
                 self.choose_keymap(keymap.clone(), cx);
             }
+            SettingsEvent::Change(SettingsChange::Notifications(preferences)) => {
+                self.choose_notifications(*preferences, cx);
+            }
             SettingsEvent::Change(SettingsChange::CheckProviders) => {
                 // A stopped connection thread is already reported as
                 // disconnected, which the card says.
@@ -963,6 +1128,14 @@ fn use_keymap(keymap: Keymap, cx: &mut App) {
     keymap::set(keymap, cx);
     if cfg!(target_os = "macos") {
         cx.set_menus(views::app_menus());
+    }
+}
+
+/// What `model` knows of thread `id` that a notification needs.
+fn about(model: &WorkspaceModel, id: ThreadId) -> About {
+    About {
+        project: model.project_of(id),
+        archived: model.in_archive(id),
     }
 }
 

@@ -34,6 +34,11 @@ fn main() -> ExitCode {
 
 fn launch(root: &InstallRoot) -> anyhow::Result<()> {
     let target = root.launch_target(APP)?;
+    // Opened from a notification, this program may come to the front. Pass
+    // that on: the app does so, or hands it to the one that runs. Without it
+    // the window at worst stays behind another.
+    #[cfg(windows)]
+    let _ = winsafe::AllowSetForegroundWindow(None);
     let dir = target.parent().unwrap_or(root.path()).to_owned();
     oneiric_process::Spawn::gui(&target)
         .args(std::env::args_os().skip(1))

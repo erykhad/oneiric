@@ -1,22 +1,67 @@
 //! The model a thread's agent runs, as the composer's picker offers it:
 //! the models the provider's program lists (`providers`), with the one in
 //! effect checked: the thread's own, else the user's setting, else the
-//! program's own pick. Under them, how hard the model in effect can be told
-//! to think, when it takes a level.
+//! program's own pick. Beside them, how hard the model in effect can be told
+//! to think, when it takes a level. The models are each provider's; one
+//! the daemon adds needs only its mark and name here ([`ModelProvider`]).
 
 use oneiric_protocol::providers::WireModel;
+use oneiric_protocol::usage::WireProvider;
+
+use super::AgentKind;
+
+/// The models a provider's program offers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderModels {
+    pub provider: WireProvider,
+    pub models: Vec<WireModel>,
+}
+
+/// A provider in the picker: its agent's mark, and its name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModelProvider {
+    pub agent: AgentKind,
+    pub name: &'static str,
+}
+
+impl ModelProvider {
+    fn of(provider: WireProvider) -> Self {
+        match provider {
+            WireProvider::Claude => Self {
+                agent: AgentKind::ClaudeCode,
+                name: "Claude",
+            },
+        }
+    }
+}
 
 /// What the picker shows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelChoice {
-    /// The model in effect, on the button.
+    /// The model in effect, on the button, and whose it is.
     pub label: String,
+    pub agent: AgentKind,
+    /// The providers with models to choose from.
+    pub providers: Vec<ModelProvider>,
+    /// Every provider's models, in the providers' order.
     pub options: Vec<ModelOption>,
     /// The thread's own effort, on the button after the model.
     pub effort: Option<String>,
     /// How hard the model can think, Claude's own pick first; empty when it
     /// takes no level.
     pub efforts: Vec<EffortOption>,
+}
+
+impl ModelChoice {
+    /// The models listed: `provider`'s, or everyone's while something is
+    /// searched for.
+    pub fn listed(&self, provider: AgentKind, searching: bool) -> Vec<ModelOption> {
+        self.options
+            .iter()
+            .filter(|option| searching || option.agent == provider)
+            .cloned()
+            .collect()
+    }
 }
 
 /// One level to choose.
@@ -45,6 +90,9 @@ fn effort_label(level: &str) -> String {
 /// One model to choose.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelOption {
+    /// Whose it is.
+    pub agent: AgentKind,
+    pub provider: &'static str,
     /// The name the program takes for it, which choosing it sends.
     pub value: String,
     pub label: String,
@@ -55,22 +103,29 @@ pub struct ModelOption {
 /// What claude adds to its own pick's name: too long for the button.
 const RECOMMENDED: &str = " (recommended)";
 
-/// The picker over `models`, for a thread whose own model is `own`, and own
+/// The picker over the providers' models, for a thread whose own model is `own`, and own
 /// effort `effort`, while the user's setting is `setting`; `None` while no models are known (the
 /// program was not found, or not asked yet).
 pub fn choice(
-    models: &[WireModel],
+    offered: &[ProviderModels],
     own: Option<&str>,
     setting: Option<&str>,
     effort: Option<&str>,
 ) -> Option<ModelChoice> {
-    if models.is_empty() {
-        return None;
-    }
+    let models: Vec<(ModelProvider, &WireModel)> = offered
+        .iter()
+        .flat_map(|offered| {
+            let provider = ModelProvider::of(offered.provider);
+            offered.models.iter().map(move |model| (provider, model))
+        })
+        .collect();
+    let (first, _) = *models.first()?;
     let set = own.or(setting);
     let mut options: Vec<ModelOption> = models
         .iter()
-        .map(|model| ModelOption {
+        .map(|(provider, model)| ModelOption {
+            agent: provider.agent,
+            provider: provider.name,
             value: model.value.clone(),
             label: model.label.clone(),
             description: model.description.clone(),
@@ -83,23 +138,24 @@ pub fn choice(
     // One the program does not list (set by hand) still shows.
     if let Some(set) = set.filter(|_| !options.iter().any(|option| option.checked)) {
         options.push(ModelOption {
+            agent: first.agent,
+            provider: first.name,
             value: set.to_owned(),
             label: set.to_owned(),
             description: None,
             checked: true,
         });
     }
-    let label = options
-        .iter()
-        .find(|option| option.checked)
-        .map_or("Model", |option| option.label.as_str());
+    let in_effect = options.iter().find(|option| option.checked);
+    let label = in_effect.map_or("Model", |option| option.label.as_str());
+    let agent = in_effect.map_or(first.agent, |option| option.agent);
     let levels = models
         .iter()
-        .find(|model| match set {
+        .find(|(_, model)| match set {
             Some(set) => model.value == set,
             None => model.default,
         })
-        .map_or(&[][..], |model| model.efforts.as_slice());
+        .map_or(&[][..], |(_, model)| model.efforts.as_slice());
     let mut efforts = Vec::new();
     if !levels.is_empty() {
         efforts.push(EffortOption {
@@ -115,6 +171,12 @@ pub fn choice(
     }
     Some(ModelChoice {
         label: label.strip_suffix(RECOMMENDED).unwrap_or(label).to_owned(),
+        agent,
+        providers: offered
+            .iter()
+            .filter(|offered| !offered.models.is_empty())
+            .map(|offered| ModelProvider::of(offered.provider))
+            .collect(),
         options,
         effort: effort.filter(|_| !levels.is_empty()).map(effort_label),
         efforts,
@@ -124,6 +186,20 @@ pub fn choice(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The picker while only Claude offers `models`.
+    fn choice(
+        models: &[WireModel],
+        own: Option<&str>,
+        setting: Option<&str>,
+        effort: Option<&str>,
+    ) -> Option<ModelChoice> {
+        let claude = ProviderModels {
+            provider: WireProvider::Claude,
+            models: models.to_vec(),
+        };
+        super::choice(&[claude], own, setting, effort)
+    }
 
     fn models() -> Vec<WireModel> {
         [
@@ -176,6 +252,19 @@ mod tests {
         assert_eq!(odd.options.len(), 4);
         assert_eq!(choice(&[], Some("opus"), None, None), None);
     }
+
+    /// The providers are those with models; each lists its own, and a
+    /// search everyone's.
+    #[test]
+    fn each_provider_lists_its_own_models() {
+        let choice = choice(&models(), None, None, None).unwrap();
+        assert_eq!(choice.agent, AgentKind::ClaudeCode);
+        let names: Vec<_> = choice.providers.iter().map(|p| p.name).collect();
+        assert_eq!(names, ["Claude"]);
+        assert_eq!(choice.listed(AgentKind::ClaudeCode, false).len(), 3);
+        assert_eq!(choice.listed(AgentKind::ClaudeCode, true).len(), 3);
+    }
+
     #[test]
     fn levels_are_offered_for_a_model_that_takes_them() {
         let mut models = models();

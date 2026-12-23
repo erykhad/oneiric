@@ -103,20 +103,23 @@ impl Daemon {
         self.daemon.settings_file()
     }
 
-    /// Have a separate client send `command`; panics unless it is accepted.
-    pub fn send(&self, command: WireCommand) {
+    /// Have a separate client send `command`; panics if it is refused.
+    pub fn send(&self, command: WireCommand) -> Reply {
         self.runtime.block_on(async {
-            let (mut client, _) = Client::<()>::connect(&self.url(), "other", Resume::LiveOnly)
+            let (mut client, _) = Client::connect(&self.url(), "check", Resume::LiveOnly)
                 .await
                 .unwrap();
             client.send_command(command, ()).await.unwrap();
             loop {
                 if let Incoming::Reply((), reply) = client.next_message().await.unwrap() {
-                    assert_eq!(reply, Reply::Accepted);
-                    return;
+                    assert!(
+                        matches!(reply, Reply::Accepted | Reply::Created(_)),
+                        "{reply:?}"
+                    );
+                    return reply;
                 }
             }
-        });
+        })
     }
 
     /// Have a new thread, made by a separate client, start a turn, until
@@ -190,10 +193,21 @@ pub fn open_root<'a>(
     cx: &'a mut TestAppContext,
     daemon: &Daemon,
 ) -> (Entity<AppView>, &'a mut VisualTestContext) {
+    open_root_at(cx, daemon, None)
+}
+
+/// [`open_root`], started at the thread `open`, if one is given, as
+/// `oneiric::run` starts it for a notification clicked after the app quit.
+pub fn open_root_at<'a>(
+    cx: &'a mut TestAppContext,
+    daemon: &Daemon,
+    open: Option<ThreadId>,
+) -> (Entity<AppView>, &'a mut VisualTestContext) {
     let config_dir = daemon.settings_file().parent().unwrap().to_path_buf();
     // The connection thread wakes GPUI tasks from outside the test scheduler.
     cx.executor().allow_parking();
     cx.update(oneiric_ui::init).unwrap();
+    cx.update(crate::notify::set_identity);
     cx.update(crate::app::set_menus);
     let connection = crate::connection::start(daemon.url()).unwrap();
     let mut root = None;
@@ -203,6 +217,9 @@ pub fn open_root<'a>(
         let unsent = UnsentFile::take(&config_dir);
         let app =
             cx.new(|cx| AppView::new(connection, preferences, keymap_file, unsent, window, cx));
+        if let Some(id) = open {
+            app.update(cx, |app, cx| app.open_thread(id, window, cx));
+        }
         root = Some(app.clone());
         Root::new(app, window, cx)
     });

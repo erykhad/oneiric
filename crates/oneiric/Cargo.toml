@@ -57,3 +57,9 @@ tokio-tungstenite.workspace = true
 
 [build-dependencies]
 embed-resource = "3.0.12"
+
+[target."cfg(windows)".dependencies]
+tokio = { workspace = true, features = ["io-util"] }
+windows = { version = "0.62.2", default-features = false, features = ["std", "Data_Xml_Dom", "UI_Notifications"] }
+windows-registry = { version = "0.6.1", default-features = false, features = ["std"] }
+winsafe = { workspace = true, features = ["user"] }

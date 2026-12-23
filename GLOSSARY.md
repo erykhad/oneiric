@@ -224,6 +224,10 @@
   checked out in its project's folder), and opening one as GitHub's page
   shows it, to comment on, edit, review, merge or close; read on demand for
   the connection that shows it (ADR 0023).
+- **Open items**: the open pull requests and issues of a project's
+  repository on GitHub, listed at the foot of the sidebar for the project
+  shown. Read a page at a time by GitHub's cursors, for the connection that
+  follows the project, never logged (ADR 0032).
 - **Review thread**: comments on lines of a pull request's diff, answered
   and resolved as one. **Pending review**: the user's review not yet
   submitted, its comments seen only by them; it lives on GitHub (ADR 0023).
@@ -443,9 +447,13 @@
   that may later sync between daemons.
 - **Client preference**: a per-device choice a client keeps itself (the
   theme, what the title bar and the git panel show, font size,
-  keybindings); not a setting. The desktop
+  keybindings, notifications); not a setting. The desktop
   app keeps its own in `desktop.json`, in the per-user config directory
   that stays on the machine, and the keybindings in `keymap.json` there.
+- **Notification**: the operating system's own, which a client shows when a
+  thread needs the user or a turn **ended by itself**: it finished, failed or
+  met a usage limit, and nobody stopped it nor does a queued message go next.
+  A thread has at most one, only while it is true (ADR 0033).
 - **Command (keymap)**: something the desktop app does that a key can be
   bound to, named by its GPUI action (`workspace::CommandPalette`); all are
   in one table (`COMMANDS`, ADR 0029). Not a command sent to the daemon.

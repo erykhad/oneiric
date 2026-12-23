@@ -32,11 +32,14 @@
 //! those of the branches it works on, and the one it opens in full, read
 //! for it alone ([`pull_requests`]: at once, every minute while it follows
 //! them, and when it refreshes), and can comment on one, merge it or close
-//! it (ADR 0023). One that follows a thread's terminals gets their list
-//! and screens, then what they write ([`Terminals`], ADR 0027). One that
-//! asks to watch the daemon's own updates gets its version and how it
-//! stands with a newer one, and can have that installed ([`updates`], ADR
-//! 0030). The connection only translates frames; [`wire`] maps
+//! it (ADR 0023). One that follows a project's open items gets the newest
+//! open pull requests and issues of its repository, and a page more of
+//! either when it asks ([`open_items`], ADR 0032). One that follows a
+//! thread's terminals gets their list and screens, then what they write
+//! ([`Terminals`], ADR 0027). One that asks to watch the daemon's own
+//! updates gets its version and how it stands with a newer one, and can
+//! have that installed ([`updates`], ADR 0030). The connection only
+//! translates frames; [`wire`] maps
 //! domain types to wire types.
 //!
 //! Effects run on [`DaemonExecutor`]: a thread's worktree through the
@@ -79,6 +82,7 @@ mod composer;
 mod git_actions;
 mod git_status;
 mod github;
+mod open_items;
 mod overrides;
 mod pull_requests;
 mod setup;
@@ -375,6 +379,12 @@ struct Connection {
     /// What the follower reads, to send on.
     pull_requests_read: mpsc::UnboundedSender<pull_requests::Read>,
     pull_requests_reads: mpsc::UnboundedReceiver<pull_requests::Read>,
+    /// The project whose open items the client follows
+    /// (`watch_open_items`), and what its follower reads, to send on.
+    open_items: Option<open_items::Following>,
+    open_items_kept: open_items::Kept,
+    open_items_read: mpsc::UnboundedSender<ServerMessage>,
+    open_items_reads: mpsc::UnboundedReceiver<ServerMessage>,
     /// Replies to what the client did to pull requests, each from a task
     /// of its own that outlives the connection, and whether to read them
     /// again for it.
@@ -481,6 +491,7 @@ struct FollowingSubagent {
 impl Connection {
     fn new(socket: WebSocket, shared: Shared) -> Self {
         let (pull_requests_read, pull_requests_reads) = mpsc::unbounded_channel();
+        let (open_items_read, open_items_reads) = mpsc::unbounded_channel();
         let (pull_request_done, pull_request_dones) = mpsc::unbounded_channel();
         Self {
             socket,
@@ -502,6 +513,10 @@ impl Connection {
             pull_requests: None,
             pull_requests_read,
             pull_requests_reads,
+            open_items: None,
+            open_items_kept: open_items::Kept::default(),
+            open_items_read,
+            open_items_reads,
             pull_request_done,
             pull_request_dones,
             pull_request_marks: None,
@@ -634,6 +649,18 @@ impl Connection {
                         if let Some(following) = &self.pull_requests {
                             following.acted();
                         }
+                        if let Some(following) = &self.open_items {
+                            following.refresh();
+                        }
+                    }
+                }
+                Some(items) = self.open_items_reads.recv() => {
+                    if self
+                        .open_items
+                        .as_ref()
+                        .is_some_and(|following| following.current(&items))
+                    {
+                        self.send(&items).await?;
                     }
                 }
                 Some(read) = self.pull_requests_reads.recv() => {
@@ -790,6 +817,29 @@ impl Connection {
                 if let Some(following) = &self.pull_requests {
                     following.refresh();
                 }
+                if let Some(following) = &self.open_items {
+                    following.refresh();
+                }
+                Ok(())
+            }
+            Ok(ClientMessage::WatchOpenItems { project_id }) => {
+                // The last follower stops before this one starts.
+                self.open_items = None;
+                self.open_items = project_id.map(|project_id| {
+                    open_items::follow(
+                        &self.github_feed,
+                        self.engine.clone(),
+                        wire::project_id_from_wire(project_id),
+                        self.open_items_kept.clone(),
+                        self.open_items_read.clone(),
+                    )
+                });
+                Ok(())
+            }
+            Ok(ClientMessage::ReadMoreOpenItems { project_id, kind }) => {
+                if let Some(following) = &self.open_items {
+                    following.more(wire::project_id_from_wire(project_id), kind);
+                }
                 Ok(())
             }
             Ok(ClientMessage::ActOnPullRequest {
@@ -840,9 +890,10 @@ impl Connection {
             Ok(ClientMessage::WatchPullRequests {
                 thread_id,
                 number,
+                of_origin,
                 changes,
             }) => {
-                let open = pull_requests::Open::new(number, changes);
+                let open = pull_requests::Open::new(number, of_origin, changes);
                 let thread_id = thread_id.map(wire::thread_from_wire);
                 match (&self.pull_requests, thread_id) {
                     (_, None) => self.pull_requests = None,

@@ -123,6 +123,29 @@ fn the_account_menu_restarts_into_the_new_version(cx: &mut TestAppContext) {
     });
 }
 
+/// Quitting takes a moment, in which the connection may change again: that
+/// starts no second app, nor leaves the next one what is not sent twice.
+#[gpui::test]
+fn it_starts_again_once_however_the_connection_changes(cx: &mut TestAppContext) {
+    let mut daemon = Daemon::start_with_updater(FakeUpdater::offering("0.2.0"));
+    let (app, cx) = open_root(cx, &daemon);
+    let install = InstalledApp::new(&app, cx);
+    wait_until_ready(&app, cx);
+    restart_from_the_menu(cx);
+    daemon.until_stopped();
+    // Seen while the new daemon is not up yet, and again once it is.
+    install.point_at("0.2.0");
+    wait_for_app(cx, &app, "the app to start again", |_, _| {
+        install.started.get() > 0
+    });
+    daemon.restart_with_updater("0.2.0", installed("0.2.0"));
+    wait_for_app(cx, &app, "the new daemon", |app, cx| {
+        let view = app.workspace().read(cx);
+        view.model().status() == &ConnectionStatus::Connected
+    });
+    assert_eq!(install.started.get(), 1);
+}
+
 /// Start a thread with the message `text`; it is then shown.
 fn start_thread(app: &Entity<AppView>, cx: &mut VisualTestContext, id: u64, text: &str) {
     write_draft(cx, text);

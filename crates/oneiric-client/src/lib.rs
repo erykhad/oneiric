@@ -456,9 +456,52 @@ impl<K> Client<K> {
         self.send(&ClientMessage::WatchPullRequests {
             thread_id,
             number,
+            of_origin: false,
             changes,
         })
         .await
+    }
+
+    /// Follow thread `thread_id`'s pull requests as
+    /// [`Client::watch_pull_requests`] does, and pull request `number` of
+    /// the repository its `origin` points at, whatever its branches are
+    /// pushed to.
+    pub async fn watch_pull_request_of_origin(
+        &mut self,
+        thread_id: ThreadId,
+        number: u64,
+        changes: bool,
+    ) -> Result<(), ClientError> {
+        self.send(&ClientMessage::WatchPullRequests {
+            thread_id: Some(thread_id),
+            number: Some(number),
+            of_origin: true,
+            changes,
+        })
+        .await
+    }
+
+    /// Follow the open pull requests and issues of project `project_id`'s
+    /// repository on GitHub (`None`: stop): they arrive as
+    /// [`ServerMessage::OpenItems`] at once, every minute and after
+    /// [`Client::refresh_pull_requests`].
+    pub async fn watch_open_items(
+        &mut self,
+        project_id: Option<oneiric_protocol::ProjectId>,
+    ) -> Result<(), ClientError> {
+        self.send(&ClientMessage::WatchOpenItems { project_id })
+            .await
+    }
+
+    /// Read the next page of `kind` of project `project_id`'s open items,
+    /// while they are followed; they arrive as the rest do.
+    pub async fn read_more_open_items(
+        &mut self,
+        project_id: oneiric_protocol::ProjectId,
+        kind: oneiric_protocol::open_items::WireOpenItemKind,
+    ) -> Result<(), ClientError> {
+        self.send(&ClientMessage::ReadMoreOpenItems { project_id, kind })
+            .await
     }
 
     /// Read what detail `field` of pull request `number` of `repository`,

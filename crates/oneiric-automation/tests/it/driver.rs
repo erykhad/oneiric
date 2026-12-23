@@ -135,6 +135,7 @@ async fn a_fresh_frame_lists_what_was_painted(cx: &mut TestAppContext) {
         summary,
         [
             (selector::SEARCH_BOX, Role::Button),
+            (selector::TITLE, Role::Label),
             (selector::ACCOUNT_BUTTON, Role::Button),
             (
                 selector::new_thread_in(Group::NoProject).as_str(),
@@ -160,11 +161,11 @@ async fn a_fresh_frame_lists_what_was_painted(cx: &mut TestAppContext) {
             (selector::ARCHIVED_BUTTON, Role::Button),
             (selector::ADD_PROJECT_FOOTER_BUTTON, Role::Button),
             (selector::COMPOSER_INPUT, Role::MultilineTextInput),
-            (selector::DRAFT_RUNS, Role::Button),
             (selector::ATTACH_BUTTON, Role::Button),
             (selector::MENTION_BUTTON, Role::Button),
             (selector::COMMANDS_BUTTON, Role::Button),
             (selector::MODE_PICKER, Role::Button),
+            (selector::DRAFT_RUNS, Role::Button),
             (selector::NEW_THREAD_BUTTON, Role::Button),
             (selector::right_tab("Changes").as_str(), Role::Tab),
             (selector::right_tab("History").as_str(), Role::Tab),
@@ -188,6 +189,7 @@ async fn a_fresh_frame_shows_changes_made_since_the_last_paint(cx: &mut TestAppC
     cx.update(|window, cx| {
         view.update(cx, |view, cx| {
             let thread = oneiric_protocol::WireThread {
+                ended_turn: None,
                 created_by: None,
                 context: None,
                 effort: None,
