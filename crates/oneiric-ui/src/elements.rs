@@ -104,8 +104,11 @@ pub mod selector {
     /// The title bar's hamburger button, which opens the first of the
     /// app's menus and shows the others' names.
     pub const APP_MENU: &str = "app-menu";
-    /// The title bar's avatar, whose menu names the account and opens the
-    /// settings.
+    /// The thread's worktree and branch, after its title in the title bar.
+    pub const TITLE_BAR_WORKTREE: &str = "title-bar-worktree";
+    pub const TITLE_BAR_BRANCH: &str = "title-bar-branch";
+    /// The title bar's avatar (or chevron), whose menu names the account
+    /// and opens the settings.
     pub const ACCOUNT_BUTTON: &str = "account-button";
     /// The wait notice's button that opens the thread's auto-resume menu.
     pub const AUTO_RESUME_BUTTON: &str = "auto-resume-button";
@@ -128,12 +131,24 @@ pub mod selector {
     /// asks for a drafted message.
     pub const COMMIT_MESSAGE_INPUT: &str = "commit-message-input";
     pub const COMMIT_EXPAND: &str = "commit-expand";
+    /// Hides the commit editor, or shows it.
+    pub const COMMIT_EDITOR_TOGGLE: &str = "commit-editor-toggle";
     pub const COMMIT_GENERATE: &str = "commit-generate";
     /// The commit checked out, the Changes tab's last row.
     pub const LAST_COMMIT: &str = "last-commit";
     /// The delete dialog's buttons.
     pub const DELETE_CANCEL: &str = "delete-cancel";
     pub const DELETE_CONFIRM: &str = "delete-confirm";
+    /// The account menu's first item while a version is ready, and the
+    /// buttons of the question before it interrupts agents.
+    pub const UPDATE_RESTART: &str = "update-restart";
+    pub const UPDATE_CANCEL: &str = "update-cancel";
+    pub const UPDATE_CONFIRM: &str = "update-confirm";
+    /// The General page's card of Oneiric itself, its button, and what
+    /// stands in its place while there is none.
+    pub const SETTINGS_UPDATE: &str = "settings-update";
+    pub const SETTINGS_UPDATE_BUTTON: &str = "settings-update-button";
+    pub const SETTINGS_UPDATES: &str = "settings-updates";
     /// The field in a project's or thread's row while it is renamed.
     pub const RENAME_INPUT: &str = "rename-input";
     /// The status bar's button that shows the terminal panel.
@@ -198,6 +213,20 @@ pub mod selector {
     pub const SETTINGS_STATUS: &str = "settings-status";
     pub const SETTINGS_PROBLEMS: &str = "settings-problems";
     pub const SETTINGS_NOTICE: &str = "settings-notice";
+    /// The menu that chooses whom the settings are for.
+    pub const SETTINGS_SCOPE: &str = "settings-scope";
+    /// That nothing on the page can be changed for the project chosen.
+    pub const SETTINGS_PAGE_NOTE: &str = "settings-page-note";
+    /// On the Keymap page: what of its file could not be used, what is said
+    /// while a shortcut is changed with its buttons, and Reset all.
+    pub const SETTINGS_KEYMAP_PROBLEMS: &str = "settings-keymap-problems";
+    pub const SETTINGS_RECORDING: &str = "settings-recording";
+    pub const SETTINGS_RECORDING_GO_ON: &str = "settings-recording-go-on";
+    pub const SETTINGS_RECORDING_UNASSIGN: &str = "settings-recording-unassign";
+    pub const SETTINGS_RECORDING_CANCEL: &str = "settings-recording-cancel";
+    pub const SETTINGS_RESET_ALL: &str = "settings-reset-all";
+    pub const SETTINGS_RESET_ALL_CONFIRM: &str = "settings-reset-all-confirm";
+    pub const SETTINGS_RESET_ALL_CANCEL: &str = "settings-reset-all-cancel";
     /// What the Providers section says when it has no list.
     pub const SETTINGS_PROVIDERS: &str = "settings-providers";
     /// The Source Control section's version control list, while it waits
@@ -622,6 +651,11 @@ pub mod selector {
         format!("settings-field-{key}")
     }
 
+    /// The key cap of the command `id`'s shortcut `at`.
+    pub fn settings_keys(id: &str, at: usize) -> String {
+        format!("settings-keys-{id}-{at}")
+    }
+
     /// What adds to the row at `key`, and what removes a part of it.
     pub fn settings_add(key: &str) -> String {
         format!("settings-add-{key}")
@@ -646,6 +680,11 @@ pub mod selector {
         format!("settings-overridden-{key}")
     }
 
+    /// What the row at dotted `key` says of the projects it reaches.
+    pub fn settings_reach(key: &str) -> String {
+        format!("settings-reach-{key}")
+    }
+
     /// The Reset button of the setting at dotted `key`.
     pub fn settings_reset(key: &str) -> String {
         format!("settings-reset-{key}")
@@ -664,6 +703,11 @@ pub mod selector {
     /// The card of a provider (`claude`) in the Providers section.
     pub fn settings_provider(id: &str) -> String {
         format!("settings-provider-{id}")
+    }
+
+    /// The header that folds or unfolds a card (`claude`, `git`).
+    pub fn settings_card_toggle(id: &str) -> String {
+        format!("settings-card-toggle-{id}")
     }
 
     /// A provider's Check again button.

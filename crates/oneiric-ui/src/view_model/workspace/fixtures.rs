@@ -2061,11 +2061,6 @@ impl WorkspaceModel {
                 },
             );
         }
-        if name == "changes-tree" {
-            model
-                .changes_mut()
-                .choose(crate::view_model::changes::ViewChoice::Tree);
-        }
         let run = match name {
             "changes-git-running" => Some(WireGitRun {
                 action: WireGitAction::CommitAndPush,

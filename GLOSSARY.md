@@ -111,7 +111,7 @@
   up again (ADR 0012).
 - **Auto-resume**: whether a turn a usage limit stops waits for the reset
   and goes on by itself (a usage wait) or ends usage-limited: the
-  thread's own choice (on, off) or, while it has none, the user's setting
+  thread's own choice (on, off) or, while it has none, its project's setting
   `providers.claude.autoResume`, on by default. After a restart, a usage
   wait is taken up again only within a day of its reset.
 - **Provider**: a coding agent backend (Claude Code, Codex, an ACP agent).
@@ -135,6 +135,9 @@
   current commit, the latest of the default branch or another base branch
   (fetched from `origin`), an existing branch, an open pull request's
   head, or an issue.
+- **Default branch**: what `origin/HEAD` names in a repository, else the
+  first there is of the fallback (`git.fallbackBranchName`), `main` and
+  `master` (ADR 0031).
 - **Base branch**: the branch a worktree's new branch starts from; the
   thread never works on it.
 - **Seed (thread's)**: what goes before the first message the user sends
@@ -150,12 +153,15 @@
   default.
 - **Model (thread's)**: the model a thread's provider runs, picked in its
   composer by the name the provider lists it under; a thread with none of
-  its own follows the user's setting. It changes with the next turn.
+  its own follows its project's setting. It changes with the next turn.
 - **Git status (thread's)**: what git says of a thread's working folder
   now: its branch, how far it is from its upstream, and each file that
   differs from the last commit (modified, added, deleted, renamed,
   untracked, conflicted) with its line counts. Observed by the daemon and
   sent to the client following the thread, never logged (ADR 0015).
+- **Auto fetch** (`git.autoFetch`): the daemon fetching, by itself and
+  asking nobody anything, the remotes the git status of a thread depends
+  on while a client watches it (ADR 0031). Not a git action.
 - **Thread's commits**: the commits a thread's `HEAD` reaches, newest
   first, in two groups: **local** ones no remote-tracking branch has
   (never pushed) and **remote** ones a remote has. Each says who made
@@ -185,6 +191,8 @@
   the remote button by the branch (Fetch, ↑N Push, ↓N Pull, Publish),
   and Commit ("Commit Tracked" with nothing staged) with Commit & push
   in its menu; and Uncommit on the last commit.
+- **Git panel**: in settings and Zed's terms, the review pane's Changes
+  and History tabs (`gitPanel.*`).
 - **Change source**: whose changes the Changes tab lists, from its mode
   menu (ADR 0018): uncommitted (the working tree), a branch since its
   base ("Since main"), one commit, or one turn.
@@ -219,7 +227,7 @@
 - **Open items**: the open pull requests and issues of a project's
   repository on GitHub, listed at the foot of the sidebar for the project
   shown. Read a page at a time by GitHub's cursors, for the connection that
-  follows the project, never logged (ADR 0028).
+  follows the project, never logged (ADR 0032).
 - **Review thread**: comments on lines of a pull request's diff, answered
   and resolved as one. **Pending review**: the user's review not yet
   submitted, its comments seen only by them; it lives on GitHub (ADR 0023).
@@ -277,7 +285,7 @@
   against the tested range, and the plan or platform the program reports.
   Checked when first watched, when the provider's settings change, and on
   Check again; one value per provider, not an event.
-- **Providers section**: the settings window's first section: a card per
+- **Providers section**: the settings window's section with a card per
   provider the daemon says it has, with its setup and Check again (or,
   without the daemon's list, why there is none), then that provider's
   settings (`providers.<id>.*`). Coding agents only: GitHub is a source
@@ -366,7 +374,10 @@
   and side-by-side `versions\<version>\` directories.
 - **Pointer**: `version.json`, naming the current and previous versions.
 - **Staged version**: a verified version unpacked next to the running one,
-  not yet current.
+  not yet current. `updates\staged.json` names it and the archive it came
+  from. Clients are told it is **ready**.
+- **Hand-over**: the daemon starting the staged version's updater and exiting
+  once that has durably recorded the update (`apply --report`; ADR 0030).
 - **Trial**: a new daemon started by the updater that reports ready and
   serves no one until the update is committed.
 - **Rollback**: restoring the pre-update database snapshot and starting the
@@ -398,6 +409,9 @@
   (`custody::admit`): a normal daemon is refused while any fence is up; a
   trial only on a state fenced for its update; the updater waits for the
   lock and checks the fence itself.
+- **Download lock**: `updates\download.lock`, held while a release is
+  downloaded, so two updaters never write one download. The updater lock is
+  taken only to unpack it.
 - **Updater lock**: `updates\update.lock`, held by `apply`, `recover`,
   staging and `activate`, so one of them runs at a time per install root.
 - **Journal**: an install root's update records (`pending.json`,
@@ -408,20 +422,38 @@
   `settings.json` over them. Clients read and change them only through the
   protocol.
 - **Layer**: one source of settings, lowest first: built-in defaults, the
-  user file, then overrides from outside the file (`RUST_LOG`); later
-  project, command-line or managed. A higher layer outranks a lower one key
+  user file, the project's overrides, then overrides from outside the file
+  (`RUST_LOG`); later a repository's file, command-line or managed. A higher layer outranks a lower one key
   by key.
 - **Effective settings**: what all layers add up to; what the daemon acts
   on. Clients get the settings (defaults and file) and, per setting, what
   outranks the file.
 - **Scope**: where a setting belongs, `machine` or `user`
   (`x-oneiric-scope` in the settings schema).
+- **Override (project's)**: a value `settings.json` gives a setting for one
+  project, under `projects` by the project's folder (ADR 0028). It wins over
+  the user's setting in that project's threads. Only settings marked
+  `x-oneiric-project` have one; `terminal.env` alone is merged with the
+  user's, by variable.
+- **Project's settings**: what applies in a project's threads: the user's
+  settings with the project's overrides. The daemon puts them together and
+  sends them.
+- **Settings scope (window's)**: whom the settings window shows and changes
+  settings for: all projects (the user's own settings) or one project.
 - **Machine setting**: a setting whose scope is `machine`: it belongs to
   one daemon's machine (a binary path, environment variables) and never
   leaves it.
 - **User setting**: a setting whose scope is `user`: a personal preference
   that may later sync between daemons.
 - **Client preference**: a per-device choice a client keeps itself (the
-  theme, window layout, font size, keybindings); not a setting. The desktop
+  theme, what the title bar and the git panel show, font size,
+  keybindings); not a setting. The desktop
   app keeps its own in `desktop.json`, in the per-user config directory
-  that stays on the machine.
+  that stays on the machine, and the keybindings in `keymap.json` there.
+- **Command (keymap)**: something the desktop app does that a key can be
+  bound to, named by its GPUI action (`workspace::CommandPalette`); all are
+  in one table (`COMMANDS`, ADR 0029). Not a command sent to the daemon.
+- **Keymap**: which keys do which commands, and where: the default
+  shortcuts with the user's changes (`keymap.json`) over them.
+- **Context (keymap)**: where a shortcut works: a part of the app that can
+  have the keyboard (the main window, a terminal, the settings window).

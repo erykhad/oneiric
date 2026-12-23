@@ -10,9 +10,16 @@
 //!             composer-in-project, draft-checkout, draft-worktree, draft-issues,
 //!             draft-bases, draft-no-git, thread-seeded,
 //!             composer-typed, composer-rejected, composer-not-sent,
-//!             settings, settings-modified, settings-overridden, settings-problems,
+//!             settings, settings-modified, settings-problems,
 //!             settings-disconnected, settings-search, settings-appearance,
 //!             settings-auto-resume, settings-auto-resume-off, auto-resume-menu,
+//!             settings-keymap, settings-keymap-recording, settings-keymap-refused,
+//!             settings-keymap-conflict, settings-keymap-changed,
+//!             settings-keymap-terminal, settings-keymap-search,
+//!             settings-general, settings-general-checking, settings-general-ready,
+//!             settings-general-check-failed, settings-general-failed,
+//!             settings-general-development,
+//!             update-ready, update-menu, update-asking, update-installing, update-failed,
 //!             settings-providers, settings-providers-path, settings-providers-newer,
 //!             settings-providers-too-old, settings-providers-not-found,
 //!             settings-providers-launcher, settings-providers-no-plan,
@@ -42,7 +49,12 @@
 //!             pull-request-commits, pull-request-changes, pull-request-reviewing,
 //!             pull-request-editing, pull-request-replying, pull-request-merged,
 //!             pull-requests-not-on-github,
-//!             pull-requests-loading
+//!             pull-requests-loading,
+//!             settings-window-layout, settings-auto-fetch,
+//!             settings-project-git-panel, title-bar-worktree, title-bar-chevron,
+//!             title-bar-names-hidden, title-bar-long, title-bar-tooltip,
+//!             changes-no-diff-stats, changes-commit-collapsed,
+//!             history-absolute, history-iso, history-tooltip
 //! ```
 //!
 //! The `conversation-*` components are the selected thread's conversation
@@ -59,6 +71,17 @@
 //! tab over the thread's commits (`WorkspaceModel::fixture_history`); the
 //! `pull-request*` ones its Pull requests panel, as the Git & GitHub page's
 //! boards 5 and 6 draw it (`WorkspaceModel::fixture_pull_requests`).
+//!
+//! The `title-bar-*` components, and `changes-*` and `history-*` ones named
+//! by a preference, are a thread under the client preferences about the
+//! title bar and the git panel ([`window_layout`]); a `*-tooltip` has the
+//! pointer over what it is of.
+//!
+//! `settings-general*` is the settings window's General page in each state
+//! of an update of Oneiric itself, and the `update-*` components are the
+//! workspace: with a version ready (`update-menu` with the account menu
+//! open), asking before it interrupts agents, while the daemon is away for
+//! it, and after it failed.
 //!
 //! `tokens` is the theme's token sheet (`oneiric_ui::theme::preview`);
 //! `usage-meter` is the status bar's usage meter in every state, each
@@ -78,24 +101,37 @@ use gpui::{
 };
 use gpui_component::Root;
 use oneiric_automation::driver;
-use oneiric_protocol::settings::{LogLevel, SettingOverride};
+use oneiric_protocol::git::WireGitStatus;
+use oneiric_protocol::settings::LogLevel;
 use oneiric_protocol::start::{WireIssueRef, WireStartKind, WireStartPoint};
+use oneiric_protocol::updates::{WireNoUpdates, WireUpdate, WireUpdateState};
 use oneiric_protocol::usage::WireUsageStatus;
 use oneiric_protocol::{
     ProjectId, ThreadId, WireProject, WireSetupFailure, WireSetupStep, WireSetupStepKind,
     WireSetupStepState, WireThread, WireThreadStatus, WireWorktreeSetup, WireWorktreeStatus,
 };
-use oneiric_ui::clock::unix_now_ms;
+use oneiric_ui::clock::{unix_now_ms, utc_offset_ms};
 use oneiric_ui::elements::{frame_root, selector};
+use oneiric_ui::preferences::set_preferences;
+use oneiric_ui::view_model::changes::fixture_status;
+use oneiric_ui::view_model::git_panel::{CommitEditor, DateFormat, FileView, GitPanelPreferences};
+use oneiric_ui::view_model::keymap::recording::Press;
+use oneiric_ui::view_model::keymap::{
+    Change, Context as Where, Keymap, Keys, command_at, commands,
+};
+use oneiric_ui::view_model::settings::scope::SettingsScope;
 use oneiric_ui::view_model::settings::{
     ClientPreferences, SETTINGS_CHANGED, SectionId, SettingsChange, SettingsModel,
 };
 use oneiric_ui::view_model::start_from::{StartList, StartPick, StartPoints};
+use oneiric_ui::view_model::title_bar::{AccountButton, TitleBarPreferences};
+use oneiric_ui::view_model::updates::Now;
 use oneiric_ui::view_model::usage;
 use oneiric_ui::view_model::{
     CommandOutcome, ConnectionStatus, Group, Target, TerminalFixture, WorkspaceModel,
 };
 use oneiric_ui::views::settings::{SETTINGS_WINDOW, SettingsView};
+use oneiric_ui::views::updates::confirm_restart;
 use oneiric_ui::views::{WorkspaceEvent, WorkspaceView};
 use std::path::PathBuf;
 
@@ -107,9 +143,17 @@ const COMPONENTS: &str = "workspace, workspace-empty, first-run, project-without
                           sidebar-archived, delete-project, delete-thread, command-palette, model-picker, model-picker-draft, \
                           composer-in-project, composer-typed, \
                           composer-rejected, composer-not-sent, \
-                          settings, settings-modified, settings-overridden, settings-problems, \
+                          settings, settings-modified, settings-problems, \
                           settings-disconnected, settings-search, settings-appearance, \
                           settings-auto-resume, settings-auto-resume-off, auto-resume-menu, \
+                          settings-keymap, settings-keymap-recording, settings-keymap-refused, \
+                          settings-keymap-conflict, settings-keymap-changed, \
+                          settings-keymap-terminal, settings-keymap-search, \
+                          settings-general, settings-general-checking, settings-general-ready, \
+                          settings-general-check-failed, settings-general-failed, \
+                          settings-general-development, \
+                          update-ready, update-menu, update-asking, update-installing, \
+                          update-failed, \
                           settings-source-control, settings-source-control-set, \
                           settings-source-control-signed-out, settings-source-control-missing, \
                           thread-setting-up, thread-setup-failed, sidebar-pull-requests, sidebar-open-items, \
@@ -137,6 +181,10 @@ const COMPONENTS: &str = "workspace, workspace-empty, first-run, project-without
                           changes-list, changes-tree, changes-base, changes-clean, changes-not-a-repository, changes-many, \
                           changes-git-running, changes-git-failed, \
                           history-commits, history-empty, history-many, \
+                          settings-project, settings-project-overridden, \
+                          settings-project-overridden-in-several, \
+                          settings-project-source-control, settings-project-appearance, \
+                          settings-project-terminal, \
                           settings-terminal, settings-terminal-arguments, \
                           settings-terminal-behavior, \
                           terminal-panel, terminal-agent-commands, terminal-split, \
@@ -144,7 +192,149 @@ const COMPONENTS: &str = "workspace, workspace-empty, first-run, project-without
                           pull-requests-list, pull-request-open, pull-request-ready, \
                           pull-request-commits, pull-request-changes, pull-request-reviewing, \
                           pull-request-editing, pull-request-replying, pull-request-merged, \
-                          pull-requests-not-on-github, pull-requests-loading";
+                          pull-requests-not-on-github, pull-requests-loading, \
+                          settings-window-layout, settings-auto-fetch, \
+                          settings-project-git-panel, title-bar-worktree, title-bar-chevron, \
+                          title-bar-names-hidden, title-bar-long, title-bar-tooltip, \
+                          changes-no-diff-stats, changes-commit-collapsed, \
+                          history-absolute, history-iso, history-tooltip";
+
+/// The client preferences about the title bar and the git panel a
+/// component is drawn with: the defaults, but for what its name says.
+fn window_layout(component: &str) -> (TitleBarPreferences, GitPanelPreferences) {
+    let title_bar = TitleBarPreferences::default();
+    let git_panel = GitPanelPreferences::default();
+    match component {
+        "title-bar-chevron" => (
+            TitleBarPreferences {
+                account_button: AccountButton::Chevron,
+                ..title_bar
+            },
+            git_panel,
+        ),
+        "title-bar-names-hidden" => (
+            TitleBarPreferences {
+                show_worktree_name: false,
+                show_branch_name: false,
+                ..title_bar
+            },
+            git_panel,
+        ),
+        "changes-tree" => (
+            title_bar,
+            GitPanelPreferences {
+                view: FileView::Tree,
+                ..git_panel
+            },
+        ),
+        "changes-no-diff-stats" => (
+            title_bar,
+            GitPanelPreferences {
+                diff_stats: false,
+                ..git_panel
+            },
+        ),
+        "changes-commit-collapsed" => (
+            title_bar,
+            GitPanelPreferences {
+                commit_editor: CommitEditor::Collapsed,
+                ..git_panel
+            },
+        ),
+        "history-absolute" | "history-iso" => (
+            title_bar,
+            GitPanelPreferences {
+                date_format: if component == "history-iso" {
+                    DateFormat::Iso
+                } else {
+                    DateFormat::Absolute
+                },
+                ..git_panel
+            },
+        ),
+        _ => (title_bar, git_panel),
+    }
+}
+
+/// A thread in a worktree of its own, called `title`, on `branch`.
+fn in_worktree(title: &str, branch: &str) -> Option<WorkspaceModel> {
+    let mut model = WorkspaceModel::fixture_changes("changes-list")?;
+    let thread_id = model.selected_thread()?;
+    let WireGitStatus::Repository(mut repo) = fixture_status() else {
+        return None;
+    };
+    repo.branch = Some(branch.into());
+    model
+        .changes_mut()
+        .set(thread_id, WireGitStatus::Repository(repo));
+    model.upsert_thread(&WireThread {
+        thread_id,
+        project_id: Some(ProjectId::new(1)),
+        title: title.into(),
+        created_at_ms: unix_now_ms() - 60_000,
+        worktree: Some(Box::new(oneiric_protocol::WireWorktree {
+            setup: None,
+            setup_failure: None,
+            branch: branch.into(),
+            status: WireWorktreeStatus::Ready {
+                path: r"C:\Users\you\AppData\Local\Oneiric\worktrees\app\thread-4".into(),
+            },
+        })),
+        ..WireThread::default()
+    });
+    Some(model)
+}
+
+/// How a daemon of 0.1.0 stands with a newer version, in `component`'s
+/// state.
+fn update_fixture(component: &str) -> Option<WireUpdate> {
+    let version = || "0.2.0".to_owned();
+    let state = match component {
+        "settings-general" => WireUpdateState::UpToDate {
+            checked_at_ms: unix_now_ms() - 12 * 60 * 1_000,
+        },
+        "settings-general-checking" => WireUpdateState::Checking,
+        "settings-general-ready" | "update-ready" | "update-menu" | "update-asking" => {
+            WireUpdateState::Ready { version: version() }
+        }
+        "settings-general-check-failed" => WireUpdateState::CheckFailed {
+            reason: "could not reach github.com (io: failed to lookup address information)".into(),
+        },
+        "settings-general-failed" | "update-failed" => WireUpdateState::InstallFailed {
+            version: version(),
+            reason: "the new daemon (pid 18244) exited before it was ready; see \
+                     C:\\Users\\ada\\AppData\\Local\\Programs\\oneiric\\updates\\logs\\\
+                     oneiricd-0.2.0.log"
+                .into(),
+        },
+        "settings-general-development" => WireUpdateState::Unavailable {
+            reason: WireNoUpdates::Development,
+        },
+        "update-installing" => WireUpdateState::Installing { version: version() },
+        _ => return None,
+    };
+    Some(WireUpdate {
+        version: "0.1.0".into(),
+        state,
+    })
+}
+
+/// The workspace in `component`'s state of an update of Oneiric itself.
+fn updating_workspace(component: &str) -> Option<WorkspaceModel> {
+    let update = update_fixture(component)?;
+    let mut model = WorkspaceModel::fixture_conversation("conversation-done")?;
+    if matches!(component, "update-installing" | "update-failed") {
+        // Its failure is news only to a window that saw it start.
+        model
+            .updates_mut()
+            .show(&update_fixture("update-installing")?);
+    }
+    model.updates_mut().show(&update);
+    if component == "update-installing" {
+        model.set_status(ConnectionStatus::Disconnected("connection closed".into()));
+    }
+    Some(model)
+}
 
 /// The Source Control section (its settings, git and GitHub as the daemon
 /// found them) in `component`'s state.
@@ -157,6 +347,7 @@ fn source_control_fixture(component: &str) -> SettingsModel {
         GitSettings {
             setup_script: Some("pnpm install && cp ../shared/.env.local .".into()),
             confirm_default_branch_commit: false,
+            ..GitSettings::default()
         }
     } else {
         GitSettings::default()
@@ -230,13 +421,21 @@ enum Component {
     /// The workspace over a model, the pointer over the element with a
     /// selector, so what its row shows on hover does.
     Pointing(Box<WorkspaceModel>, String),
+    /// The workspace over a model, the element with a selector clicked, so
+    /// the menu it opens shows.
+    Clicked(Box<WorkspaceModel>, String),
+    /// The workspace over a model, asking whether to update though this
+    /// many threads are working.
+    Restarting(Box<WorkspaceModel>, u64),
     /// The workspace over a model, with what its terminals show.
     Terminals(Box<WorkspaceModel>, Box<TerminalFixture>),
-    /// The settings window's Terminal section, scrolled to a heading.
-    TerminalSettings(Box<SettingsModel>, &'static str),
+    /// A section of the settings window, scrolled to a heading.
+    SettingsAt(Box<SettingsModel>, SectionId, &'static str),
     /// The settings window over a model, with text in its search box, on
     /// a section (`None`: the one it opens on).
     Settings(Box<SettingsModel>, &'static str, Option<SectionId>),
+    /// The settings window's Keymap page, as the fixture's name says.
+    Keymap(String),
     /// A preview function's sheet.
     Preview(PreviewFn),
 }
@@ -249,9 +448,26 @@ fn component(name: &str) -> Option<Component> {
         "approval" => Some(Component::Preview(
             oneiric_ui::components::approval::preview,
         )),
+        "update-menu" => updating_workspace(name)
+            .map(|model| Component::Clicked(Box::new(model), selector::ACCOUNT_BUTTON.to_owned())),
+        "update-asking" => {
+            updating_workspace(name).map(|model| Component::Restarting(Box::new(model), 3))
+        }
+        _ if name.starts_with("update-") => {
+            updating_workspace(name).map(|model| Component::Workspace(Box::new(model), ""))
+        }
+        _ if name.starts_with("settings-general") => update_fixture(name).map(|update| {
+            let ms = unix_now_ms();
+            let now = Now {
+                ms,
+                utc_offset_ms: utc_offset_ms(ms),
+            };
+            let model = SettingsModel::fixture_with_update(update, now);
+            Component::Settings(Box::new(model), "", Some(SectionId::General))
+        }),
         "settings-search" => Some(Component::Settings(
             Box::new(SettingsModel::fixture(LogLevel::Info)),
-            "level",
+            "script",
             None,
         )),
         "settings-auto-resume" | "settings-auto-resume-off" => {
@@ -289,21 +505,58 @@ fn component(name: &str) -> Option<Component> {
                 _ => "Environment",
             };
             let model = SettingsModel::fixture_with_terminal(terminal);
-            Some(Component::TerminalSettings(Box::new(model), heading))
+            Some(Component::SettingsAt(
+                Box::new(model),
+                SectionId::Terminal,
+                heading,
+            ))
         }
         _ if name.starts_with("terminal-") => WorkspaceModel::fixture_terminals(name)
             .map(|(model, shown)| Component::Terminals(Box::new(model), Box::new(shown))),
+        "settings-project" => projects_settings(
+            SettingsScope::Project(ProjectId::new(1)),
+            SectionId::Providers,
+        ),
+        "settings-project-overridden" => {
+            projects_settings(SettingsScope::AllProjects, SectionId::SourceControl)
+        }
+        "settings-project-overridden-in-several" => {
+            projects_settings(SettingsScope::AllProjects, SectionId::Providers)
+        }
+        "settings-project-source-control" => projects_settings(
+            SettingsScope::Project(ProjectId::new(1)),
+            SectionId::SourceControl,
+        ),
+        "settings-project-appearance" => projects_settings(
+            SettingsScope::Project(ProjectId::new(1)),
+            SectionId::Appearance,
+        ),
+        "settings-project-terminal" => {
+            let mut model = SettingsModel::fixture_with_projects();
+            model.set_scope(SettingsScope::Project(ProjectId::new(1)));
+            Some(Component::SettingsAt(
+                Box::new(model),
+                SectionId::Terminal,
+                "Environment",
+            ))
+        }
         "settings-appearance" => Some(Component::Settings(
             Box::new(SettingsModel::fixture(LogLevel::Info)),
             "",
             Some(SectionId::Appearance),
         )),
-        "settings"
-        | "settings-modified"
-        | "settings-overridden"
-        | "settings-problems"
-        | "settings-disconnected" => settings_fixture(name)
-            .map(|model| Component::Settings(Box::new(model), "", Some(SectionId::Logging))),
+        "settings" | "settings-modified" | "settings-problems" | "settings-disconnected" => {
+            settings_fixture(name).map(|model| {
+                Component::Settings(Box::new(model), "", Some(SectionId::SourceControl))
+            })
+        }
+        "settings-keymap"
+        | "settings-keymap-recording"
+        | "settings-keymap-refused"
+        | "settings-keymap-conflict"
+        | "settings-keymap-changed"
+        | "settings-keymap-terminal"
+        | "settings-keymap-search" => Some(Component::Keymap(name.to_owned())),
         _ if name.starts_with("settings-providers") => providers_fixture(name)
             .map(|model| Component::Settings(Box::new(model), "", Some(SectionId::Providers))),
         "project-renaming" => Some(Component::Renaming(
@@ -344,7 +597,9 @@ fn component(name: &str) -> Option<Component> {
         "model-picker" | "model-picker-draft" => {
             let mut model = WorkspaceModel::fixture_with_projects();
             model.set_providers(&[claude_with_models()]);
-            model.set_model_setting(Some("opus".into()));
+            let mut settings = oneiric_protocol::settings::Settings::default();
+            settings.providers.claude.model = Some("opus".into());
+            model.set_settings(&settings, &[]);
             if name == "model-picker" {
                 model.select_thread(ThreadId::new(4));
             } else {
@@ -356,8 +611,59 @@ fn component(name: &str) -> Option<Component> {
             Box::new(WorkspaceModel::fixture_with_projects()),
             Target::Thread(ThreadId::new(3)),
         )),
+        "settings-window-layout" => Some(Component::Settings(
+            Box::new(SettingsModel::fixture(LogLevel::Info)),
+            "",
+            Some(SectionId::WindowLayout),
+        )),
+        "settings-auto-fetch" => {
+            let git = oneiric_protocol::settings::GitSettings {
+                auto_fetch: true,
+                ..Default::default()
+            };
+            let model = Box::new(SettingsModel::fixture_with_git(git));
+            let section = SectionId::WindowLayout;
+            Some(Component::SettingsAt(model, section, "Git panel"))
+        }
+        "settings-project-git-panel" => {
+            let mut model = Box::new(SettingsModel::fixture_with_projects());
+            model.set_scope(SettingsScope::Project(ProjectId::new(1)));
+            let section = SectionId::WindowLayout;
+            Some(Component::SettingsAt(model, section, "Git panel"))
+        }
+        "title-bar-chevron"
+        | "title-bar-names-hidden"
+        | "changes-no-diff-stats"
+        | "changes-commit-collapsed" => component("changes-list"),
+        "history-absolute" | "history-iso" => component("history-commits"),
+        "history-tooltip" => WorkspaceModel::fixture_history("history-commits")
+            .map(|model| Component::Pointing(Box::new(model), selector::commit(1))),
+        "title-bar-worktree" | "title-bar-tooltip" => {
+            let model = in_worktree("Rate-limit the exports", "oneiric/rate-limit-exports")?;
+            Some(if name == "title-bar-tooltip" {
+                let branch = selector::TITLE_BAR_BRANCH.to_owned();
+                Component::Pointing(Box::new(model), branch)
+            } else {
+                Component::Workspace(Box::new(model), "")
+            })
+        }
+        "title-bar-long" => in_worktree(
+            "Rate-limit the exports, retry the ones that failed with a backoff, and tell the \
+             client in the response how long it has to wait before it may ask again",
+            "oneiric/rate-limit-the-exports-and-retry-the-ones-that-failed",
+        )
+        .map(|model| Component::Workspace(Box::new(model), "")),
         _ => fixture(name).map(|(model, text)| Component::Workspace(Box::new(model), text)),
     }
+}
+
+/// The settings window with projects that override some of them, on
+/// `section` for `scope`.
+fn projects_settings(scope: SettingsScope, section: SectionId) -> Option<Component> {
+    let mut model = SettingsModel::fixture_with_projects();
+    model.show_providers(vec![claude_with_models()]);
+    model.set_scope(scope);
+    Some(Component::Settings(Box::new(model), "", Some(section)))
 }
 
 /// The window root around a workspace whose elements the driver finds.
@@ -382,16 +688,11 @@ impl Render for Preview {
 fn settings_fixture(component: &str) -> Option<SettingsModel> {
     match component {
         "settings" => Some(SettingsModel::fixture(LogLevel::Info)),
-        "settings-modified" => Some(SettingsModel::fixture(LogLevel::Debug)),
-        "settings-overridden" => Some(SettingsModel::fixture_with(
-            LogLevel::Warn,
-            |status| {
-                status.overridden_by = Some(SettingOverride {
-                    source: "RUST_LOG".into(),
-                    value: "debug".into(),
-                });
+        "settings-modified" => Some(SettingsModel::fixture_with_git(
+            oneiric_protocol::settings::GitSettings {
+                confirm_default_branch_commit: false,
+                ..Default::default()
             },
-            Vec::new(),
         )),
         "settings-problems" => {
             let problem = "`log.level`: unknown variant `loud`, expected one of `error`, \
@@ -635,7 +936,9 @@ fn draft(component: &str) -> Option<(WorkspaceModel, Option<StartList>)> {
     };
     let mut model = WorkspaceModel::fixture_with_projects();
     model.set_providers(&[claude_with_models()]);
-    model.set_model_setting(Some("opus".into()));
+    let mut settings = oneiric_protocol::settings::Settings::default();
+    settings.providers.claude.model = Some("opus".into());
+    model.set_settings(&settings, &[]);
     model.start_draft(Group::Project(ProjectId::new(1)));
     model.set_draft_worktree(component != "draft-checkout");
     if component == "draft-no-git"
@@ -1086,12 +1389,18 @@ fn main() {
     };
     let tall = name.starts_with("pull-request-");
     let replying = name == "pull-request-replying";
+    let tooltip = name.ends_with("-tooltip");
     gpui_platform::application()
         .with_assets(oneiric_ui::assets::Assets)
         .run(move |cx: &mut App| {
             if let Err(err) = oneiric_ui::init(cx) {
                 exit_with(&format!("cannot start the UI: {err}"));
             }
+            let (title_bar, git_panel) = window_layout(&name);
+            set_preferences(title_bar, cx);
+            set_preferences(git_panel, cx);
+            // As the app binds them, so what shows a key does.
+            oneiric_ui::keymap::set(shortcuts(&name), cx);
             // As the app sets them, so the title bar shows its menus.
             cx.set_menus(oneiric_ui::views::app_menus());
             let window_size = match component {
@@ -1104,6 +1413,8 @@ fn main() {
                 | Component::Models(..)
                 | Component::Draft(..)
                 | Component::Pointing(..)
+                | Component::Clicked(..)
+                | Component::Restarting(..)
                 | Component::Suggesting(..)
                 | Component::Terminals(..)
                 | Component::ScrolledUp(..) => size(px(1200.0), px(720.0)),
@@ -1111,8 +1422,11 @@ fn main() {
                 Component::Settings(_, _, Some(SectionId::SourceControl)) => {
                     size(SETTINGS_WINDOW.width, px(1000.0))
                 }
-                Component::Settings(..) => SETTINGS_WINDOW,
-                Component::TerminalSettings(..) => size(px(960.0), px(980.0)),
+                Component::Settings(_, _, Some(SectionId::WindowLayout)) => {
+                    size(SETTINGS_WINDOW.width, px(1060.0))
+                }
+                Component::Settings(..) | Component::Keymap(_) => SETTINGS_WINDOW,
+                Component::SettingsAt(..) => size(px(960.0), px(980.0)),
                 Component::Preview(_) => size(px(1280.0), px(980.0)),
             };
             let bounds = Bounds::centered(None, window_size, cx);
@@ -1133,21 +1447,37 @@ fn main() {
                     let settle = matches!(
                         component,
                         Component::Deleting(..)
+                            | Component::Restarting(..)
                             | Component::Palette(..)
                             | Component::Models(..)
                             | Component::Draft(..)
                             | Component::Suggesting(..)
-                            | Component::TerminalSettings(..)
+                            | Component::SettingsAt(..)
+                            | Component::Keymap(_)
                     );
                     if let Some(path) = out {
-                        if let Component::Pointing(_, selector) = &component {
+                        if let Component::Pointing(_, selector) | Component::Clicked(_, selector) =
+                            &component
+                        {
+                            let clicks = matches!(component, Component::Clicked(..));
                             let selector = selector.clone();
                             let handle = window.window_handle();
                             window
                                 .spawn(cx, async move |cx| {
                                     cx.background_executor().timer(DIALOG_SETTLE).await;
-                                    if let Err(err) = point_at(&selector, handle, cx).await {
+                                    let done = if clicks {
+                                        click(&selector, handle, cx).await
+                                    } else {
+                                        point_at(&selector, handle, cx).await
+                                    };
+                                    if let Err(err) = done {
                                         exit_with(&err);
+                                    }
+                                    if tooltip {
+                                        cx.background_executor().timer(TOOLTIP_DELAY).await;
+                                    }
+                                    if clicks {
+                                        cx.background_executor().timer(DIALOG_SETTLE).await;
                                     }
                                     let _ = cx.update(|window, _| {
                                         schedule_capture(window, path);
@@ -1190,7 +1520,7 @@ fn main() {
                             });
                             cx.new(|cx| Root::new(view, window, cx))
                         }
-                        Component::Pointing(model, _) => {
+                        Component::Pointing(model, _) | Component::Clicked(model, _) => {
                             // Before the first frame, so it records it.
                             oneiric_automation::registry::install();
                             let view = cx.new(|cx| WorkspaceView::new(*model, window, cx));
@@ -1205,11 +1535,11 @@ fn main() {
                             });
                             cx.new(|cx| Root::new(view, window, cx))
                         }
-                        Component::TerminalSettings(model, heading) => {
+                        Component::SettingsAt(model, section, heading) => {
                             let model = cx.new(|_| *model);
                             let view = cx.new(|cx| {
                                 let mut view = SettingsView::new(model, window, cx);
-                                view.open_group(SectionId::Terminal, heading, window, cx);
+                                view.open_group(section, heading, window, cx);
                                 view
                             });
                             cx.new(|cx| Root::new(view, window, cx))
@@ -1227,6 +1557,13 @@ fn main() {
                                 let mut view = WorkspaceView::new(*model, window, cx);
                                 view.start_rename(target, window, cx);
                                 view
+                            });
+                            cx.new(|cx| Root::new(view, window, cx))
+                        }
+                        Component::Restarting(model, threads) => {
+                            let view = cx.new(|cx| WorkspaceView::new(*model, window, cx));
+                            window.defer(cx, move |window, cx| {
+                                confirm_restart(threads, |_| {}, window, cx);
                             });
                             cx.new(|cx| Root::new(view, window, cx))
                         }
@@ -1310,6 +1647,10 @@ fn main() {
                             });
                             cx.new(|cx| Root::new(view, window, cx))
                         }
+                        Component::Keymap(name) => {
+                            let view = cx.new(|cx| keymap_page(&name, window, cx));
+                            cx.new(|cx| Root::new(view, window, cx))
+                        }
                         Component::Preview(preview) => {
                             let view = cx.new(|_| Preview(preview));
                             cx.new(|cx| Root::new(view, window, cx))
@@ -1320,6 +1661,74 @@ fn main() {
             .detach_and_log_err(cx);
             cx.activate(true);
         });
+}
+
+/// The shortcuts in effect in the component `name`: the default ones, but
+/// where changed ones are shown.
+fn shortcuts(name: &str) -> Keymap {
+    if name != "settings-keymap-changed" {
+        return Keymap::default();
+    }
+    let change = |context, keys: &str, id: &str| {
+        Some(Change {
+            context,
+            keys: Keys::parse(keys)?,
+            command: command_at(id),
+        })
+    };
+    let changes = [
+        change(Where::OutsideTerminals, "ctrl-n", "workspace::NewThread"),
+        // No command: the keys do nothing.
+        change(Where::OutsideTerminals, "ctrl-o", ""),
+        change(
+            Where::TerminalPanel,
+            "ctrl-k",
+            "terminal_panel::SplitTerminal",
+        ),
+    ];
+    Keymap::with_changes(&changes.into_iter().flatten().collect::<Vec<_>>())
+}
+
+/// The settings window on its Keymap page, in the state `name` says.
+fn keymap_page(
+    name: &str,
+    window: &mut gpui::Window,
+    cx: &mut Context<SettingsView>,
+) -> SettingsView {
+    let model = cx.new(|_| {
+        let mut model = SettingsModel::fixture(LogLevel::Info);
+        if name == "settings-keymap-changed" {
+            model.show_keymap_problems(vec![
+                "“ctrl-2”: there is no command “workspace::Fly”.".to_owned(),
+            ]);
+        }
+        model
+    });
+    let mut view = SettingsView::new(model, window, cx);
+    view.select(SectionId::Keymap, window, cx);
+    view.toggle_section(SectionId::Keymap, cx);
+    let mut press = |view: &mut SettingsView, keys: Option<&str>| {
+        view.record(commands::COMMAND_PALETTE, Some(0), window, cx);
+        if let Some(keys) = keys.and_then(Keys::parse) {
+            let press = Press {
+                keys,
+                types_text: false,
+                fields_use: false,
+            };
+            view.press(&press, cx);
+        }
+    };
+    match name {
+        "settings-keymap-recording" => press(&mut view, None),
+        "settings-keymap-refused" => press(&mut view, Some("j")),
+        "settings-keymap-conflict" => press(&mut view, Some("ctrl-o")),
+        "settings-keymap-terminal" => {
+            view.open_group(SectionId::Keymap, "In a terminal", window, cx);
+        }
+        "settings-keymap-search" => view.set_query("ctrl+shift", window, cx),
+        _ => {}
+    }
+    view
 }
 
 /// Move the pointer to the element with `selector`.
@@ -1333,8 +1742,22 @@ async fn point_at(
     driver::perform(gesture, window, cx).await
 }
 
+/// Click the element with `selector`.
+async fn click(
+    selector: &str,
+    window: gpui::AnyWindowHandle,
+    cx: &mut gpui::AsyncApp,
+) -> Result<(), String> {
+    let frame = driver::fresh_frame(window, cx).await?;
+    let (_, gesture) = driver::click(&frame, selector)?;
+    driver::perform(gesture, window, cx).await
+}
+
 /// How long a dialog takes to slide in, and then some.
 const DIALOG_SETTLE: std::time::Duration = std::time::Duration::from_millis(600);
+
+/// How long the pointer rests before a tooltip shows, and then some.
+const TOOLTIP_DELAY: std::time::Duration = std::time::Duration::from_millis(1200);
 
 /// Capture two frames from now, so layout and text have settled.
 fn schedule_capture(window: &mut gpui::Window, path: PathBuf) {

@@ -1,4 +1,4 @@
-# 0028: The sidebar lists a project's open pull requests and issues, a page at a time
+# 0032: The sidebar lists a project's open pull requests and issues, a page at a time
 
 Status: accepted (2026-12-23)
 

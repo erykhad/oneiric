@@ -1,5 +1,5 @@
 //! The open pull requests and issues at the sidebar's foot, driven through
-//! GPUI's real input dispatch in a test window (ADR 0028). What a daemon
+//! GPUI's real input dispatch in a test window (ADR 0032). What a daemon
 //! reads for them is covered by `oneiric-server`'s own tests.
 
 // Test helpers may panic on setup failure; clippy only exempts #[test] fns.

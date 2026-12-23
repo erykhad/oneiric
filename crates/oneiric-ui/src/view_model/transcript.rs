@@ -1448,6 +1448,11 @@ pub(crate) fn clock(ms: u64, offset_ms: i64) -> String {
     format!("{:02}:{:02}", minutes / 60, minutes % 60)
 }
 
+/// The months as dates here name them.
+pub(crate) const MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
 /// How a day divider names local day `day`, today being `today`:
 /// "Today", "Yesterday", "Mon 14 Dec" this year, "Mon 14 Dec 2025" in
 /// another.
@@ -1459,9 +1464,6 @@ pub fn day_label(day: i64, today: i64) -> String {
         return "Yesterday".to_owned();
     }
     const WEEKDAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
-    const MONTHS: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
     let (year, month, date) = civil(day);
     let weekday = WEEKDAYS[usize::try_from(day.rem_euclid(7)).unwrap_or(0)];
     let month = MONTHS[usize::try_from(month - 1).unwrap_or(0)];

@@ -7,43 +7,37 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use gpui::{
-    App, AppContext as _, Bounds, Context, Entity, FocusHandle, Focusable as _,
-    InteractiveElement as _, IntoElement, KeyBinding, ParentElement as _, Render, Styled as _,
-    Subscription, Task, TitlebarOptions, Window, WindowBounds, WindowHandle, WindowOptions,
+    App, AppContext as _, Bounds, Context, Entity, Focusable as _, InteractiveElement as _,
+    IntoElement, ParentElement as _, Render, Styled as _, Subscription, Task, TitlebarOptions,
+    Window, WindowBounds, WindowHandle, WindowOptions,
 };
 use gpui_component::Root;
 use oneiric_ui::elements::frame_root;
-use oneiric_ui::terminal::{self, GridSize};
+use oneiric_ui::keymap;
+use oneiric_ui::preferences::set_preferences;
+use oneiric_ui::terminal::GridSize;
 use oneiric_ui::theme;
+use oneiric_ui::view_model::git_panel::GitPanelPreferences;
+use oneiric_ui::view_model::keymap::Keymap;
+use oneiric_ui::view_model::settings::scope::SettingsScope;
 use oneiric_ui::view_model::settings::{SettingsChange, SettingsModel};
 use oneiric_ui::view_model::terminal_preferences::TerminalPreferences;
+use oneiric_ui::view_model::title_bar::TitleBarPreferences;
+use oneiric_ui::view_model::updates::{AskedIn, InstallOutcome};
 use oneiric_ui::view_model::{CommandOutcome, ConnectionStatus, ThemeId, WorkspaceModel};
 use oneiric_ui::views::settings::{
-    self, OpenSettings, SETTINGS_WINDOW, SETTINGS_WINDOW_MIN, SettingsEvent, SettingsView, TITLE,
+    OpenSettings, SETTINGS_WINDOW, SETTINGS_WINDOW_MIN, SettingsEvent, SettingsView, TITLE,
     write_outcome,
 };
+use oneiric_ui::views::updates::confirm_restart;
 use oneiric_ui::views::{self, WorkspaceEvent, WorkspaceView};
 
 use crate::connection::{CommandSender, Connection, Update};
+use crate::keymap_file::{KeymapError, KeymapFile};
 use crate::pasted;
 use crate::preferences::{Preferences, Save, SaveError};
-
-/// The keystroke that opens the settings, as platforms have it.
-pub const OPEN_SETTINGS_KEY: &str = if cfg!(target_os = "macos") {
-    "cmd-,"
-} else {
-    "ctrl-,"
-};
-
-/// Bind the app's keys: [`OPEN_SETTINGS_KEY`] opens the settings, then the
-/// workspace's ([`views::key_bindings`]) and the settings window's own
-/// ([`settings::key_bindings`]).
-pub fn bind_keys(cx: &mut App) {
-    cx.bind_keys([KeyBinding::new(OPEN_SETTINGS_KEY, OpenSettings, None)]);
-    cx.bind_keys(views::key_bindings());
-    cx.bind_keys(settings::key_bindings());
-    cx.bind_keys(terminal::key_bindings());
-}
+use crate::relaunch::Relaunch;
+use crate::unsent::UnsentFile;
 
 /// Set the app's menus ([`views::app_menus`]: the title bar draws them on
 /// Windows, macOS's menu bar shows them) and handle their Exit
@@ -56,13 +50,16 @@ pub fn set_menus(cx: &mut App) {
 /// The open settings window.
 struct SettingsWindow {
     handle: WindowHandle<Root>,
-    _events: Subscription,
+    _events: [Subscription; 2],
 }
 
 /// Owns the workspace, the daemon's settings, the settings window, this
 /// app's preferences and the connection: it forwards what the views ask
 /// for to the connection thread, applies the connection's updates as they
 /// arrive, and applies and keeps the theme the settings window chooses.
+/// Once an update it was told of has gone through, it starts the app again
+/// in the new version ([`Relaunch`]), which puts back what was written and
+/// not sent ([`UnsentFile`]).
 /// Dropping it drops
 /// the subscriptions and cancels the update task, which drops the
 /// connection's ends, so the connection thread stops too.
@@ -75,23 +72,34 @@ pub struct AppView {
     /// The settings window is being opened.
     opening_settings: bool,
     preferences: Preferences,
-    /// The last write of the preferences, which the next one waits for, so
+    /// The user's shortcuts as their file last had them.
+    keymap_file: KeymapFile,
+    /// How often a shortcut was changed here: what is read of the file
+    /// from before the last change is out of date.
+    keymap_changes: u64,
+    /// The last write of the preferences or the shortcuts, which the next one waits for, so
     /// the file ends with the last choice.
     saving: Option<Task<()>>,
     commands: CommandSender,
-    /// Focused when the window opens, so the app's keys work before
-    /// anything is clicked.
-    focus: FocusHandle,
+    relaunch: Relaunch,
+    /// What was written and not sent, over that.
+    unsent: UnsentFile,
+    /// The new version could not be started, and the user was asked to do
+    /// it: what is not sent is kept as this window closes.
+    restart_by_hand: bool,
     _subscriptions: Vec<Subscription>,
     _updates: Task<()>,
 }
 
 impl AppView {
-    /// The app over `connection`, in the theme `preferences` name (applied
-    /// here, before the first frame).
+    /// The app over `connection`, in the theme `preferences` name and with
+    /// the shortcuts of `keymap_file` (applied here, before the first
+    /// frame); what `unsent` holds is put back once the threads are here.
     pub fn new(
         connection: Connection,
         preferences: Preferences,
+        keymap_file: KeymapFile,
+        unsent: UnsentFile,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -100,9 +108,16 @@ impl AppView {
             mut updates,
         } = connection;
         theme::set_theme(preferences.theme(), cx);
-        terminal::set_preferences(preferences.terminal(), cx);
+        set_preferences(preferences.terminal(), cx);
+        set_preferences(preferences.title_bar(), cx);
+        set_preferences(preferences.git_panel(), cx);
         let workspace = cx.new(|cx| WorkspaceView::new(WorkspaceModel::default(), window, cx));
-        let settings = cx.new(|_| SettingsModel::default());
+        keymap::set(keymap_file.keymap().clone(), cx);
+        let settings = cx.new(|_| {
+            let mut settings = SettingsModel::default();
+            settings.show_keymap_problems(keymap_file.problems().to_vec());
+            settings
+        });
         let subscriptions = vec![
             cx.subscribe_in(&workspace, window, Self::on_workspace_event),
             // Whatever selected another thread, the daemon follows it.
@@ -130,9 +145,20 @@ impl AppView {
                     this.commands.watch_open_items(project_id);
                 }
             }),
+            // Which key a shortcut is depends on the keyboard's layout.
+            cx.on_keyboard_layout_change(|cx| keymap::set(keymap::current(cx), cx)),
+            // Back from an editor, perhaps the keymap file's.
+            cx.observe_window_activation(window, |this, window, cx| {
+                if window.is_window_active() {
+                    this.read_keymap_again(cx);
+                }
+            }),
             // Quitting waits for the last save (within GPUI's shutdown
             // timeout), so a theme chosen just before is kept.
-            cx.on_app_quit(|this: &mut Self, _| finish(this.saving.take())),
+            cx.on_app_quit(|this: &mut Self, cx| {
+                this.keep_for_restart_by_hand(cx);
+                finish(this.saving.take())
+            }),
         ];
         let updates = cx.spawn_in(window, async move |this, cx| {
             while let Some(update) = updates.recv().await {
@@ -145,6 +171,7 @@ impl AppView {
         // The settings window works through this view: without it, it
         // would show settings nobody updates and send writes nowhere.
         cx.on_release(|this: &mut Self, cx| {
+            this.keep_for_restart_by_hand(cx);
             if let Some(open) = this.settings_window.take() {
                 let handle = open.handle;
                 cx.defer(move |cx| {
@@ -159,20 +186,31 @@ impl AppView {
             }
         })
         .detach();
-        let focus = cx.focus_handle();
-        window.focus(&focus, cx);
+        // So the app's keys work before anything is clicked: they are bound
+        // where the workspace is.
+        window.focus(&workspace.focus_handle(cx), cx);
         Self {
             workspace,
             settings,
             settings_window: None,
             opening_settings: false,
             preferences,
+            keymap_file,
+            keymap_changes: 0,
             saving: None,
             commands,
-            focus,
+            relaunch: Relaunch::of_this_app(),
+            unsent,
+            restart_by_hand: false,
             _subscriptions: subscriptions,
             _updates: updates,
         }
+    }
+
+    /// Start the app again with `relaunch`, for a test that must not start
+    /// one.
+    pub fn set_relaunch(&mut self, relaunch: Relaunch) {
+        self.relaunch = relaunch;
     }
 
     pub fn workspace(&self) -> &Entity<WorkspaceView> {
@@ -205,6 +243,8 @@ impl AppView {
         // Closed from its title bar: start again.
         self.settings_window = None;
         let model = self.settings.clone();
+        // It opens on the user's own settings, whatever it last showed.
+        model.update(cx, |model, _| model.set_scope(SettingsScope::AllProjects));
         let bounds = Bounds::centered(None, SETTINGS_WINDOW, cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -225,9 +265,18 @@ impl AppView {
         let opening = cx.open_window(options, move |window, cx| {
             let view = cx.new(|cx| SettingsView::new(model, window, cx));
             window.focus(&view.focus_handle(cx), cx);
-            *events_in_window.borrow_mut() = Some(cx.subscribe(&view, move |view, event, cx| {
+            let activated = app.clone();
+            let activation = view.update(cx, |_, cx| {
+                cx.observe_window_activation(window, move |_, window, cx| {
+                    if window.is_window_active() {
+                        let _ = activated.update(cx, |this, cx| this.read_keymap_again(cx));
+                    }
+                })
+            });
+            let asked = cx.subscribe(&view, move |view, event, cx| {
                 let _ = app.update(cx, |this, cx| this.on_settings_event(view, event, cx));
-            }));
+            });
+            *events_in_window.borrow_mut() = Some([asked, activation]);
             cx.new(|cx| Root::new(view, window, cx))
         });
         self.opening_settings = true;
@@ -272,8 +321,101 @@ impl AppView {
     /// Apply `preferences` to every terminal and keep them, as the theme.
     fn choose_terminal(&mut self, preferences: TerminalPreferences, cx: &mut Context<Self>) {
         let save = self.preferences.set_terminal(&preferences);
-        terminal::set_preferences(preferences, cx);
+        set_preferences(preferences, cx);
         self.keep(save, SettingsModel::terminal_saved, cx);
+    }
+
+    /// Apply `preferences` to the title bar and keep them, as the theme.
+    fn choose_title_bar(&mut self, preferences: TitleBarPreferences, cx: &mut Context<Self>) {
+        let save = self.preferences.set_title_bar(&preferences);
+        set_preferences(preferences, cx);
+        self.keep(save, SettingsModel::window_layout_saved, cx);
+    }
+
+    /// Apply `preferences` to the git panel and keep them, as the theme:
+    /// the settings window chose them, or the panel's View Options menu.
+    fn choose_git_panel(&mut self, preferences: GitPanelPreferences, cx: &mut Context<Self>) {
+        let save = self.preferences.set_git_panel(&preferences);
+        set_preferences(preferences, cx);
+        self.keep(save, SettingsModel::window_layout_saved, cx);
+    }
+
+    /// Put `keymap` in effect in every window and keep it, as the theme. A
+    /// file changed by hand meanwhile wins: its shortcuts are used instead.
+    fn choose_keymap(&mut self, keymap: Keymap, cx: &mut Context<Self>) {
+        let save = self.keymap_file.set(&keymap);
+        use_keymap(keymap, cx);
+        self.keymap_changes += 1;
+        let save = match save {
+            Ok(save) => save,
+            Err(err) => return self.keymap_saved(&Err(err), cx),
+        };
+        let (changes, path) = (self.keymap_changes, self.keymap_file.path().to_path_buf());
+        let previous = self.saving.take();
+        self.saving = Some(cx.spawn(async move |this, cx| {
+            if let Some(previous) = previous {
+                previous.await;
+            }
+            let (result, file) = cx
+                .background_spawn(async move {
+                    let result = save.run();
+                    let file = result.is_err().then(|| KeymapFile::read(path));
+                    (result, file)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.keymap_saved(&result, cx);
+                let Some(file) = file.filter(|_| this.keymap_changes == changes) else {
+                    return;
+                };
+                if matches!(result, Err(KeymapError::Changed)) {
+                    this.use_keymap_file(file, cx);
+                } else {
+                    // The shortcuts stay as chosen; the next change is one
+                    // of the file as it is.
+                    this.keymap_file = file;
+                }
+            });
+        }));
+    }
+
+    fn keymap_saved(&mut self, result: &Result<(), KeymapError>, cx: &mut Context<Self>) {
+        if let Err(err) = result {
+            tracing::warn!("a shortcut was not saved: {err}");
+        }
+        let result = result.as_ref().map_err(ToString::to_string).copied();
+        self.settings.update(cx, |model, cx| {
+            model.keymap_saved(result);
+            cx.notify();
+        });
+    }
+
+    /// Use the keymap file if it was changed by hand since it was read.
+    fn read_keymap_again(&mut self, cx: &mut Context<Self>) {
+        let (changes, path) = (self.keymap_changes, self.keymap_file.path().to_path_buf());
+        let previous = self.saving.take();
+        self.saving = Some(cx.spawn(async move |this, cx| {
+            if let Some(previous) = previous {
+                previous.await;
+            }
+            let file = cx
+                .background_spawn(async move { KeymapFile::read(path) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.keymap_changes == changes && !file.is_same(&this.keymap_file) {
+                    this.use_keymap_file(file, cx);
+                }
+            });
+        }));
+    }
+
+    fn use_keymap_file(&mut self, file: KeymapFile, cx: &mut Context<Self>) {
+        use_keymap(file.keymap().clone(), cx);
+        self.settings.update(cx, |model, cx| {
+            model.show_keymap_problems(file.problems().to_vec());
+            cx.notify();
+        });
+        self.keymap_file = file;
     }
 
     /// Write this app's preferences, after any write still running, and
@@ -321,33 +463,123 @@ impl AppView {
         }
     }
 
+    /// Restart to update, as asked for in `asked_in`; with `ask`, the
+    /// daemon first says whether that interrupts anything.
+    fn install_update(&mut self, asked_in: AskedIn, ask: bool) {
+        self.commands.install_update(asked_in, ask);
+    }
+
+    /// What became of a restart to update: said, or asked about, in the
+    /// window it was asked for in.
+    fn install_answered(
+        &mut self,
+        asked_in: AskedIn,
+        outcome: InstallOutcome,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match outcome {
+            // The daemon says so to every window.
+            InstallOutcome::Started => {}
+            // Not known, because the daemon went for it: no failure.
+            InstallOutcome::NotStarted(_) if self.updating(cx) => {}
+            InstallOutcome::NotStarted(reason) => match asked_in {
+                AskedIn::Workspace => self
+                    .workspace
+                    .update(cx, |view, cx| view.update_not_started(&reason, cx)),
+                AskedIn::Settings => self.settings.update(cx, |model, cx| {
+                    model.update_not_started(&reason);
+                    cx.notify();
+                }),
+            },
+            InstallOutcome::WouldInterrupt(threads) => {
+                let app = cx.weak_entity();
+                let confirmed = move |cx: &mut App| {
+                    let _ = app.update(cx, |this, _| this.install_update(asked_in, false));
+                };
+                let settings = self
+                    .settings_window
+                    .as_ref()
+                    .filter(|_| asked_in == AskedIn::Settings);
+                let asked = settings.is_some_and(|open| {
+                    let confirmed = confirmed.clone();
+                    open.handle
+                        .update(cx, |_, window, cx| {
+                            confirm_restart(threads, confirmed, window, cx);
+                        })
+                        .is_ok()
+                });
+                // Asked for here, or in a window closed since.
+                if !asked {
+                    confirm_restart(threads, confirmed, window, cx);
+                }
+            }
+        }
+    }
+
+    fn updating(&self, cx: &App) -> bool {
+        let view = self.workspace.read(cx);
+        view.model().updates().installing().is_some()
+    }
+
+    /// While an update is under way: once it has gone through, start the
+    /// app again in the new version and quit. What is not sent goes along;
+    /// if it cannot be written down, this window stays, which has it.
+    fn follow_update(&mut self, cx: &mut Context<Self>) {
+        if !self.updating(cx) {
+            return;
+        }
+        let keep = || self.unsent.keep(&self.workspace.read(cx).unsent(cx));
+        match self.relaunch.into_current_version(keep) {
+            Ok(true) => cx.quit(),
+            Ok(false) => {}
+            Err(err) => {
+                self.restart_by_hand = true;
+                self.unsent.forget();
+                tracing::error!("the app was not started again: {err}");
+                self.workspace
+                    .update(cx, |view, cx| view.not_restarted(&err.to_string(), cx));
+            }
+        }
+    }
+
+    fn keep_for_restart_by_hand(&self, cx: &App) {
+        if self.restart_by_hand
+            && let Err(err) = self.unsent.keep(&self.workspace.read(cx).unsent(cx))
+        {
+            tracing::error!("what was not sent is lost: {err}");
+        }
+    }
+
     fn apply(&mut self, update: Update, window: &mut Window, cx: &mut Context<Self>) {
+        // Before what it says: a daemon of the new version ends the update.
+        if matches!(
+            update,
+            Update::Connected { .. } | Update::Disconnected(_) | Update::Oneiric(_)
+        ) {
+            self.follow_update(cx);
+        }
         match update {
             Update::Settings {
                 settings,
                 version,
                 status,
                 problems,
+                projects,
             } => {
-                // What a thread following the setting does, for its menus.
-                let auto_resume = settings.providers.claude.auto_resume;
-                let model = settings.providers.claude.model.clone();
-                let mode = settings.providers.claude.permission_mode;
-                let commit_guard = settings.git.confirm_default_branch_commit;
-                self.workspace.update(cx, |view, cx| {
-                    view.set_auto_resume_setting(Some(auto_resume), cx);
-                    view.set_model_setting(model, cx);
-                    view.set_mode_setting(mode, cx);
-                    view.set_commit_guard_setting(commit_guard, cx);
-                });
+                self.workspace
+                    .update(cx, |view, cx| view.set_settings(&settings, &projects, cx));
                 self.settings.update(cx, |model, cx| {
                     model.show(settings, version, status, problems);
+                    model.show_projects(projects);
                     cx.notify();
                 });
             }
             Update::SettingOutcome(id, outcome) => write_outcome(&self.settings, id, outcome, cx),
             Update::Connecting => self.set_status(ConnectionStatus::Connecting, cx),
             Update::Connected { reset, machine } => {
+                let host = machine.host.clone();
+                self.settings.update(cx, |model, _| model.set_machine(host));
                 self.workspace
                     .update(cx, |view, cx| view.connected(reset, machine, cx));
                 self.set_settings_status(ConnectionStatus::Connected, cx);
@@ -355,18 +587,27 @@ impl AppView {
             Update::Disconnected(reason) => {
                 self.set_status(ConnectionStatus::Disconnected(reason), cx);
             }
-            Update::Snapshot { projects, threads } => self.workspace.update(cx, |view, cx| {
-                view.show_snapshot(&projects, &threads, window, cx)
-            }),
-            Update::ProjectUpserted(project) => self
-                .workspace
-                .update(cx, |view, cx| view.upsert_project(&project, cx)),
+            Update::Snapshot { projects, threads } => {
+                self.workspace.update(cx, |view, cx| {
+                    view.show_snapshot(&projects, &threads, window, cx);
+                    self.unsent
+                        .restore(|unsent| view.restore_unsent(unsent, window, cx));
+                });
+                self.list_projects(cx);
+            }
+            Update::ProjectUpserted(project) => {
+                self.workspace
+                    .update(cx, |view, cx| view.upsert_project(&project, cx));
+                self.list_projects(cx);
+            }
             Update::ThreadUpserted(thread) => self
                 .workspace
                 .update(cx, |view, cx| view.upsert_thread(&thread, window, cx)),
-            Update::ProjectRemoved(id) => self
-                .workspace
-                .update(cx, |view, cx| view.remove_project(id, cx)),
+            Update::ProjectRemoved(id) => {
+                self.workspace
+                    .update(cx, |view, cx| view.remove_project(id, cx));
+                self.list_projects(cx);
+            }
             Update::ThreadRemoved(id) => self
                 .workspace
                 .update(cx, |view, cx| view.remove_thread(id, cx)),
@@ -406,6 +647,17 @@ impl AppView {
                     model.show_github(github);
                     cx.notify();
                 });
+            }
+            Update::Oneiric(update) => {
+                self.workspace
+                    .update(cx, |view, cx| view.show_update(&update, cx));
+                self.settings.update(cx, |model, cx| {
+                    model.show_update(update);
+                    cx.notify();
+                });
+            }
+            Update::InstallUpdate(asked_in, outcome) => {
+                self.install_answered(asked_in, outcome, window, cx);
             }
             Update::TranscriptPage {
                 thread_id,
@@ -545,6 +797,15 @@ impl AppView {
         }
     }
 
+    /// The projects changed: the settings window offers those there are now.
+    fn list_projects(&mut self, cx: &mut Context<Self>) {
+        let projects = self.workspace.read(cx).model().projects().to_vec();
+        self.settings.update(cx, |model, cx| {
+            model.set_projects(&projects);
+            cx.notify();
+        });
+    }
+
     fn set_status(&mut self, status: ConnectionStatus, cx: &mut Context<Self>) {
         self.workspace
             .update(cx, |view, cx| view.set_status(status.clone(), cx));
@@ -635,6 +896,10 @@ impl AppView {
                 .detach();
             }
             WorkspaceEvent::Reconnect => self.commands.reconnect(),
+            WorkspaceEvent::ChangeGitPanel(preferences) => {
+                self.choose_git_panel(*preferences, cx);
+            }
+            WorkspaceEvent::InstallUpdate => self.install_update(AskedIn::Workspace, true),
             WorkspaceEvent::ReadTranscript { thread_id, before } => {
                 self.commands.read_transcript(*thread_id, *before);
             }
@@ -675,6 +940,15 @@ impl AppView {
             SettingsEvent::Change(SettingsChange::Terminal(preferences)) => {
                 self.choose_terminal(preferences.clone(), cx);
             }
+            SettingsEvent::Change(SettingsChange::TitleBar(preferences)) => {
+                self.choose_title_bar(*preferences, cx);
+            }
+            SettingsEvent::Change(SettingsChange::GitPanel(preferences)) => {
+                self.choose_git_panel(*preferences, cx);
+            }
+            SettingsEvent::Change(SettingsChange::Keymap(keymap)) => {
+                self.choose_keymap(keymap.clone(), cx);
+            }
             SettingsEvent::Change(SettingsChange::CheckProviders) => {
                 // A stopped connection thread is already reported as
                 // disconnected, which the card says.
@@ -682,8 +956,23 @@ impl AppView {
                     tracing::debug!(reason, "check again not sent");
                 }
             }
+            SettingsEvent::Change(SettingsChange::CheckForUpdates) => {
+                self.commands.check_for_updates();
+            }
+            SettingsEvent::Change(SettingsChange::InstallUpdate) => {
+                self.install_update(AskedIn::Settings, true);
+            }
             SettingsEvent::Close => self.close_settings(cx),
         }
+    }
+}
+
+/// Put `keymap` in effect, also in macOS's menu bar, which shows each
+/// item's keys as they were when it was set.
+fn use_keymap(keymap: Keymap, cx: &mut App) {
+    keymap::set(keymap, cx);
+    if cfg!(target_os = "macos") {
+        cx.set_menus(views::app_menus());
     }
 }
 
@@ -697,7 +986,6 @@ async fn finish(saving: Option<Task<()>>) {
 impl Render for AppView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         frame_root(cx)
-            .track_focus(&self.focus)
             .size_full()
             .on_action(cx.listener(|this, _: &OpenSettings, _, cx| this.open_settings(cx)))
             .child(self.workspace.clone())

@@ -1,5 +1,5 @@
 //! A repository's open pull requests and issues a page at a time, for the
-//! list under a client's threads (ADR 0028).
+//! list under a client's threads (ADR 0032).
 //!
 //! GitHub hands each page out with a cursor to where it ends, so a
 //! repository with thousands of them is never read whole: a read asks for

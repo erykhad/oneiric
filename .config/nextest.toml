@@ -20,5 +20,11 @@ filter = """
 """
 test-group = "process-heavy"
 
+# Those that copy, unpack and start whole releases: the system reads each new
+# program through before it runs.
+[[profile.default.overrides]]
+filter = "package(oneiric-server) & binary(it) & test(/^self_update::/)"
+test-group = "process-heavy"
+
 [profile.ci]
 fail-fast = false

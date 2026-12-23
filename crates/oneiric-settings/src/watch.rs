@@ -81,6 +81,7 @@ pub fn reload(previous: &Loaded, fresh: Loaded) -> Loaded {
         Loaded {
             settings: previous.settings.clone(),
             set_in_file: previous.set_in_file.clone(),
+            projects: previous.projects.clone(),
             problems: fresh
                 .problems
                 .into_iter()
@@ -279,9 +280,13 @@ mod tests {
 
     #[test]
     fn a_file_that_cannot_be_used_keeps_the_last_good_settings() {
-        let good = parse(r#"{ "log": { "level": "debug" } }"#);
+        let good = parse(
+            r#"{ "log": { "level": "debug" },
+                 "projects": { "/p": { "git": { "setupScript": "pnpm i" } } } }"#,
+        );
         let broken = reload(&good, parse(r#"{ "log": "#));
         assert_eq!(broken.settings, debug());
+        assert_eq!(broken.projects, good.projects);
         assert_eq!(broken.set_in_file, ["log.level"]);
         let [problem @ Problem::KeptLastGood(inner)] = &broken.problems[..] else {
             panic!("{:?}", broken.problems);

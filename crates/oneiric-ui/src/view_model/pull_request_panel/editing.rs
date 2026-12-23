@@ -13,12 +13,16 @@ use oneiric_protocol::pull_requests::{
     WireDetailField, WireDetailOptions, WireGithubRepository, WirePullRequestAction,
 };
 
+use serde::{Deserialize, Serialize};
+
 use super::{PullRequestKey, PullRequestPanel, PullRequestRequest, label_tone};
+use crate::view_model::unsent::{UnsentComment, UnsentEdit};
 use crate::view_model::{CommandOutcome, Tone};
 
 /// Where text is being written in the open pull request, besides the
 /// comment box.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum EditTarget {
     Description,
     /// An answer to the review thread with this id.
@@ -184,6 +188,44 @@ impl PullRequestPanel {
         });
         self.acts.editor.on = Some((place, draft.origin));
         Some(draft.text)
+    }
+
+    /// What is written in place and not sent, the field holding `text`.
+    pub fn unsent_edits(&self, text: &str) -> Vec<UnsentEdit> {
+        let editor = &self.acts.editor;
+        let open = editor.on.as_ref().filter(|(_, origin)| text != origin);
+        let open = open.map(|(place, origin)| (place, text, origin));
+        let kept = editor
+            .drafts
+            .iter()
+            .map(|(place, draft)| (place, draft.text.as_str(), &draft.origin));
+        open.into_iter()
+            .chain(kept)
+            .map(|((key, target), text, origin)| UnsentEdit {
+                thread_id: key.0,
+                number: key.1,
+                target: target.clone(),
+                text: text.to_owned(),
+                origin: origin.clone(),
+            })
+            .collect()
+    }
+
+    /// Keep `comments` and `edits` for when their pull requests are opened.
+    pub fn restore_unsent(&mut self, comments: &[UnsentComment], edits: &[UnsentEdit]) {
+        let comments = comments
+            .iter()
+            .map(|comment| ((comment.thread_id, comment.number), comment.text.clone()));
+        self.acts.drafts.extend(comments);
+        let edits = edits.iter().map(|edit| {
+            let place = ((edit.thread_id, edit.number), edit.target.clone());
+            let draft = Draft {
+                text: edit.text.clone(),
+                origin: edit.origin.clone(),
+            };
+            (place, draft)
+        });
+        self.acts.editor.drafts.extend(edits);
     }
 
     /// What is at `target` before anything is written there.

@@ -1,5 +1,5 @@
 //! The open pull requests and issues of the project one connection
-//! follows (`watch_open_items`, ADR 0028), read through the user's `gh`
+//! follows (`watch_open_items`, ADR 0032), read through the user's `gh`
 //! for that connection alone.
 //!
 //! The follower reads the newest [`PAGE`] of each kind in one query, at

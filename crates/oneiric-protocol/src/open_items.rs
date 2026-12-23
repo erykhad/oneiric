@@ -1,4 +1,4 @@
-//! A project's open items (ADR 0028): the open pull requests and issues of
+//! A project's open items (ADR 0032): the open pull requests and issues of
 //! the GitHub repository its `origin` points at, for the list under a
 //! client's threads.
 //!

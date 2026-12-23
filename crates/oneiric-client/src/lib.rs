@@ -101,6 +101,9 @@ pub enum Reply {
         terminal_ids: Vec<TerminalId>,
         running: Vec<TerminalId>,
     },
+    /// An `install_update` that asked did nothing: this many threads are
+    /// working.
+    UpdateWouldInterrupt(u64),
     /// What a pull request's detail can be set to, for a
     /// `read_pull_request_options`.
     PullRequestOptions(oneiric_protocol::pull_requests::WireDetailOptions),
@@ -210,10 +213,11 @@ impl<K> Client<K> {
 
     /// Set one of the daemon's settings, if its settings are still at
     /// `expected_version` (the `version` of the last
-    /// [`ServerMessage::Settings`]). Its reply arrives as
-    /// [`Incoming::Reply`] with `key`, as a command's does.
+    /// [`ServerMessage::Settings`]): for project `project_id` alone, if given. Its
+    /// reply arrives as [`Incoming::Reply`] with `key`, as a command's does.
     pub async fn send_setting(
         &mut self,
+        project_id: Option<oneiric_protocol::ProjectId>,
         setting: &str,
         value: serde_json::Value,
         expected_version: String,
@@ -221,6 +225,7 @@ impl<K> Client<K> {
     ) -> Result<(), ClientError> {
         self.request(key, |request_id| ClientMessage::WriteSetting {
             request_id,
+            project_id,
             key: setting.to_owned(),
             value,
             expected_version,
@@ -229,16 +234,19 @@ impl<K> Client<K> {
     }
 
     /// Remove one of the daemon's settings from its file, so it has its
-    /// default, if its settings are still at `expected_version`. Its reply
-    /// arrives as [`Incoming::Reply`] with `key`.
+    /// default (or project `project_id`, if given, has the user's own again), if its
+    /// settings are still at `expected_version`. Its reply arrives as
+    /// [`Incoming::Reply`] with `key`.
     pub async fn reset_setting(
         &mut self,
+        project_id: Option<oneiric_protocol::ProjectId>,
         setting: &str,
         expected_version: String,
         key: K,
     ) -> Result<(), ClientError> {
         self.request(key, |request_id| ClientMessage::ResetSetting {
             request_id,
+            project_id,
             key: setting.to_owned(),
             expected_version,
         })
@@ -370,6 +378,31 @@ impl<K> Client<K> {
     /// clients get the result as it changes.
     pub async fn check_providers(&mut self) -> Result<(), ClientError> {
         self.send(&ClientMessage::CheckProviders).await
+    }
+
+    /// Ask for the daemon's version and how it stands with a newer one, now
+    /// and whenever that changes ([`ServerMessage::Update`]).
+    pub async fn watch_updates(&mut self) -> Result<(), ClientError> {
+        self.send(&ClientMessage::WatchUpdates).await
+    }
+
+    /// Ask the daemon to check for a newer version of itself now; watching
+    /// clients get the result as it changes.
+    pub async fn check_for_updates(&mut self) -> Result<(), ClientError> {
+        self.send(&ClientMessage::CheckForUpdates).await
+    }
+
+    /// Have the daemon switch to the version that is ready, with `ask`
+    /// only if no thread is working. Its reply arrives as
+    /// [`Incoming::Reply`] with `key`: [`Reply::Accepted`] (the daemon then
+    /// exits and the connection is lost), [`Reply::UpdateWouldInterrupt`],
+    /// or why it did not ([`Reply::Rejected`], [`Reply::Failed`]).
+    pub async fn install_update(&mut self, ask: bool, key: K) -> Result<(), ClientError> {
+        self.request(key, |request_id| ClientMessage::InstallUpdate {
+            request_id,
+            ask,
+        })
+        .await
     }
 
     /// Ask for GitHub as the daemon sees it through the user's `gh`
@@ -795,6 +828,10 @@ impl<K> Client<K> {
                     running: running.clone(),
                 },
             ),
+            ServerMessage::UpdateWouldInterrupt {
+                request_id,
+                threads,
+            } => (request_id, Reply::UpdateWouldInterrupt(threads)),
             ServerMessage::PullRequestOptions {
                 request_id,
                 ref options,

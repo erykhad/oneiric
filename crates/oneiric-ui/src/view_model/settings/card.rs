@@ -1,7 +1,9 @@
 //! The card the settings window shows for a program the daemon checks:
-//! a provider's (Providers), and git's and GitHub's (Source Control). One
+//! a provider's (Providers), and git's and GitHub's (Source Control); and
+//! for Oneiric itself (General). One
 //! shape, so every such card looks the same: a mark, a name, where it
-//! stands in a tone, lines under it, and Check again.
+//! stands in a tone, and Check again (or, for Oneiric, what can be done now);
+//! open, lines under it and the settings that go with it.
 
 use oneiric_protocol::usage::WireProvider;
 
@@ -17,6 +19,14 @@ pub enum CardList {
     Placeholder(&'static str),
 }
 
+impl CardList {
+    /// Whether its cards start open: one alone does, several start folded
+    /// so the list reads at a glance.
+    pub fn starts_open(&self) -> bool {
+        matches!(self, Self::Cards(cards) if cards.len() == 1)
+    }
+}
+
 /// What a card's header starts with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CardMark {
@@ -26,6 +36,8 @@ pub enum CardMark {
     Git,
     /// GitHub, through the user's `gh`.
     Github,
+    /// Oneiric itself, on the General page.
+    Oneiric,
 }
 
 /// A program as a card shows it.
@@ -70,17 +82,40 @@ pub struct CardLine {
 }
 
 impl CardLine {
-    pub(super) fn muted(text: impl Into<String>) -> Self {
+    pub(crate) fn muted(text: impl Into<String>) -> Self {
         Self {
             text: text.into(),
             tone: None,
         }
     }
 
-    pub(super) fn toned(text: impl Into<String>, tone: Tone) -> Self {
+    pub(crate) fn toned(text: impl Into<String>, tone: Tone) -> Self {
         Self {
             text: text.into(),
             tone: Some(tone),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_card_alone_starts_open_and_several_folded() {
+        let card = |id| StatusCard {
+            mark: CardMark::Git,
+            id,
+            name: "Git",
+            headline: String::new(),
+            tone: None,
+            details: Vec::new(),
+            checking: false,
+            check_label: check_label(false),
+            can_check: true,
+        };
+        assert!(CardList::Cards(vec![card("git")]).starts_open());
+        assert!(!CardList::Cards(vec![card("git"), card("jj")]).starts_open());
+        assert!(!CardList::Placeholder("Connecting…").starts_open());
     }
 }

@@ -1,5 +1,5 @@
 //! The open pull requests and issues under the sidebar's threads (ADR
-//! 0028; the design canvas's sidebar): those of the project of what the
+//! 0032; the design canvas's sidebar): those of the project of what the
 //! centre shows, under "Pull requests" and "Issues", each folding.
 //!
 //! The daemon reads them a page at a time through the user's `gh` while

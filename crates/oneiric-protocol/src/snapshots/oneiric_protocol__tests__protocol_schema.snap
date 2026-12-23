@@ -2224,7 +2224,7 @@ expression: json_schema()
         "type": "object"
       },
       {
-        "description": "Set one setting in the daemon's settings file. The reply is\n`accepted`, `conflict` (the file changed since `expected_version`),\n`rejected` (no such setting, a value it cannot take, or a file that\nmust be fixed by hand) or `failed` (the file could not be written).",
+        "description": "Set one setting in the daemon's settings file. The reply is\n`accepted`, `conflict` (the file changed since `expected_version`),\n`rejected` (no such setting or project, a setting no project can\noverride, a value it cannot take, or a file that must be fixed by\nhand) or `failed` (the file could not be written).",
         "properties": {
           "expected_version": {
             "description": "The `version` of the settings the client saw, so a change made\nsince (by hand, or by another client) is never overwritten.",
@@ -2233,6 +2233,17 @@ expression: json_schema()
           "key": {
             "description": "The setting, as a dotted path (`log.level`).",
             "type": "string"
+          },
+          "project_id": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/ProjectId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The project to override it for (ADR 0028), which only some\nsettings allow; left out, it is the user's own setting."
           },
           "request_id": {
             "format": "uint64",
@@ -2264,6 +2275,17 @@ expression: json_schema()
           "key": {
             "description": "The setting, as a dotted path (`log.level`).",
             "type": "string"
+          },
+          "project_id": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/ProjectId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The project whose override to remove, so it follows the user's\nsetting again; left out, it is the user's own setting."
           },
           "request_id": {
             "format": "uint64",
@@ -2578,6 +2600,55 @@ expression: json_schema()
         "type": "object"
       },
       {
+        "description": "Send the daemon's version and how it stands with a newer one now and\nwhenever that changes (`update`). Sending it again sends it again.",
+        "properties": {
+          "type": {
+            "const": "watch_updates",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "Check for a newer version now, and download it if there is one,\nwhatever `updates.auto` says. Watching clients get the result as it\nchanges. Nothing else replies; it does nothing while a check runs,\nwhile one is being installed, or where updates are unavailable.",
+        "properties": {
+          "type": {
+            "const": "check_for_updates",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "Switch to the version that is ready. With `ask`, only if no thread is\nworking (a turn, a background task or a terminal runs), since that\nis interrupted; else the reply is `update_would_interrupt`. It is\n`accepted` once the updater has taken over (or already had): the\ndaemon then exits. `rejected` if no version is ready, `failed` if\nthe updater did not take over; the daemon then runs on.",
+        "properties": {
+          "ask": {
+            "description": "Left out while false.",
+            "type": "boolean"
+          },
+          "request_id": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": {
+            "const": "install_update",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "request_id"
+        ],
+        "type": "object"
+      },
+      {
         "description": "Read the scripts thread `thread_id` can run. The reply is\n`scripts`.",
         "properties": {
           "thread_id": {
@@ -2748,13 +2819,13 @@ expression: json_schema()
           },
           {
             "const": "plan",
-            "description": "Claude reads and plans without changing anything. oneiric cannot\nshow a plan to accept yet, so the thread stays in plan mode.",
+            "description": "Claude reads and plans without changing anything.",
             "title": "Plan",
             "type": "string"
           },
           {
             "const": "auto",
-            "description": "Claude decides which tool calls need your approval. Not every\naccount or model offers it; where it is not offered, the thread\ndoes not start, and says why.",
+            "description": "Claude decides which tool calls need your approval. A thread does\nnot start where the account or model does not offer it.",
             "title": "Auto",
             "type": "string"
           },
@@ -2775,27 +2846,37 @@ expression: json_schema()
       },
       "ClaudeSettings": {
         "properties": {
+          "autoCompact": {
+            "default": true,
+            "description": "Claude summarizes a long conversation before its context is full.\nThis applies instead of Claude's own auto-compact setting.",
+            "title": "Auto-compact",
+            "type": "boolean",
+            "x-oneiric-project": true,
+            "x-oneiric-scope": "user"
+          },
           "autoResume": {
             "default": true,
-            "description": "When your plan's usage limit stops a turn, Claude waits for the\nlimit to reset and goes on by itself. Off, the turn stops at the\nlimit and you send a message to go on. A thread can choose for\nitself.",
+            "description": "When your plan's usage limit stops a turn, Claude goes on by itself\nonce the limit resets. A thread can choose for itself.",
             "title": "Auto-resume after usage limit",
             "type": "boolean",
+            "x-oneiric-project": true,
             "x-oneiric-scope": "user"
           },
           "model": {
             "default": null,
-            "description": "The model new threads start with, by the name claude gives it\n(opus, sonnet). Unset, claude picks its own default (your own Claude\nsettings may choose it). Applies with a thread's next message,\nunless the thread has a model of its own.",
+            "description": "The model threads use unless they have one of their own. Unset,\nclaude picks its own default.",
             "title": "Default model",
             "type": [
               "string",
               "null"
             ],
             "x-oneiric-control": "model",
+            "x-oneiric-project": true,
             "x-oneiric-scope": "user"
           },
           "path": {
             "default": null,
-            "description": "Where oneiricd finds claude: the absolute path of its native\nprogram. Unset, it looks on PATH, then in ~/.local/bin, where\nClaude's installer puts it.",
+            "description": "Where oneiricd finds claude. Unset, it looks on PATH, then in\n~/.local/bin.",
             "title": "Claude path",
             "type": [
               "string",
@@ -2807,8 +2888,9 @@ expression: json_schema()
           "permissionMode": {
             "$ref": "#/$defs/ClaudePermissionMode",
             "default": "default",
-            "description": "Which tool calls need your approval. Applies the next time a\nthread's claude starts (a new thread, or one resumed after it was\nidle), until threads keep a mode of their own.",
+            "description": "Which tool calls need your approval. Applies the next time a\nthread's claude starts.",
             "title": "Default permission mode",
+            "x-oneiric-project": true,
             "x-oneiric-scope": "user"
           }
         },
@@ -2816,11 +2898,45 @@ expression: json_schema()
       },
       "GitSettings": {
         "properties": {
+          "autoFetch": {
+            "default": false,
+            "description": "Fetches in the background while a thread is open, so ahead and\nbehind counts stay true. It never asks for a password.",
+            "title": "Auto fetch",
+            "type": "boolean",
+            "x-oneiric-project": true,
+            "x-oneiric-scope": "user"
+          },
+          "autoFetchInterval": {
+            "default": 60,
+            "description": "How long to wait between two fetches, at least 15 seconds.",
+            "format": "uint32",
+            "minimum": 15,
+            "title": "Fetch every",
+            "type": "integer",
+            "x-oneiric-project": true,
+            "x-oneiric-scope": "user",
+            "x-oneiric-under": {
+              "setting": "git.autoFetch",
+              "values": [
+                true
+              ]
+            },
+            "x-oneiric-unit": "seconds"
+          },
           "confirmDefaultBranchCommit": {
             "default": true,
             "description": "Ask before the git button commits to the default branch in a\nproject's own folder.",
             "title": "Confirm before committing to the default branch",
             "type": "boolean",
+            "x-oneiric-project": true,
+            "x-oneiric-scope": "user"
+          },
+          "fallbackBranchName": {
+            "default": "main",
+            "description": "The default branch of a repository whose origin does not name one.\nWith no branch of this name it is main or master.",
+            "title": "Fallback branch name",
+            "type": "string",
+            "x-oneiric-project": true,
             "x-oneiric-scope": "user"
           },
           "setupScript": {
@@ -2832,6 +2948,7 @@ expression: json_schema()
               "null"
             ],
             "x-oneiric-control": "command",
+            "x-oneiric-project": true,
             "x-oneiric-scope": "user"
           }
         },
@@ -2866,11 +2983,53 @@ expression: json_schema()
         "minimum": 0,
         "type": "integer"
       },
+      "ProjectSettings": {
+        "description": "One project's settings (ADR 0028): the user's, with what the settings\nfile overrides for its folder, already put together.",
+        "properties": {
+          "own_variables": {
+            "description": "The variables of `terminal.env` the project sets itself; the others\nit has are the user's. A write of `terminal.env` for the project\nholds these alone.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "problems": {
+            "description": "What concerns the project's whole entry in the file rather than one\nsetting, for people.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "project_id": {
+            "$ref": "#/$defs/ProjectId"
+          },
+          "settings": {
+            "$ref": "#/$defs/Settings",
+            "description": "What applies in the project's threads."
+          },
+          "status": {
+            "description": "Every setting's status for this project.",
+            "items": {
+              "$ref": "#/$defs/SettingStatus"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "project_id",
+          "settings",
+          "status",
+          "own_variables",
+          "problems"
+        ],
+        "type": "object"
+      },
       "ProvidersSettings": {
         "properties": {
           "claude": {
             "$ref": "#/$defs/ClaudeSettings",
             "default": {
+              "autoCompact": true,
               "autoResume": true,
               "model": null,
               "path": null,
@@ -2900,7 +3059,7 @@ expression: json_schema()
         "type": "object"
       },
       "SettingStatus": {
-        "description": "How one setting stands, beyond its value: what a client shows next to\nit. The daemon sends one for every setting.",
+        "description": "How one setting stands, beyond its value: what a client shows next to\nit. The daemon sends one for every setting, for the user's settings and\nagain for each project.",
         "properties": {
           "key": {
             "description": "The setting, as a dotted path (`log.level`).",
@@ -2925,7 +3084,7 @@ expression: json_schema()
             "type": "array"
           },
           "set_in_file": {
-            "description": "The settings file sets it; otherwise it has its default.",
+            "description": "The settings file sets it; otherwise it has its default. In a\nproject's settings: the file sets it for that project; otherwise it\nis as the user has it.",
             "type": "boolean"
           }
         },
@@ -2942,7 +3101,10 @@ expression: json_schema()
           "git": {
             "$ref": "#/$defs/GitSettings",
             "default": {
+              "autoFetch": false,
+              "autoFetchInterval": 60,
               "confirmDefaultBranchCommit": true,
+              "fallbackBranchName": "main",
               "setupScript": null
             },
             "description": "Git: threads' worktrees and the git button."
@@ -2958,6 +3120,7 @@ expression: json_schema()
             "$ref": "#/$defs/ProvidersSettings",
             "default": {
               "claude": {
+                "autoCompact": true,
                 "autoResume": true,
                 "model": null,
                 "path": null,
@@ -2980,6 +3143,13 @@ expression: json_schema()
               "workingDirectory": "worktree"
             },
             "description": "The terminals oneiricd runs: a thread's own, and its scripts'."
+          },
+          "updates": {
+            "$ref": "#/$defs/UpdateSettings",
+            "default": {
+              "auto": true
+            },
+            "description": "Oneiric's own updates."
           }
         },
         "type": "object"
@@ -3018,12 +3188,13 @@ expression: json_schema()
         "properties": {
           "arguments": {
             "default": [],
-            "description": "What to start it with, separated by spaces: --login for a login\nshell.",
+            "description": "What to start it with, separated by spaces, such as --login.",
             "items": {
               "type": "string"
             },
             "title": "Arguments",
             "type": "array",
+            "x-oneiric-project": true,
             "x-oneiric-scope": "machine",
             "x-oneiric-under": {
               "setting": "terminal.shell",
@@ -3034,9 +3205,10 @@ expression: json_schema()
           },
           "detectVenv": {
             "default": true,
-            "description": "Activates the Python virtual environment in the working directory,\nif there is one: .venv, venv, .env or env.",
+            "description": "Activates a Python virtual environment in the working directory:\n.venv, venv, .env or env.",
             "title": "Detect virtual environment",
             "type": "boolean",
+            "x-oneiric-project": true,
             "x-oneiric-scope": "user"
           },
           "env": {
@@ -3044,22 +3216,24 @@ expression: json_schema()
               "type": "string"
             },
             "default": {},
-            "description": "Added to every terminal, run script and command Claude runs. Values\ncan use $ONEIRIC_WORKTREE, $ONEIRIC_ROOT and $ONEIRIC_PORT, which\noneiricd sets. Applies to what starts after it.",
+            "description": "Added to every terminal, script and command Claude runs. Values can\nuse the variables oneiricd sets itself.",
             "title": "Environment variables",
             "type": "object",
             "x-oneiric-control": "variables",
+            "x-oneiric-project": true,
             "x-oneiric-scope": "machine"
           },
           "loadDotEnv": {
             "default": true,
-            "description": "Sets what the .env file in the project's folder does in each of its\nthreads' terminals and scripts, wherever they run. The file is only\nread.",
+            "description": "Sets what the .env file in the project's folder does in its threads'\nterminals and scripts.",
             "title": "Load .env from the project root",
             "type": "boolean",
+            "x-oneiric-project": true,
             "x-oneiric-scope": "user"
           },
           "maxScrollHistoryLines": {
             "default": 10000,
-            "description": "Lines that scrolled away to keep in each terminal; 0 keeps none. New\nterminals follow it.",
+            "description": "Lines kept in each new terminal; 0 keeps none.",
             "format": "uint32",
             "maximum": 100000,
             "minimum": 0,
@@ -3077,6 +3251,7 @@ expression: json_schema()
               "null"
             ],
             "x-oneiric-control": "program",
+            "x-oneiric-project": true,
             "x-oneiric-scope": "machine",
             "x-oneiric-under": {
               "setting": "terminal.shell",
@@ -3088,7 +3263,7 @@ expression: json_schema()
           },
           "restore": {
             "default": true,
-            "description": "Reopens each thread's terminals with their scrollback. What was\nrunning does not start again, but for a terminal thread's own\ncommand.",
+            "description": "Reopens terminals with their scrollback. What was running does not\nstart again, except a terminal thread's own command.",
             "title": "Restore terminals after a restart",
             "type": "boolean",
             "x-oneiric-scope": "user"
@@ -3099,14 +3274,16 @@ expression: json_schema()
             "description": "The shell new terminals open with.",
             "title": "Shell",
             "x-oneiric-control": "menu",
+            "x-oneiric-project": true,
             "x-oneiric-scope": "machine"
           },
           "workingDirectory": {
             "$ref": "#/$defs/TerminalFolder",
             "default": "worktree",
-            "description": "Where new terminals open. In the thread's worktree, commands never\ntouch another thread's files.",
+            "description": "Where new terminals open.",
             "title": "Working directory",
             "x-oneiric-control": "menu",
+            "x-oneiric-project": true,
             "x-oneiric-scope": "user"
           }
         },
@@ -3140,6 +3317,18 @@ expression: json_schema()
         "format": "uint64",
         "minimum": 0,
         "type": "integer"
+      },
+      "UpdateSettings": {
+        "properties": {
+          "auto": {
+            "default": true,
+            "description": "Checks for a new version every hour and downloads it. It is\ninstalled only when you restart to update.",
+            "title": "Auto update",
+            "type": "boolean",
+            "x-oneiric-scope": "machine"
+          }
+        },
+        "type": "object"
       },
       "WireActivity": {
         "description": "One item of a pull request's timeline. Each carries who and when, if\nGitHub says (`at_ms` in milliseconds since the Unix epoch).",
@@ -5755,6 +5944,54 @@ expression: json_schema()
           }
         ]
       },
+      "WireNoUpdates": {
+        "description": "Why a daemon never updates itself.",
+        "oneOf": [
+          {
+            "description": "It is a development build, not an installed one.",
+            "properties": {
+              "reason": {
+                "const": "development",
+                "type": "string"
+              }
+            },
+            "required": [
+              "reason"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "It was built without the key releases are checked with.",
+            "properties": {
+              "reason": {
+                "const": "no_key",
+                "type": "string"
+              }
+            },
+            "required": [
+              "reason"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Its install already runs `version`: another daemon updated it, and\nthis one is replaced the next time it starts.",
+            "properties": {
+              "reason": {
+                "const": "superseded",
+                "type": "string"
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "reason",
+              "version"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "WireOpenIssue": {
         "description": "An open issue, as a list row shows it.",
         "properties": {
@@ -6734,7 +6971,7 @@ expression: json_schema()
             ]
           },
           "default_branch": {
-            "description": "The repository's default branch (`origin/HEAD`'s, else `main` or\n`master`), if known: committing on it in the project's own folder\nis worth a second thought.",
+            "description": "The repository's default branch (`origin/HEAD`'s, else the first\nthere is of `git.fallbackBranchName`, `main` and `master`), if\nknown: committing on it in the project's own folder is worth a\nsecond thought.",
             "type": [
               "string",
               "null"
@@ -8444,6 +8681,177 @@ expression: json_schema()
         ],
         "type": "object"
       },
+      "WireUpdate": {
+        "description": "The daemon's version, and how it stands with a newer one.",
+        "properties": {
+          "state": {
+            "$ref": "#/$defs/WireUpdateState"
+          },
+          "version": {
+            "description": "The version of the daemon that sends this.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "version",
+          "state"
+        ],
+        "type": "object"
+      },
+      "WireUpdateState": {
+        "description": "How the daemon stands with a newer version.",
+        "oneOf": [
+          {
+            "description": "This daemon never updates itself, and why.",
+            "properties": {
+              "reason": {
+                "$ref": "#/$defs/WireNoUpdates"
+              },
+              "state": {
+                "const": "unavailable",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state",
+              "reason"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "It has not checked since it started.",
+            "properties": {
+              "state": {
+                "const": "unchecked",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "state": {
+                "const": "checking",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "No newer version is offered, as of `checked_at_ms`, in milliseconds\nsince the Unix epoch.",
+            "properties": {
+              "checked_at_ms": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "state": {
+                "const": "up_to_date",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state",
+              "checked_at_ms"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "state": {
+                "const": "downloading",
+                "type": "string"
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "state",
+              "version"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "`version` is downloaded and verified: `install_update` switches to\nit. It stays so while the daemon checks again.",
+            "properties": {
+              "state": {
+                "const": "ready",
+                "type": "string"
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "state",
+              "version"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The updater is taking over: the daemon exits soon, and `version`'s\nserves at the same address, or this one again if that fails.",
+            "properties": {
+              "state": {
+                "const": "installing",
+                "type": "string"
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "state",
+              "version"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The last check, or its download, failed, and why, for people.",
+            "properties": {
+              "reason": {
+                "type": "string"
+              },
+              "state": {
+                "const": "check_failed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state",
+              "reason"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "`version` was tried and did not go through, and why, for people:\nthis version runs on, with nothing lost. It is offered again only\nonce a client asks for a check.",
+            "properties": {
+              "reason": {
+                "type": "string"
+              },
+              "state": {
+                "const": "install_failed",
+                "type": "string"
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "state",
+              "version",
+              "reason"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "WireUpstream": {
         "description": "The branch a branch tracks, and how far apart they are.",
         "properties": {
@@ -9091,6 +9499,13 @@ expression: json_schema()
             },
             "type": "array"
           },
+          "projects": {
+            "description": "Each project's settings, the user's with what the file overrides\nfor it (ADR 0028). Sent again when a project is added or\nremoved.",
+            "items": {
+              "$ref": "#/$defs/ProjectSettings"
+            },
+            "type": "array"
+          },
           "settings": {
             "$ref": "#/$defs/Settings"
           },
@@ -9115,7 +9530,8 @@ expression: json_schema()
           "settings",
           "version",
           "status",
-          "problems"
+          "problems",
+          "projects"
         ],
         "type": "object"
       },
@@ -9150,6 +9566,45 @@ expression: json_schema()
         "required": [
           "type",
           "providers"
+        ],
+        "type": "object"
+      },
+      {
+        "$ref": "#/$defs/WireUpdate",
+        "description": "The daemon's version and how it now stands with a newer one, to a\nclient watching it. Observed, not logged, so it carries no `seq`.",
+        "properties": {
+          "type": {
+            "const": "update",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "The reply to an `install_update` that asked: `threads` threads are\nworking, so nothing was done.",
+        "properties": {
+          "request_id": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "threads": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": {
+            "const": "update_would_interrupt",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "request_id",
+          "threads"
         ],
         "type": "object"
       },

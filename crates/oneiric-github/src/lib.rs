@@ -5,7 +5,7 @@
 //! ([`pull_requests`]); a repository's open issues and pull requests, and
 //! one issue's text, for what a thread starts from ([`open_issues`],
 //! [`open_pulls`], [`issue`]), and a page at a time, by GitHub's cursors,
-//! for the list under a client's threads ([`open_items`], ADR 0028); and,
+//! for the list under a client's threads ([`open_items`], ADR 0032); and,
 //! on demand for the Pull requests panel
 //! (ADR 0023), the pull requests of the branches a thread works on
 //! ([`thread_pull_requests`]) and one pull request in full with the stack

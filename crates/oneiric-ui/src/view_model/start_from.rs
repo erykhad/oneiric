@@ -405,6 +405,11 @@ impl StartPicker {
         self.issue.as_ref()
     }
 
+    /// The base branch picked, unless it is the default.
+    pub fn base(&self) -> Option<&str> {
+        self.base.as_deref()
+    }
+
     /// What `list`'s button says: the issue's number or "Issue"; the base
     /// branch.
     pub fn label(&self, list: StartList) -> String {

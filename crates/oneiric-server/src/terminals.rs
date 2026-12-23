@@ -18,14 +18,14 @@
 //! a thread's in [`Inner::opening`], [`Inner::saving`],
 //! [`Inner::threads`], a terminal's [`Live`], [`Inner::channels`].
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use oneiric_core::{DecideError, TerminalPlace, ThreadId, WorkingFolder};
+use oneiric_core::{DecideError, ProjectRoot, TerminalPlace, ThreadId, WorkingFolder};
 use oneiric_engine::EngineHandle;
 use oneiric_protocol::settings::{TerminalFolder, TerminalSettings, TerminalShell};
 use oneiric_protocol::terminal::{
@@ -416,8 +416,16 @@ impl Terminals {
         self.tell(thread_id, What::List);
     }
 
+    /// The user's settings, for what no project overrides.
     fn settings(&self) -> TerminalSettings {
         self.inner.settings.borrow().settings.terminal.clone()
+    }
+
+    /// The settings of a thread at `place`, as its project has them.
+    fn settings_at(&self, place: &TerminalPlace) -> TerminalSettings {
+        let project = place.project.as_ref().map(ProjectRoot::as_str);
+        let loaded = self.inner.settings.borrow();
+        loaded.settings_for(project).terminal.clone()
     }
 
     /// Open `thread_id`'s terminals: those kept from before a restart (or
@@ -505,7 +513,9 @@ impl Terminals {
             Ok(start) => start,
             Err(why) => {
                 tracing::warn!(%thread_id, ?why, "a terminal's shell cannot start");
-                let program = named_shell(&self.settings()).unwrap_or_default().into();
+                let program = named_shell(&self.settings_at(place))
+                    .unwrap_or_default()
+                    .into();
                 let terminal = Terminal::ended(names, purpose, program, screen);
                 lock(&terminal.about.live).say(why.why());
                 return terminal;
@@ -823,6 +833,22 @@ impl Terminals {
         }
     }
 
+    /// The threads with a terminal that runs something at this moment.
+    /// Blocks.
+    pub(crate) fn working_threads(&self) -> BTreeSet<ThreadId> {
+        let open: Vec<(ThreadId, u64)> = lock(&self.inner.threads)
+            .iter()
+            .flat_map(|(thread_id, terminals)| {
+                let ids = terminals.iter().map(|terminal| terminal.about.id);
+                ids.map(|id| (*thread_id, id))
+            })
+            .collect();
+        open.into_iter()
+            .filter(|(_, id)| self.runs_something(*id))
+            .map(|(thread_id, _)| thread_id)
+            .collect()
+    }
+
     /// Whether terminal `id` runs something at this moment.
     fn runs_something(&self, id: u64) -> bool {
         let Some((thread_id, about, pty)) = self.find(id) else {
@@ -974,7 +1000,7 @@ impl Terminals {
                 purpose.folder.display()
             )));
         }
-        let settings = self.settings();
+        let settings = self.settings_at(place);
         let agents = purpose.agents_shell.then(agents_shell).flatten();
         // The arguments are for the user's own.
         let arguments = match settings.shell {
@@ -1190,7 +1216,7 @@ impl Terminals {
 
     /// Where the settings have a shell in `place` start.
     fn start_folder(&self, place: &TerminalPlace) -> PathBuf {
-        match (self.settings().working_directory, &place.project) {
+        match (self.settings_at(place).working_directory, &place.project) {
             (TerminalFolder::Project, Some(root)) => PathBuf::from(root.as_str()),
             (TerminalFolder::Home, _) => home(),
             _ => folder_of(&place.folder),
@@ -1198,7 +1224,7 @@ impl Terminals {
     }
 
     /// The variables of every program that runs in `thread_id`: the user's
-    /// (from the settings) and oneiric's own. None if the thread is gone.
+    /// (from the settings, as its project has them) and oneiric's own. None if the thread is gone.
     pub(crate) async fn variables(&self, thread_id: ThreadId) -> Vec<(String, String)> {
         let engine = lock(&self.inner.engine).clone();
         let Some(engine) = engine else {
@@ -1209,7 +1235,7 @@ impl Terminals {
         };
         let mut env = environment(&EnvSources {
             own: self.own_variables(thread_id, &place),
-            user: self.settings().env,
+            user: self.settings_at(&place).env,
             ..EnvSources::default()
         });
         // An agent runs its commands on no terminal.

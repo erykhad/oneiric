@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use gpui::{
     AnyElement, AppContext as _, Context, Entity, Focusable as _, InteractiveElement as _,
-    IntoElement, KeyBinding, ParentElement as _, Pixels, Role, ScrollHandle, SharedString,
+    IntoElement, ParentElement as _, Pixels, Role, ScrollHandle, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Window, actions, div,
     prelude::FluentBuilder as _, px,
 };
@@ -74,7 +74,7 @@ const EMPTY: &str = "No terminal in this thread yet";
 const CLOSE_LABEL: &str = "Close";
 const CANCEL_LABEL: &str = "Cancel";
 /// The key context of the panel.
-const PANEL_CONTEXT: &str = "TerminalPanel";
+pub(crate) const PANEL_CONTEXT: &str = "TerminalPanel";
 
 const SPLIT_ICON: &str = "icons/columns-2.svg";
 
@@ -86,31 +86,6 @@ const LEAST: Pixels = px(120.);
 const MOST: Pixels = px(3000.);
 const DIALOG_WIDTH: Pixels = px(400.);
 const MENU_WIDTH: Pixels = px(300.);
-
-/// The panel's keys. The workspace's own step aside in a terminal
-/// ([`terminal::KEY_CONTEXT`]); these are the ones that do not.
-pub(super) fn key_bindings() -> Vec<KeyBinding> {
-    let panel = Some(PANEL_CONTEXT);
-    let mut bindings = vec![
-        KeyBinding::new("ctrl-`", ToggleTerminal, Some(super::KEY_CONTEXT)),
-        KeyBinding::new("ctrl-shift-`", NewTerminal, Some(super::KEY_CONTEXT)),
-        KeyBinding::new("ctrl-pagedown", NextTerminalTab, panel),
-        KeyBinding::new("ctrl-pageup", PreviousTerminalTab, panel),
-    ];
-    if cfg!(target_os = "macos") {
-        bindings.extend([
-            KeyBinding::new("cmd-d", SplitTerminal, panel),
-            KeyBinding::new("cmd-w", CloseTerminal, panel),
-            KeyBinding::new("cmd-t", NewTerminal, panel),
-        ]);
-    } else {
-        bindings.extend([
-            KeyBinding::new("ctrl-shift-5", SplitTerminal, panel),
-            KeyBinding::new("ctrl-shift-w", CloseTerminal, panel),
-        ]);
-    }
-    bindings
-}
 
 /// A terminal's view, and what listens to it.
 struct Shown {

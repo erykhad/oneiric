@@ -3,7 +3,8 @@
 //!
 //! Making it: a new branch from the current commit, or from `origin`'s
 //! default branch after fetching `origin` (the last fetched one if the
-//! fetch fails, offline say; the current commit with no `origin`); an
+//! fetch fails, offline say; the fallback the settings give if `origin`
+//! cannot say which it is; the current commit with no `origin`); an
 //! existing branch, fetched from `origin` first when it has one; or a pull
 //! request's head, fetched from `origin` and checked out tracking it. For
 //! an issue whose text was asked for, the issue is read through the
@@ -66,13 +67,14 @@ pub(crate) async fn issue_text(repo: &Path, issue: &IssueRef, gh: &dyn Gh) -> St
 }
 
 /// Check out `start` in a new worktree of `repo` at `path` on `branch`; git
-/// blocks until it exits.
+/// blocks until it exits. `fallback` is [`Git::default_branch`]'s.
 pub(crate) fn check_out(
     git: &Git,
     repo: &Path,
     path: &Path,
     branch: &str,
     start: &StartFrom,
+    fallback: &str,
 ) -> Result<(), oneiric_git::GitError> {
     match start {
         // The thread's own branch, named by its number: one there already
@@ -102,7 +104,7 @@ pub(crate) fn check_out(
                 | StartFrom::Issue {
                     base: Some(name), ..
                 } => base_start(git, repo, name.trim())?,
-                _ => default_start(git, repo)?,
+                _ => default_start(git, repo, fallback)?,
             };
             git.add_worktree(
                 repo,
@@ -130,8 +132,10 @@ pub(crate) fn check_out(
 
 /// Where a new branch starts: `origin`'s default branch after a fetch, as
 /// last fetched if the fetch fails, or the current commit with no
-/// `origin`, or one nothing was pushed to yet.
-fn default_start(git: &Git, repo: &Path) -> Result<String, oneiric_git::GitError> {
+/// `origin`, or one nothing was pushed to yet. If `origin/HEAD` names none
+/// `origin` is asked, which makes it name one from then on; if it cannot
+/// say, it is the default branch every other place has.
+fn default_start(git: &Git, repo: &Path, fallback: &str) -> Result<String, oneiric_git::GitError> {
     if !git.has_origin(repo)? {
         return Ok("HEAD".to_owned());
     }
@@ -142,20 +146,26 @@ fn default_start(git: &Git, repo: &Path) -> Result<String, oneiric_git::GitError
     if !git.origin_has_branches(repo)? {
         return Ok("HEAD".to_owned());
     }
-    git.find_origin_default(repo).map_err(|err| {
+    git.find_origin_default(repo).or_else(|err| {
         tracing::warn!(repo = %repo.display(), %err, "origin's default branch is not known");
-        oneiric_git::GitError::Failed(format!(
-            "{ORIGIN}'s default branch is not known; pick a base branch. {err}"
-        ))
+        git.default_start(repo, fallback).ok_or_else(|| {
+            oneiric_git::GitError::Failed(format!(
+                "{ORIGIN}'s default branch is not known; pick a base branch. {err}"
+            ))
+        })
     })
 }
 
 /// Where [`default_start`] will start, in the words a client shows, as far
 /// as is known without asking `origin`: its default branch, or what is
 /// checked out with no `origin`.
-fn default_base(git: &Git, repo: &Path) -> Option<String> {
+fn default_base(git: &Git, repo: &Path, fallback: &str) -> Option<String> {
     match git.has_origin(repo) {
-        Ok(true) => git.origin_default(repo).ok().flatten(),
+        Ok(true) => {
+            let start = git.default_start(repo, fallback)?;
+            let name = start.strip_prefix("refs/heads/").unwrap_or(&start);
+            Some(name.to_owned())
+        }
         Ok(false) => git.current(repo),
         Err(_) => None,
     }
@@ -226,11 +236,13 @@ pub(crate) enum NoPoints {
 /// What project folder `root` (`None`: there is no such project) can
 /// start from, of `kind`, matching `query`; with where a new branch
 /// starts, if known without asking `origin`. Without a repository (or
-/// git) there is nothing to start from.
+/// git) there is nothing to start from. `fallback` is
+/// [`Git::default_branch`]'s.
 pub(crate) async fn find(
     root: Option<ProjectRoot>,
     kind: WireStartKind,
     query: String,
+    fallback: String,
     gh: Arc<dyn Gh>,
 ) -> Result<Points, NoPoints> {
     let root = root.ok_or_else(|| NoPoints::Rejected("There is no such project.".into()))?;
@@ -250,7 +262,7 @@ pub(crate) async fn find(
     }
     let base = {
         let (git, repo) = (git.clone(), repo.clone());
-        tokio::task::spawn_blocking(move || default_base(&git, &repo))
+        tokio::task::spawn_blocking(move || default_base(&git, &repo, &fallback))
             .await
             .ok()
             .flatten()
@@ -356,8 +368,9 @@ mod tests {
     #[tokio::test]
     async fn no_project_is_refused_before_git_or_gh() {
         let gh: Arc<dyn Gh> = Arc::new(Unreached);
+        let fallback = "main".to_owned();
         assert_eq!(
-            find(None, WireStartKind::Issue, String::new(), gh).await,
+            find(None, WireStartKind::Issue, String::new(), fallback, gh).await,
             Err(NoPoints::Rejected("There is no such project.".into()))
         );
     }

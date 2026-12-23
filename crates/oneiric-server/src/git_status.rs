@@ -7,13 +7,15 @@
 //! only. The connection asks for it when it starts following a thread,
 //! when the thread's row changes while no turn runs (a turn ended, its
 //! worktree became ready), when its worktree becomes ready mid-turn, and
-//! when the client sends `refresh_git_status`; never on a timer. The
+//! when the client sends `refresh_git_status`, when a background fetch
+//! changed something ([`crate::auto_fetch`]) and when the settings give
+//! the default branch another fallback; never on a timer. The
 //! commits its `HEAD` reaches, local apart from remote, come with it
 //! (ADR 0019).
 
 use std::path::PathBuf;
 
-use oneiric_core::{ThreadId, WorkingFolder};
+use oneiric_core::{ProjectRoot, ThreadId, WorkingFolder};
 use oneiric_engine::{EngineError, EngineHandle};
 use oneiric_git::{
     Author, BranchCommit, BranchCommits, ChangeKind, Git, GitError, RepoStatus, Staging, Status,
@@ -23,6 +25,8 @@ use oneiric_protocol::git::{
     WireCommit, WireCommitAuthor, WireGitStatus, WireHistoryCommit, WireRepoStatus,
     WireSourceChanges, WireStaging, WireUpstream,
 };
+use oneiric_settings::Loaded;
+use tokio::sync::watch;
 
 /// A status read for a thread.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,25 +35,80 @@ pub(crate) struct Read {
     /// The folder it was read from.
     pub folder: WorkingFolder,
     pub status: WireGitStatus,
+    pub fallback: Fallback,
 }
 
-/// Read `thread_id`'s git status; `None` if the thread does not exist.
+impl Read {
+    /// The folder of a repository with somewhere to fetch from, if it is
+    /// one.
+    pub(crate) fn fetchable(&self) -> Option<PathBuf> {
+        match &self.status {
+            WireGitStatus::Repository(repo) if repo.has_remote => dir_of(&self.folder),
+            _ => None,
+        }
+    }
+}
+
+/// The fallback for a default branch (`git.fallbackBranchName`) in the
+/// threads of a project.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Fallback {
+    /// `None` for a thread in no project.
+    pub project: Option<ProjectRoot>,
+    pub branch: String,
+}
+
+impl Fallback {
+    /// The one `settings` have for the project of `thread_id`.
+    async fn of(
+        engine: &EngineHandle,
+        settings: &watch::Receiver<Loaded>,
+        thread_id: ThreadId,
+    ) -> Result<Self, EngineError> {
+        let project = engine.project_root_of(thread_id).await?;
+        let branch = fallback_branch(&settings.borrow(), project.as_ref());
+        Ok(Self { project, branch })
+    }
+
+    /// Whether `settings` have another one by now.
+    pub(crate) fn is_stale(&self, settings: &Loaded) -> bool {
+        fallback_branch(settings, self.project.as_ref()) != self.branch
+    }
+}
+
+/// The fallback for a default branch in the project at `root`.
+pub(crate) fn fallback_branch(settings: &Loaded, root: Option<&ProjectRoot>) -> String {
+    let settings = settings.settings_for(root.map(ProjectRoot::as_str));
+    settings.git.fallback_branch_name.clone()
+}
+
+/// The folder git runs in for a thread that works in `folder`; `None` for a
+/// thread in no project.
+pub(crate) fn dir_of(folder: &WorkingFolder) -> Option<PathBuf> {
+    match folder {
+        WorkingFolder::Home => None,
+        WorkingFolder::Project(root) => Some(PathBuf::from(root.as_str())),
+        WorkingFolder::Worktree(path) => Some(PathBuf::from(path)),
+    }
+}
+
+/// Read `thread_id`'s git status, as `settings` have it for its project;
+/// `None` if the thread does not exist.
 pub(crate) async fn read(
     engine: &EngineHandle,
+    settings: &watch::Receiver<Loaded>,
     thread_id: ThreadId,
 ) -> Result<Option<Read>, EngineError> {
     let Some(folder) = engine.working_folder(thread_id).await? else {
         return Ok(None);
     };
-    let dir = match &folder {
-        WorkingFolder::Home => None,
-        WorkingFolder::Project(root) => Some(PathBuf::from(root.as_str())),
-        WorkingFolder::Worktree(path) => Some(PathBuf::from(path)),
-    };
-    let status = match dir {
+    let fallback = Fallback::of(engine, settings, thread_id).await?;
+    let status = match dir_of(&folder) {
         None => WireGitStatus::NoProject,
         Some(dir) => {
-            let read = tokio::task::spawn_blocking(move || Git::find()?.status(&dir)).await;
+            let branch = fallback.branch.clone();
+            let read =
+                tokio::task::spawn_blocking(move || Git::find()?.status(&dir, &branch)).await;
             match read {
                 Ok(read) => status(read),
                 Err(panicked) => WireGitStatus::Unavailable {
@@ -62,6 +121,7 @@ pub(crate) async fn read(
         thread_id,
         folder,
         status,
+        fallback,
     }))
 }
 
@@ -259,13 +319,18 @@ pub(crate) async fn changes(
 /// `read_change_sources`: nothing to offer when git cannot say.
 pub(crate) async fn sources(
     engine: &EngineHandle,
+    settings: &watch::Receiver<Loaded>,
     thread_id: ThreadId,
 ) -> oneiric_protocol::ServerMessage {
     let read = async {
         let dir = repo_dir(engine, thread_id).await?;
+        let fallback = Fallback::of(engine, settings, thread_id).await;
+        let fallback = fallback.map_err(|err| err.to_string())?.branch;
         tokio::task::spawn_blocking(move || {
             let git = Git::find().map_err(|err| err.to_string())?;
-            let sources = git.sources(&dir).map_err(|err| err.to_string())?;
+            let sources = git
+                .sources(&dir, &fallback)
+                .map_err(|err| err.to_string())?;
             let turns = git
                 .snapshotted_turns(&dir, thread_id.get())
                 .unwrap_or_default();

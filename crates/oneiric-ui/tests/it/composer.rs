@@ -17,6 +17,7 @@ use oneiric_protocol::composer::{
     WireUserMessage,
 };
 use oneiric_protocol::providers::{WireModel, WireProgram, WireProviderStatus, WireSignIn};
+use oneiric_protocol::settings::Settings;
 use oneiric_protocol::start::{WireStartFrom, WireStartKind, WireStartPoint};
 use oneiric_protocol::usage::WireProvider;
 use oneiric_protocol::{ProjectId, ThreadId, WireCommand, WireThread};
@@ -738,11 +739,7 @@ fn the_model_picker_searches_and_sets_the_effort(cx: &mut TestAppContext) {
     );
     assert!(cx.debug_bounds(claude).is_none(), "it closed");
 
-    cx.update(|_, cx| {
-        view.update(cx, |view, cx| {
-            view.set_model_setting(Some("opus".into()), cx)
-        })
-    });
+    cx.update(|_, cx| view.update(cx, |view, cx| view.set_settings(&opus_setting(), &[], cx)));
     cx.run_until_parked();
     click(cx, selector::MODEL_PICKER);
     click(cx, high);
@@ -760,17 +757,20 @@ fn the_model_picker_searches_and_sets_the_effort(cx: &mut TestAppContext) {
     assert!(cx.debug_bounds(claude).is_none());
 }
 
+/// The user's settings, with Opus as the model.
+fn opus_setting() -> Settings {
+    let mut settings = Settings::default();
+    settings.providers.claude.model = Some("opus".into());
+    settings
+}
+
 /// The picker opens on the model in effect, so Enter alone keeps it.
 #[gpui::test]
 fn the_model_picker_opens_on_the_model_in_effect(cx: &mut TestAppContext) {
     let (view, recorder, cx) = open(cx, WorkspaceModel::fixture(1));
     give_models(&view, cx);
     click(cx, "thread-row-1");
-    cx.update(|_, cx| {
-        view.update(cx, |view, cx| {
-            view.set_model_setting(Some("opus".into()), cx)
-        })
-    });
+    cx.update(|_, cx| view.update(cx, |view, cx| view.set_settings(&opus_setting(), &[], cx)));
     cx.run_until_parked();
     click(cx, selector::MODEL_PICKER);
     cx.simulate_keystrokes("enter");

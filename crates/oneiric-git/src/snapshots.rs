@@ -348,7 +348,8 @@ impl Git {
     /// The branches (the default first, then local ones, then remote
     /// ones) and the checked-out branch's commits: those not on the
     /// default branch, or, on it, the latest, at most [`MAX_COMMITS`].
-    pub fn sources(&self, dir: &Path) -> Result<Sources, GitError> {
+    /// `fallback` is [`Git::default_branch`]'s.
+    pub fn sources(&self, dir: &Path, fallback: &str) -> Result<Sources, GitError> {
         let out = self.run(
             dir,
             [
@@ -371,7 +372,7 @@ impl Git {
             .map(str::to_owned)
             .collect();
         // The default branch, here or only on the remote.
-        let default = self.default_branch(dir).and_then(|default| {
+        let default = self.default_branch(dir, fallback).and_then(|default| {
             [default.clone(), format!("origin/{default}")]
                 .into_iter()
                 .find(|name| branches.contains(name))
@@ -1013,7 +1014,7 @@ mod tests {
             .unwrap();
         // A file named like a revision does not confuse the log.
         fs::write(root.join("HEAD"), "not a revision\n").unwrap();
-        let sources = git.sources(root).unwrap();
+        let sources = git.sources(root, "main").unwrap();
         assert_eq!(
             sources.branches,
             ["main", "aardvark"],
@@ -1051,9 +1052,16 @@ mod tests {
         fs::write(work.join("a.txt"), "changed\n").unwrap();
         git.run(&work, ["commit", "-q", "-am", "on the branch"])
             .unwrap();
-        let sources = git.sources(&work).unwrap();
+        let sources = git.sources(&work, "main").unwrap();
         assert_eq!(sources.branches, ["origin/main"]);
         assert_eq!(sources.commits.len(), 1);
+        // The user's fallback, where `origin` names none.
+        git.run(&work, ["remote", "set-head", "origin", "--delete"])
+            .unwrap();
+        git.run(&work, ["branch", "develop"]).unwrap();
+        let sources = git.sources(&work, "develop").unwrap();
+        assert_eq!(sources.branches, ["develop", "origin/main"]);
+        assert!(sources.commits.is_empty(), "none that develop has not");
     }
 
     /// A worktree's snapshot uses its own index, and its refs land in the

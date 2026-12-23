@@ -7,7 +7,8 @@
 //! but none of the updater's network, archive or signature code. They live
 //! here so `oneiric-server` does not depend on `oneiric-update`. The
 //! desktop app takes its own directory from here too, by the daemon's rule
-//! ([`default_local_config_dir`]).
+//! ([`default_local_config_dir`]). How the daemon runs the updater, and what
+//! the updater answers, is in [`updater`].
 
 pub mod custody;
 pub mod fs;
@@ -15,6 +16,7 @@ pub mod launch;
 pub mod lock;
 pub mod run;
 pub mod trial;
+pub mod updater;
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -35,6 +37,44 @@ pub fn install_root_of(exe: &Path) -> Option<PathBuf> {
     let root = versions.parent()?;
     (versions.file_name()? == "versions" && root.join(POINTER_FILE).is_file())
         .then(|| root.to_owned())
+}
+
+/// Where a program is installed: its install root, and the version whose
+/// directory it runs from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Installed {
+    pub root: PathBuf,
+    pub version: String,
+}
+
+impl Installed {
+    /// The install `exe` belongs to, if it runs from a version directory
+    /// (`<root>\versions\<version>\`) of one.
+    pub fn of(exe: &Path) -> Option<Self> {
+        let root = install_root_of(exe)?;
+        let dir = exe.parent()?;
+        let version = dir.file_name()?.to_str()?.to_owned();
+        (updater::version_dir(&root, &version) == dir).then_some(Self { root, version })
+    }
+
+    /// The one the running program belongs to; `None` for a development
+    /// build.
+    pub fn running() -> Option<Self> {
+        Self::of(&std::env::current_exe().ok()?)
+    }
+
+    /// The version the install's pointer names now: another one than
+    /// [`Self::version`] once an update has gone through. A moment's
+    /// reading; what switches it is the updater, under its lock.
+    pub fn current_version(&self) -> Option<String> {
+        #[derive(serde::Deserialize)]
+        struct Pointer {
+            current: String,
+        }
+        let bytes = std::fs::read(self.root.join(POINTER_FILE)).ok()?;
+        let pointer: Pointer = serde_json::from_slice(&bytes).ok()?;
+        Some(pointer.current)
+    }
 }
 
 /// Where an installed build keeps the daemon's state: a per-user data
@@ -171,6 +211,25 @@ mod tests {
             install_root_of(&root.join("oneiric-launcher.exe")),
             Some(root)
         );
+    }
+
+    #[test]
+    fn an_installed_program_knows_its_version_and_the_current_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("oneiric");
+        let version = root.join("versions").join("0.1.0");
+        std::fs::create_dir_all(&version).unwrap();
+        std::fs::write(
+            root.join(POINTER_FILE),
+            br#"{"current":"0.2.0","previous":"0.1.0"}"#,
+        )
+        .unwrap();
+        let installed = Installed::of(&version.join("oneiric.exe")).unwrap();
+        assert_eq!((&installed.root, &*installed.version), (&root, "0.1.0"));
+        assert_eq!(installed.current_version().as_deref(), Some("0.2.0"));
+        // The launcher belongs to the root, not to a version.
+        assert_eq!(Installed::of(&root.join("oneiric-launcher.exe")), None);
+        assert_eq!(Installed::running(), None);
     }
 
     #[test]

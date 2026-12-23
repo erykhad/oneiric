@@ -1,4 +1,4 @@
-//! A project's open pull requests and issues end to end (ADR 0028): a real
+//! A project's open pull requests and issues end to end (ADR 0032): a real
 //! daemon in-process, a client following a project over the protocol, the
 //! user's real `git` reading repositories in temporary folders, and a fake
 //! `gh` that hands them out a page at a time by cursor, as GitHub does.
