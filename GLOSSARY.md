@@ -135,6 +135,9 @@
   current commit, the latest of the default branch or another base branch
   (fetched from `origin`), an existing branch, an open pull request's
   head, or an issue.
+- **Default branch**: what `origin/HEAD` names in a repository, else the
+  first there is of the fallback (`git.fallbackBranchName`), `main` and
+  `master` (ADR 0031).
 - **Base branch**: the branch a worktree's new branch starts from; the
   thread never works on it.
 - **Seed (thread's)**: what goes before the first message the user sends
@@ -156,6 +159,9 @@
   differs from the last commit (modified, added, deleted, renamed,
   untracked, conflicted) with its line counts. Observed by the daemon and
   sent to the client following the thread, never logged (ADR 0015).
+- **Auto fetch** (`git.autoFetch`): the daemon fetching, by itself and
+  asking nobody anything, the remotes the git status of a thread depends
+  on while a client watches it (ADR 0031). Not a git action.
 - **Thread's commits**: the commits a thread's `HEAD` reaches, newest
   first, in two groups: **local** ones no remote-tracking branch has
   (never pushed) and **remote** ones a remote has. Each says who made
