@@ -56,3 +56,4 @@ oneiric-core.workspace = true
 oneiric-update = { workspace = true, features = ["test-support"] }
 semver.workspace = true
 tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }

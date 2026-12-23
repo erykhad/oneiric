@@ -15,7 +15,9 @@ use oneiric_engine::EffectContext;
 use oneiric_git::{Git, GitError};
 use oneiric_provider_claude::CommitDrafter;
 
+use crate::Repositories;
 use crate::commit::{self, NoDraft};
+use crate::git_status::dir_of;
 
 /// What one git action needs.
 pub(crate) struct GitRequest {
@@ -26,14 +28,20 @@ pub(crate) struct GitRequest {
     pub(crate) new_branch: Option<String>,
 }
 
-/// Run `request`, reporting each step done through `ctx`, and return the
+/// Run `request`, keeping background fetches out of its repository among
+/// `repositories`, reporting each step done through `ctx`, and return the
 /// command that ends it.
 pub(crate) async fn run(
     request: GitRequest,
     drafter: Arc<dyn CommitDrafter>,
+    repositories: Repositories,
     ctx: EffectContext,
 ) -> Command {
     let thread_id = request.thread_id;
+    let _working = match dir_of(&request.folder) {
+        Some(dir) => repositories.work_in(&dir).await,
+        None => None,
+    };
     let failure = steps(request, drafter.as_ref(), &ctx).await.err();
     if let Some(message) = &failure {
         tracing::info!(%thread_id, %message, "a git action stopped");
@@ -46,10 +54,8 @@ async fn steps(
     drafter: &dyn CommitDrafter,
     ctx: &EffectContext,
 ) -> Result<(), String> {
-    let dir = match &request.folder {
-        WorkingFolder::Project(root) => PathBuf::from(root.as_str()),
-        WorkingFolder::Worktree(path) => PathBuf::from(path),
-        WorkingFolder::Home => return Err("A thread in no project has no repository.".into()),
+    let Some(dir) = dir_of(&request.folder) else {
+        return Err("A thread in no project has no repository.".into());
     };
     let report = |step: GitStep| async {
         ctx.report(Command::RecordGitStep {

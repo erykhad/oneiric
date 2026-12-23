@@ -61,6 +61,10 @@ pub const FAKE_USAGE_INTERVAL: Duration = Duration::from_millis(50);
 /// client watches: quickly, so a test sees a change without asking.
 pub const FAKE_GITHUB_INTERVAL: Duration = Duration::from_millis(200);
 
+/// How long a second of `git.autoFetchInterval` lasts in a test daemon:
+/// its minute is over in little more than half a second.
+pub const FAKE_FETCH_SECOND: Duration = Duration::from_millis(10);
+
 /// The test daemon's time, in milliseconds since the Unix epoch: every
 /// event and every usage read is at this instant.
 const FIXED_NOW_MS: u64 = 1_000;
@@ -341,6 +345,7 @@ impl TestDaemon {
                 daemon.drafter.clone(),
                 Arc::clone(&daemon.github.gh),
                 daemon.terminals.clone(),
+                &daemon.daemon_settings(),
             ),
             Arc::clone(&daemon.effects),
             daemon.terminals.clone(),
@@ -496,6 +501,7 @@ impl TestDaemon {
                 self.drafter.clone(),
                 Arc::clone(&self.github.gh),
                 self.terminals.clone(),
+                &self.daemon_settings(),
             ),
             Arc::clone(&self.effects),
             self.terminals.clone(),
@@ -529,6 +535,10 @@ impl Running {
     ) -> Self {
         let clock = FixedClock(Timestamp::from_millis(FIXED_NOW_MS));
         let streaming = executor.streaming();
+        let auto_fetch = crate::AutoFetchServices {
+            repositories: executor.repositories(),
+            second: FAKE_FETCH_SECOND,
+        };
         let executor = Noting { executor, effects };
         let engine = oneiric_engine::spawn(store, clock, executor).expect("engine");
         let (stop, stopped) = oneshot::channel::<()>();
@@ -538,7 +548,8 @@ impl Running {
                 let _ = stopped.await;
             };
             let _ = crate::serve_until(
-                listener, served, settings, claude, github, streaming, terminals, shutdown,
+                listener, served, settings, claude, github, auto_fetch, streaming, terminals,
+                shutdown,
             )
             .await;
         });

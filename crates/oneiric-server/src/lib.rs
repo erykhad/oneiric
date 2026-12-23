@@ -19,8 +19,9 @@
 //! it ([`StreamingFeed`]), and its tasks (subagents, background commands)
 //! with each change, and the git status of its working folder
 //! ([`git_status`]: read on following, once a turn ends, when its worktree
-//! is ready, and when asked); one that follows a subagent gets its
-//! conversation, then each change. One that asks for a commit message for
+//! is ready, and when asked), which background fetches keep true while it is
+//! watched, if the settings say so ([`auto_fetch`], ADR 0031); one that
+//! follows a subagent gets its conversation, then each change. One that asks for a commit message for
 //! a thread gets it (or why there is none) when the user's `claude` has
 //! drafted it ([`oneiric_provider_claude::CommitDrafter`], ADR 0016), while
 //! everything else keeps arriving. One that asks to watch GitHub gets
@@ -67,6 +68,7 @@ use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::JoinSet;
 
 mod attachments;
+mod auto_fetch;
 mod claude;
 mod commit;
 mod composer;
@@ -84,6 +86,7 @@ mod transcript;
 mod wire;
 mod worktrees;
 
+pub use auto_fetch::{AutoFetchServices, Repositories};
 pub use claude::{ClaudeExecutor, IDLE_STOP_AFTER};
 pub use github::{GithubServices, PULL_REQUESTS_INTERVAL};
 pub use terminals::Terminals;
@@ -98,6 +101,8 @@ struct Shared {
     settings: DaemonSettings,
     claude: ClaudeServices,
     github: github::GithubFeed,
+    /// The background fetches of the repositories clients watch.
+    fetcher: auto_fetch::Fetcher,
     /// The user's `gh`, for listing what a worktree may start from.
     gh: std::sync::Arc<dyn oneiric_github::Gh>,
     /// The commands and skills Claude offers, kept for every connection.
@@ -210,13 +215,19 @@ fn claude_config(mut changes: watch::Receiver<Loaded>) -> ConfigFeed {
 
 /// Serve until the listener fails. `streaming` is what the executor's
 /// turns stream ([`ClaudeExecutor::streaming`]); `github` is what reads
-/// the threads' pull requests while clients watch them.
+/// the threads' pull requests while clients watch them; `auto_fetch` what
+/// the background fetches of the repositories they watch need.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each is a service of its own the daemon starts"
+)]
 pub async fn serve(
     listener: TcpListener,
     engine: EngineHandle,
     settings: DaemonSettings,
     claude: ClaudeServices,
     github: GithubServices,
+    auto_fetch: AutoFetchServices,
     streaming: StreamingFeed,
     terminals: Terminals,
 ) -> std::io::Result<()> {
@@ -226,6 +237,7 @@ pub async fn serve(
         settings,
         claude,
         github,
+        auto_fetch,
         streaming,
         terminals,
         std::future::pending(),
@@ -246,6 +258,7 @@ pub async fn serve_until(
     settings: DaemonSettings,
     claude: ClaudeServices,
     github: GithubServices,
+    auto_fetch: AutoFetchServices,
     streaming: StreamingFeed,
     terminals: Terminals,
     shutdown: impl Future<Output = ()> + Send + 'static,
@@ -255,12 +268,14 @@ pub async fn serve_until(
     overrides::report(settings.changes.clone(), engine.clone());
     let gh = std::sync::Arc::clone(&github.gh);
     let github = github::monitor(github, engine.clone());
+    let fetcher = auto_fetch::start(auto_fetch, settings.changes.clone());
     let commands = composer::Commands::new(std::sync::Arc::clone(&claude.commands));
     let app = Router::new().route("/ws", get(upgrade)).with_state(Shared {
         engine,
         settings,
         claude,
         github,
+        fetcher,
         gh,
         commands,
         streaming,
@@ -362,6 +377,10 @@ struct Connection {
     subagent: Option<FollowingSubagent>,
     /// Reading the followed thread's git status.
     git: GitReads,
+    fetcher: auto_fetch::Fetcher,
+    /// The folder of that status, while its repository is one background
+    /// fetches keep up to date.
+    fetched: Option<auto_fetch::Watching>,
     drafter: std::sync::Arc<dyn CommitDrafter>,
     /// The user's `gh`, which lists what a worktree may start from.
     github_gh: std::sync::Arc<dyn oneiric_github::Gh>,
@@ -410,10 +429,17 @@ struct GitReads {
     again: bool,
     /// The folder the followed thread's status was last read from.
     last_folder: Option<oneiric_core::WorkingFolder>,
+    /// The fallback for its default branch it was last read with.
+    last_fallback: Option<git_status::Fallback>,
+    /// How many background fetches had changed something when the read
+    /// that runs, or ran last, began.
+    seen_fetches: u64,
+    /// The settings as they change, for what a status depends on of them.
+    settings: watch::Receiver<Loaded>,
 }
 
 impl GitReads {
-    fn new() -> Self {
+    fn new(settings: watch::Receiver<Loaded>) -> Self {
         let (done, finished) = mpsc::unbounded_channel();
         Self {
             done,
@@ -421,6 +447,9 @@ impl GitReads {
             reading: false,
             again: false,
             last_folder: None,
+            last_fallback: None,
+            seen_fetches: 0,
+            settings,
         }
     }
 }
@@ -441,6 +470,9 @@ impl Connection {
         Self {
             socket,
             engine: shared.engine,
+            git: GitReads::new(shared.settings.changes.clone()),
+            fetcher: shared.fetcher,
+            fetched: None,
             settings: shared.settings.changes,
             settings_writer: shared.settings.writer,
             settings_overrides: shared.settings.overrides,
@@ -464,7 +496,6 @@ impl Connection {
             streaming_feed: shared.streaming,
             transcript: None,
             subagent: None,
-            git: GitReads::new(),
             drafter: shared.claude.drafter,
             drafts: JoinSet::new(),
             draft_requests: std::collections::HashMap::new(),
@@ -510,6 +541,8 @@ impl Connection {
                         Err(_) => self.watching_settings = false,
                     }
                 }
+                Ok(()) = self.git.settings.changed() => self.git_settings_changed(),
+                () = auto_fetch::changed(self.fetched.as_ref()) => self.read_git_status(),
                 changed = changed(&mut self.usage) => {
                     match changed {
                         Ok(()) => self.send_usage().await?,
@@ -802,12 +835,15 @@ impl Connection {
             Ok(ClientMessage::WatchTranscript { thread_id }) => match thread_id {
                 Some(thread_id) => {
                     self.git.last_folder = None;
+                    self.git.last_fallback = None;
+                    self.fetched = None;
                     self.follow(wire::thread_from_wire(thread_id)).await?;
                     self.read_git_status();
                     Ok(())
                 }
                 None => {
                     self.transcript = None;
+                    self.fetched = None;
                     Ok(())
                 }
             },
@@ -878,9 +914,10 @@ impl Connection {
             }
             Ok(ClientMessage::ReadChangeSources { thread_id }) => {
                 let engine = self.engine.clone();
+                let settings = self.settings.clone();
                 let thread_id = wire::thread_from_wire(thread_id);
                 self.reads
-                    .spawn(async move { git_status::sources(&engine, thread_id).await });
+                    .spawn(async move { git_status::sources(&engine, &settings, thread_id).await });
                 Ok(())
             }
             Ok(ClientMessage::WatchTerminals { thread_id }) => {
@@ -955,8 +992,10 @@ impl Connection {
                     .await
                     .map_err(ConnectionError::Engine)?;
                 let gh = self.github_gh.clone();
+                let fallback = git_status::fallback_branch(&self.settings.borrow(), root.as_ref());
                 let task = self.drafts.spawn(async move {
-                    start_from::reply(request_id, start_from::find(root, kind, query, gh).await)
+                    let found = start_from::find(root, kind, query, fallback, gh).await;
+                    start_from::reply(request_id, found)
                 });
                 self.draft_requests.insert(task.id(), request_id);
                 Ok(())
@@ -1183,12 +1222,42 @@ impl Connection {
             return;
         }
         self.git.reading = true;
+        self.git.seen_fetches = self.fetcher.changes();
         let engine = self.engine.clone();
+        let settings = self.settings.clone();
         let thread_id = following.thread_id;
         let done = self.git.done.clone();
         tokio::spawn(async move {
-            let _ = done.send(git_status::read(&engine, thread_id).await);
+            let _ = done.send(git_status::read(&engine, &settings, thread_id).await);
         });
+    }
+
+    /// The settings changed: read the followed thread's git status again if
+    /// its default branch now has another fallback.
+    fn git_settings_changed(&mut self) {
+        let stale = {
+            let settings = self.git.settings.borrow_and_update();
+            let last = self.git.last_fallback.as_ref();
+            // With none yet, the read that runs may have begun before.
+            last.is_none_or(|last| last.is_stale(&settings))
+        };
+        if stale {
+            self.read_git_status();
+        }
+    }
+
+    /// Have the repository `read` is of fetched in the background, while
+    /// this client watches it.
+    fn watch_fetches(&mut self, read: &git_status::Read) {
+        let Some(dir) = read.fetchable() else {
+            self.fetched = None;
+            return;
+        };
+        if self.fetched.as_ref().is_some_and(|last| last.is_of(&dir)) {
+            return;
+        }
+        let project = read.fallback.project.clone();
+        self.fetched = Some(self.fetcher.watch(dir, project, self.git.seen_fetches));
     }
 
     /// Read the followed thread's git status again if `change` to its row
@@ -1221,6 +1290,8 @@ impl Connection {
                 .is_some_and(|following| following.thread_id == read.thread_id)
         {
             self.git.last_folder = Some(read.folder.clone());
+            self.git.last_fallback = Some(read.fallback.clone());
+            self.watch_fetches(&read);
             self.send(&git_status::message(read)).await?;
         }
         if std::mem::take(&mut self.git.again) {

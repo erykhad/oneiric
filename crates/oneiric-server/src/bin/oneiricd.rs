@@ -370,7 +370,9 @@ async fn run(args: Args, settings: oneiric_server::DaemonSettings) -> anyhow::Re
         drafter.clone(),
         std::sync::Arc::clone(&github.gh),
         terminals.clone(),
+        &settings,
     );
+    let auto_fetch = oneiric_server::AutoFetchServices::new(executor.repositories());
     let engine = oneiric_engine::spawn(store, SystemClock, executor).context("starting engine")?;
     let listener = TcpListener::bind(args.listen)
         .await
@@ -410,6 +412,7 @@ async fn run(args: Args, settings: oneiric_server::DaemonSettings) -> anyhow::Re
         // Reads every thread's pull request through the user's gh, in one
         // query, while clients watch.
         github,
+        auto_fetch,
         streaming,
         terminals.clone(),
         stop_signal(),
