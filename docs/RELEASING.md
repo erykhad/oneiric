@@ -195,6 +195,33 @@ Last resort, only while no oneiric program runs: delete
 rollback the pending update still needed: its `recover` then keeps the
 database as it is and records the update as abandoned.
 
+An installed `oneiricd` runs `recover` itself when it finds its state fenced
+(ADR 0030), so this is needed only where it says that failed.
+
+## How an installed oneiric updates
+
+An installed daemon checks ten seconds after it starts and every hour, while
+`updates.auto` is on, and stages what it finds; the app then offers "Restart
+to update". Settings → General shows how that stands and has "Check now". The
+daemon runs its version's `oneiric-updater` for all of it (ADR 0030); the same
+steps by hand, from the installed version's folder:
+
+```
+oneiric-updater status
+oneiric-updater check
+oneiric-updater stage
+```
+
+`--json` makes each answer with one line of JSON, as the daemon reads it. A
+build without `ONEIRIC_UPDATE_PUBLIC_KEY` says on the General page that it
+cannot update itself. To see a whole update without a release, run
+`just test -p oneiric-server self_update`: the real daemon and updater, a
+release signed with the test key, and a server on this machine.
+
+After the first release, check once by hand what those tests cannot: that an
+older installed version finds it on GitHub, and that the app comes back in the
+new version.
+
 ## Updater exit codes
 
 `oneiric-updater help` lists them too.
@@ -233,6 +260,5 @@ default may need the same longer wait passed to `recover`.
 - The installer's path has no snapshot or trial (above).
 - On macOS and Linux a held `state.sqlite.lock` can still be deleted by
   hand, which would let a second daemon start; Windows refuses the delete.
-- If `apply` fails before it has recorded the update, it restarts no
-  daemon; the daemon-driven flow (a later slice) must exit only after the
-  updater confirms `pending.json` is written.
+- If the updater dies after the daemon has exited for it, nothing starts a
+  daemon by itself; the next `oneiricd` that is started recovers first.

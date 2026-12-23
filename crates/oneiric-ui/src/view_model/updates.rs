@@ -338,20 +338,19 @@ impl UpdateNews {
         self.failure = None;
     }
 
-    /// What the window says about an update, if anything: while the daemon
-    /// is away for one, in place of its being lost.
-    pub(super) fn banner(&self, connection: &ConnectionStatus) -> Option<Banner> {
-        match &self.installing {
-            Some(version) if *connection != ConnectionStatus::Connected => Some(Banner {
-                tone: Tone::Accent,
-                title: format!("Updating Oneiric to {version}"),
-                detail: "This window restarts by itself once the new version runs.".to_owned(),
-            }),
-            _ => self
-                .failure
-                .clone()
-                .filter(|_| *connection == ConnectionStatus::Connected),
-        }
+    /// What the window says from the moment one is being installed, in
+    /// place of anything else: the daemon being lost is part of it.
+    pub(super) fn updating(&self) -> Option<Banner> {
+        self.installing.as_ref().map(|version| Banner {
+            tone: Tone::Accent,
+            title: format!("Updating Oneiric to {version}"),
+            detail: "This window restarts by itself once the new version runs.".to_owned(),
+        })
+    }
+
+    /// Why the update the user started did not go through.
+    pub(super) fn failure(&self) -> Option<Banner> {
+        self.failure.clone()
     }
 }
 
@@ -505,8 +504,6 @@ mod tests {
         }));
     }
 
-    const LOST: fn() -> ConnectionStatus = || ConnectionStatus::Disconnected("closed".into());
-
     #[test]
     fn an_update_is_followed_across_the_daemons_restart() {
         let mut news = UpdateNews::default();
@@ -514,22 +511,22 @@ mod tests {
             version: "0.2.0".into(),
         }));
         assert_eq!(news.ready(), Some("0.2.0"));
-        assert_eq!(news.banner(&ConnectionStatus::Connected), None);
+        assert_eq!(news.updating(), None);
         installing(&mut news);
         assert_eq!(news.ready(), None);
         // The reply went down with the connection: that is no failure.
         news.not_started("connection closed");
         news.disconnected();
-        let banner = news.banner(&LOST()).unwrap();
+        let banner = news.updating().unwrap();
         assert_eq!(banner.title, "Updating Oneiric to 0.2.0");
+        assert_eq!(news.failure(), None);
 
         // The new version's daemon answers.
         news.show(&WireUpdate {
             version: "0.2.0".into(),
             state: WireUpdateState::Unchecked,
         });
-        assert_eq!(news.installing(), None);
-        assert_eq!(news.banner(&ConnectionStatus::Connected), None);
+        assert_eq!((news.updating(), news.failure()), (None, None));
     }
 
     #[test]
@@ -543,14 +540,14 @@ mod tests {
             version: "0.2.0".into(),
             reason: "the new daemon exited".into(),
         }));
-        let banner = news.banner(&ConnectionStatus::Connected).unwrap();
+        let banner = news.failure().unwrap();
         assert_eq!(banner.title, "Oneiric 0.2.0 was not installed");
         assert!(banner.detail.ends_with("The new daemon exited"));
         // It stays said when the daemon checks again.
         news.show(&update(WireUpdateState::Checking));
-        assert!(news.banner(&ConnectionStatus::Connected).is_some());
+        assert!(news.failure().is_some());
         news.dismiss();
-        assert_eq!(news.banner(&ConnectionStatus::Connected), None);
+        assert_eq!(news.failure(), None);
     }
 
     /// Nobody asked for either: they are on the General page.
@@ -567,7 +564,7 @@ mod tests {
             },
         ] {
             news.show(&update(state));
-            assert_eq!(news.banner(&ConnectionStatus::Connected), None);
+            assert_eq!((news.updating(), news.failure()), (None, None));
         }
     }
 
@@ -575,7 +572,7 @@ mod tests {
     fn an_update_that_did_not_start_says_why() {
         let mut news = UpdateNews::default();
         news.not_started("another oneiric-updater is running");
-        let banner = news.banner(&ConnectionStatus::Connected).unwrap();
+        let banner = news.failure().unwrap();
         assert_eq!(banner.title, NOT_STARTED);
         assert!(banner.detail.contains("Another oneiric-updater"));
     }

@@ -996,7 +996,7 @@ impl WorkspaceModel {
 
     /// Text for the status line.
     pub fn status_label(&self) -> String {
-        match self.updating_banner() {
+        match self.updates.updating() {
             Some(updating) => updating.title,
             None => status::status_label(&self.status, self.notice.as_ref(), self.threads.len()),
         }
@@ -1012,16 +1012,10 @@ impl WorkspaceModel {
     /// daemon is out of reach, or the last command did not go through.
     /// While connected with nothing to report there is none.
     pub fn banner(&self) -> Option<Banner> {
-        self.updating_banner()
-            .or_else(|| status::banner(&self.status, self.notice.as_ref()))
-            .or_else(|| self.updates.banner(&self.status))
-    }
-
-    /// What the window says while the daemon is away for an update.
-    fn updating_banner(&self) -> Option<Banner> {
         self.updates
-            .banner(&self.status)
-            .filter(|_| self.status != ConnectionStatus::Connected)
+            .updating()
+            .or_else(|| status::banner(&self.status, self.notice.as_ref()))
+            .or_else(|| self.updates.failure())
     }
 
     /// Oneiric's own updates, as this window follows them.
@@ -5403,6 +5397,47 @@ mod tests {
             WorkspaceModel::default().banner().map(|b| b.title),
             Some("Connecting to oneiricd".into())
         );
+    }
+
+    /// An update takes the banner from the moment it starts; why it failed
+    /// waits behind a lost connection and a command's problem.
+    #[test]
+    fn the_banner_follows_an_update() {
+        use oneiric_protocol::updates::{WireUpdate, WireUpdateState};
+        let update = |state| WireUpdate {
+            version: "0.1.0".into(),
+            state,
+        };
+        let title = |model: &WorkspaceModel| model.banner().map(|banner| banner.title);
+        let mut model = WorkspaceModel::fixture_with_projects();
+        model
+            .updates_mut()
+            .show(&update(WireUpdateState::Installing {
+                version: "0.2.0".into(),
+            }));
+        let updating = Some("Updating Oneiric to 0.2.0".to_owned());
+        assert_eq!(title(&model), updating);
+        model.set_status(ConnectionStatus::Disconnected("closed".into()));
+        assert_eq!(title(&model), updating);
+        assert_eq!(Some(model.status_label()), updating);
+        model.connected(false);
+        model
+            .updates_mut()
+            .show(&update(WireUpdateState::InstallFailed {
+                version: "0.2.0".into(),
+                reason: "it exited".into(),
+            }));
+        let failed = Some("Oneiric 0.2.0 was not installed".to_owned());
+        assert_eq!(title(&model), failed);
+        // Until the user goes on to something else.
+        model.select_thread(ThreadId::new(4));
+        assert_eq!(title(&model), failed);
+        assert!(
+            model
+                .submit_archive(Target::Thread(ThreadId::new(4)))
+                .is_some()
+        );
+        assert_eq!(title(&model), None);
     }
 
     /// The sidebar names a rename: what it renames, from its row's menu or
