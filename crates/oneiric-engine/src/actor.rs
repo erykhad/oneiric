@@ -5,6 +5,7 @@
 //! up all happen here, so what a client is sent always matches the
 //! projection.
 
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use oneiric_core::{
@@ -58,6 +59,9 @@ pub(crate) enum Request {
     GitFolder {
         thread_id: ThreadId,
         reply: oneshot::Sender<Result<WorkingFolder, oneiric_core::DecideError>>,
+    },
+    WorkingThreads {
+        reply: oneshot::Sender<BTreeSet<ThreadId>>,
     },
     ProjectFolders {
         reply: oneshot::Sender<Vec<(ThreadId, WorkingFolder)>>,
@@ -227,6 +231,12 @@ impl<C: Clock> Actor<C> {
             }
             Request::GitFolder { thread_id, reply } => {
                 let _ = reply.send(oneiric_core::git_folder(&self.state, thread_id));
+            }
+            Request::WorkingThreads { reply } => {
+                let mut working: BTreeSet<ThreadId> =
+                    self.state.working_threads().into_iter().collect();
+                working.extend(self.tasks.running());
+                let _ = reply.send(working);
             }
             Request::ProjectFolders { reply } => {
                 let _ = reply.send(self.state.project_folders());

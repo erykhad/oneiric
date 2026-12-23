@@ -22,6 +22,7 @@ use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_component::switch::Switch;
 use gpui_component::{Disableable as _, Icon, Sizable as _};
 
+use crate::clock::{unix_now_ms, utc_offset_ms};
 use crate::components::{
     AgentMark, IconButton, KeyCap, MenuTrigger, TRAFFIC_LIGHTS, TriggerFace, WindowCaptions,
 };
@@ -38,8 +39,9 @@ use crate::view_model::settings::scope::SettingsScope;
 use crate::view_model::settings::{
     CLAUDE, ChoiceNote, ChoiceOption, ClientPreferences, GroupItem, OWN_VARIABLES, Page, PathValue,
     Row, RowControl, SOURCE_CONTROL_PROVIDERS, SectionId, SectionItem, SettingsChange,
-    SettingsModel, ThemeOption, VERSION_CONTROL, Variables,
+    SettingsModel, ThemeOption, UPDATES, VERSION_CONTROL, Variables,
 };
+use crate::view_model::updates::Now;
 use crate::view_model::{AgentKind, CommandOutcome, SubmissionId};
 use oneiric_protocol::usage::WireProvider;
 
@@ -63,6 +65,8 @@ pub const TITLE: &str = "Settings";
 /// Git's and GitHub's cards' marks.
 const GIT_ICON: &str = "icons/brand-git.svg";
 const GITHUB_ICON: &str = "icons/brand-github.svg";
+/// Oneiric's own.
+const ONEIRIC_MARK: &str = "brand/mark.svg";
 
 actions!(settings, [CloseSettings, FocusSearch]);
 
@@ -507,6 +511,18 @@ impl SettingsView {
         }
     }
 
+    /// Check for updates, or restart to update: what the General page's
+    /// button says.
+    fn update_oneiric(&mut self, cx: &mut Context<Self>) {
+        let change = self.model.update(cx, |model, cx| {
+            cx.notify();
+            model.update()
+        });
+        if let Some(change) = change {
+            cx.emit(SettingsEvent::Change(change));
+        }
+    }
+
     fn reset(&mut self, key: &str, cx: &mut Context<Self>) {
         let current = client_preferences(cx);
         let change = self.model.update(cx, |model, cx| {
@@ -712,6 +728,13 @@ impl SettingsView {
     }
 
     fn content(&self, colors: &OneiricColors, query: &str, cx: &mut Context<Self>) -> AnyElement {
+        let now_ms = unix_now_ms();
+        let now = Now {
+            ms: now_ms,
+            utc_offset_ms: utc_offset_ms(now_ms),
+        };
+        // The page below is drawn from it: nothing else needs to know.
+        self.model.update(cx, |model, _| model.set_now(now));
         let model = self.model.read(cx);
         let Page {
             title,
@@ -723,6 +746,7 @@ impl SettingsView {
             source_control,
             keymap_problems,
             changed_shortcuts,
+            updates,
             rows,
         } = model.page(self.section, query, client_preferences(cx));
         let header = div()
@@ -786,6 +810,7 @@ impl SettingsView {
         // Without cards to be in, their settings show as any other.
         let cards: Vec<&'static str> = providers
             .iter()
+            .chain(&updates)
             .chain(
                 source_control
                     .iter()
@@ -808,6 +833,10 @@ impl SettingsView {
                 colors,
                 cx,
             ));
+        }
+        if let Some(list) = updates {
+            parts.push(Self::heading(UPDATES, colors, cx));
+            parts.extend(self.cards(list, &mut in_cards, selector::SETTINGS_UPDATES, colors, cx));
         }
         for row in rows {
             parts.extend(row.group.map(|group| Self::heading(group, colors, cx)));
@@ -909,8 +938,12 @@ impl SettingsView {
                 selector::settings_source_control(card.id),
                 selector::settings_source_control_check(card.id),
             ),
+            CardMark::Oneiric => (
+                selector::SETTINGS_UPDATE.to_owned(),
+                selector::SETTINGS_UPDATE_BUTTON.to_owned(),
+            ),
         };
-        let provider = matches!(card.mark, CardMark::Provider(_));
+        let mark = card.mark;
         let check = tinted_button(
             check,
             card.check_label,
@@ -918,10 +951,10 @@ impl SettingsView {
             cx.listener(move |this, _, _, cx| {
                 // Not a click on the header too.
                 cx.stop_propagation();
-                if provider {
-                    this.check_providers(cx);
-                } else {
-                    this.refresh_source_control(cx);
+                match mark {
+                    CardMark::Provider(_) => this.check_providers(cx),
+                    CardMark::Git | CardMark::Github => this.refresh_source_control(cx),
+                    CardMark::Oneiric => this.update_oneiric(cx),
                 }
             }),
             colors,
@@ -941,6 +974,7 @@ impl SettingsView {
             }
             CardMark::Git => icon(GIT_ICON),
             CardMark::Github => icon(GITHUB_ICON),
+            CardMark::Oneiric => icon(ONEIRIC_MARK),
         };
         let tone = card
             .tone

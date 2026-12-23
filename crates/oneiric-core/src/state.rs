@@ -240,6 +240,28 @@ impl State {
             .collect()
     }
 
+    /// The threads that are doing something the daemon's end would cut
+    /// off: a turn (also one that waits for an approval or a usage limit),
+    /// a git action, or its worktree being made.
+    pub fn working_threads(&self) -> Vec<ThreadId> {
+        self.threads
+            .values()
+            .filter(|thread| {
+                thread.turn.is_some()
+                    || thread.git.as_ref().is_some_and(GitRun::running)
+                    || thread.worktree.as_ref().is_some_and(|worktree| {
+                        matches!(
+                            worktree.state,
+                            WorktreeState::Creating
+                                | WorktreeState::Copying { .. }
+                                | WorktreeState::SettingUp { .. }
+                        )
+                    })
+            })
+            .map(|thread| thread.id)
+            .collect()
+    }
+
     fn git_mut(&mut self, thread_id: ThreadId) -> Option<&mut GitRun> {
         self.threads.get_mut(&thread_id)?.git.as_mut()
     }

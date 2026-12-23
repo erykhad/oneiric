@@ -218,6 +218,7 @@ impl Setup {
             listen: Some(self.listen.clone()),
             exit_timeout: PATIENCE,
             ready_timeout: Some(PATIENCE),
+            report: None,
         }
     }
 

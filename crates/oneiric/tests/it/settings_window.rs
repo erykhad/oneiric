@@ -70,9 +70,25 @@ pub(super) fn settings_window(
     VisualTestContext::from_window(handle.into(), cx)
 }
 
-fn open_source_control(settings: &mut VisualTestContext) {
+/// Open Source Control, once git was checked: what the check finds shows over
+/// git's own settings, and moves them down as it comes.
+fn open_source_control(
+    cx: &mut VisualTestContext,
+    app: &gpui::Entity<AppView>,
+    settings: &mut VisualTestContext,
+) {
+    wait_for_app(cx, app, "git to be checked", |app, cx| {
+        let settings = app.settings().read(cx);
+        let page = settings.page(SectionId::SourceControl, "", ClientPreferences::default());
+        page.source_control
+            .is_some_and(|found| match found.version_control {
+                CardList::Cards(cards) => cards.iter().all(|card| card.can_check),
+                CardList::Placeholder(_) => false,
+            })
+    });
     let section = selector::settings_section(SectionId::SourceControl.as_str());
     click(settings, leak(section));
+    settings.run_until_parked();
 }
 
 fn wait_for_file(daemon: &Daemon, text: &str) -> String {
@@ -106,7 +122,7 @@ fn turning_a_switch_writes_it_to_the_daemon(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("down enter");
     let mut settings = settings_window(cx, &app);
     // It opens on General.
-    open_source_control(&mut settings);
+    open_source_control(cx, &app, &mut settings);
     click(&mut settings, leak(selector::settings_switch(GUARD)));
 
     let file = wait_for_file(&daemon, "\"confirmDefaultBranchCommit\": false");
@@ -159,7 +175,7 @@ fn reset_removes_the_setting_from_the_file(cx: &mut TestAppContext) {
 
     cx.simulate_keystrokes(OPEN_SETTINGS_KEY);
     let mut settings = settings_window(cx, &app);
-    open_source_control(&mut settings);
+    open_source_control(cx, &app, &mut settings);
     click(&mut settings, leak(selector::settings_reset(GUARD)));
 
     wait_for_app(cx, &app, "the default", |app, cx| {
@@ -204,7 +220,7 @@ fn a_project_overrides_a_setting(cx: &mut TestAppContext) {
     });
     cx.simulate_keystrokes(OPEN_SETTINGS_KEY);
     let mut settings = settings_window(cx, &app);
-    open_source_control(&mut settings);
+    open_source_control(cx, &app, &mut settings);
 
     // All projects, then acme-web.
     click(&mut settings, selector::SETTINGS_SCOPE);
@@ -259,7 +275,7 @@ fn what_is_typed_stays_in_its_scope(cx: &mut TestAppContext) {
     });
     cx.simulate_keystrokes(OPEN_SETTINGS_KEY);
     let mut settings = settings_window(cx, &app);
-    open_source_control(&mut settings);
+    open_source_control(cx, &app, &mut settings);
     click(
         &mut settings,
         leak(selector::settings_field("git.setupScript")),

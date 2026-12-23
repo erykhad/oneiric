@@ -2545,6 +2545,55 @@ expression: json_schema()
         "type": "object"
       },
       {
+        "description": "Send the daemon's version and how it stands with a newer one now and\nwhenever that changes (`update`). Sending it again sends it again.",
+        "properties": {
+          "type": {
+            "const": "watch_updates",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "Check for a newer version now, and download it if there is one,\nwhatever `updates.auto` says. Watching clients get the result as it\nchanges. Nothing else replies; it does nothing while a check runs,\nwhile one is being installed, or where updates are unavailable.",
+        "properties": {
+          "type": {
+            "const": "check_for_updates",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "Switch to the version that is ready. With `ask`, only if no thread is\nworking (a turn, a background task or a terminal runs), since that\nis interrupted; else the reply is `update_would_interrupt`. It is\n`accepted` once the updater has taken over (or already had): the\ndaemon then exits. `rejected` if no version is ready, `failed` if\nthe updater did not take over; the daemon then runs on.",
+        "properties": {
+          "ask": {
+            "description": "Left out while false.",
+            "type": "boolean"
+          },
+          "request_id": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": {
+            "const": "install_update",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "request_id"
+        ],
+        "type": "object"
+      },
+      {
         "description": "Read the scripts thread `thread_id` can run. The reply is\n`scripts`.",
         "properties": {
           "thread_id": {
@@ -3003,6 +3052,13 @@ expression: json_schema()
               "workingDirectory": "worktree"
             },
             "description": "The terminals oneiricd runs: a thread's own, and its scripts'."
+          },
+          "updates": {
+            "$ref": "#/$defs/UpdateSettings",
+            "default": {
+              "auto": true
+            },
+            "description": "Oneiric's own updates."
           }
         },
         "type": "object"
@@ -3170,6 +3226,18 @@ expression: json_schema()
         "format": "uint64",
         "minimum": 0,
         "type": "integer"
+      },
+      "UpdateSettings": {
+        "properties": {
+          "auto": {
+            "default": true,
+            "description": "Checks for a new version every hour and downloads it. It is\ninstalled only when you restart to update.",
+            "title": "Auto update",
+            "type": "boolean",
+            "x-oneiric-scope": "machine"
+          }
+        },
+        "type": "object"
       },
       "WireActivity": {
         "description": "One item of a pull request's timeline. Each carries who and when, if\nGitHub says (`at_ms` in milliseconds since the Unix epoch).",
@@ -5732,6 +5800,54 @@ expression: json_schema()
             "const": "too_large",
             "description": "It is too large; GitHub's page may show it.",
             "type": "string"
+          }
+        ]
+      },
+      "WireNoUpdates": {
+        "description": "Why a daemon never updates itself.",
+        "oneOf": [
+          {
+            "description": "It is a development build, not an installed one.",
+            "properties": {
+              "reason": {
+                "const": "development",
+                "type": "string"
+              }
+            },
+            "required": [
+              "reason"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "It was built without the key releases are checked with.",
+            "properties": {
+              "reason": {
+                "const": "no_key",
+                "type": "string"
+              }
+            },
+            "required": [
+              "reason"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Its install already runs `version`: another daemon updated it, and\nthis one is replaced the next time it starts.",
+            "properties": {
+              "reason": {
+                "const": "superseded",
+                "type": "string"
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "reason",
+              "version"
+            ],
+            "type": "object"
           }
         ]
       },
@@ -8331,6 +8447,177 @@ expression: json_schema()
         ],
         "type": "object"
       },
+      "WireUpdate": {
+        "description": "The daemon's version, and how it stands with a newer one.",
+        "properties": {
+          "state": {
+            "$ref": "#/$defs/WireUpdateState"
+          },
+          "version": {
+            "description": "The version of the daemon that sends this.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "version",
+          "state"
+        ],
+        "type": "object"
+      },
+      "WireUpdateState": {
+        "description": "How the daemon stands with a newer version.",
+        "oneOf": [
+          {
+            "description": "This daemon never updates itself, and why.",
+            "properties": {
+              "reason": {
+                "$ref": "#/$defs/WireNoUpdates"
+              },
+              "state": {
+                "const": "unavailable",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state",
+              "reason"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "It has not checked since it started.",
+            "properties": {
+              "state": {
+                "const": "unchecked",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "state": {
+                "const": "checking",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "No newer version is offered, as of `checked_at_ms`, in milliseconds\nsince the Unix epoch.",
+            "properties": {
+              "checked_at_ms": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "state": {
+                "const": "up_to_date",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state",
+              "checked_at_ms"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "state": {
+                "const": "downloading",
+                "type": "string"
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "state",
+              "version"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "`version` is downloaded and verified: `install_update` switches to\nit. It stays so while the daemon checks again.",
+            "properties": {
+              "state": {
+                "const": "ready",
+                "type": "string"
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "state",
+              "version"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The updater is taking over: the daemon exits soon, and `version`'s\nserves at the same address, or this one again if that fails.",
+            "properties": {
+              "state": {
+                "const": "installing",
+                "type": "string"
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "state",
+              "version"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The last check, or its download, failed, and why, for people.",
+            "properties": {
+              "reason": {
+                "type": "string"
+              },
+              "state": {
+                "const": "check_failed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state",
+              "reason"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "`version` was tried and did not go through, and why, for people:\nthis version runs on, with nothing lost. It is offered again only\nonce a client asks for a check.",
+            "properties": {
+              "reason": {
+                "type": "string"
+              },
+              "state": {
+                "const": "install_failed",
+                "type": "string"
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "state",
+              "version",
+              "reason"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "WireUpstream": {
         "description": "The branch a branch tracks, and how far apart they are.",
         "properties": {
@@ -9045,6 +9332,45 @@ expression: json_schema()
         "required": [
           "type",
           "providers"
+        ],
+        "type": "object"
+      },
+      {
+        "$ref": "#/$defs/WireUpdate",
+        "description": "The daemon's version and how it now stands with a newer one, to a\nclient watching it. Observed, not logged, so it carries no `seq`.",
+        "properties": {
+          "type": {
+            "const": "update",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "The reply to an `install_update` that asked: `threads` threads are\nworking, so nothing was done.",
+        "properties": {
+          "request_id": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "threads": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": {
+            "const": "update_would_interrupt",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "request_id",
+          "threads"
         ],
         "type": "object"
       },

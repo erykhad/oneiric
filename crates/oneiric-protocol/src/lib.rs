@@ -113,6 +113,13 @@
 //! branches, or its open pull requests or issues on GitHub, searched as
 //! the user types ([`ServerMessage::StartPoints`]).
 //!
+//! A client that sends [`ClientMessage::WatchUpdates`] gets the daemon's
+//! version and how it stands with a newer one ([`ServerMessage::Update`]) at
+//! once and again whenever that changes. It can ask for a check
+//! ([`ClientMessage::CheckForUpdates`]) and, once a version is ready, for
+//! it to be installed ([`ClientMessage::InstallUpdate`]), which replaces the
+//! daemon: the client reconnects at the same address ([`updates`]).
+//!
 //! A client that sends [`ClientMessage::WatchTerminals`] gets a thread's
 //! terminals and what they show, then what they write ([`terminal`]).
 //!
@@ -133,6 +140,7 @@ pub mod settings;
 pub mod start;
 pub mod terminal;
 pub mod transcript;
+pub mod updates;
 pub mod usage;
 
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -380,6 +388,26 @@ pub enum ClientMessage {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         ask: bool,
     },
+    /// Send the daemon's version and how it stands with a newer one now and
+    /// whenever that changes (`update`). Sending it again sends it again.
+    WatchUpdates,
+    /// Check for a newer version now, and download it if there is one,
+    /// whatever `updates.auto` says. Watching clients get the result as it
+    /// changes. Nothing else replies; it does nothing while a check runs,
+    /// while one is being installed, or where updates are unavailable.
+    CheckForUpdates,
+    /// Switch to the version that is ready. With `ask`, only if no thread is
+    /// working (a turn, a background task or a terminal runs), since that
+    /// is interrupted; else the reply is `update_would_interrupt`. It is
+    /// `accepted` once the updater has taken over (or already had): the
+    /// daemon then exits. `rejected` if no version is ready, `failed` if
+    /// the updater did not take over; the daemon then runs on.
+    InstallUpdate {
+        request_id: u64,
+        /// Left out while false.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        ask: bool,
+    },
     /// Read the scripts thread `thread_id` can run. The reply is
     /// `scripts`.
     ReadScripts { thread_id: ThreadId },
@@ -528,6 +556,12 @@ pub enum ServerMessage {
     Providers {
         providers: Vec<providers::WireProviderStatus>,
     },
+    /// The daemon's version and how it now stands with a newer one, to a
+    /// client watching it. Observed, not logged, so it carries no `seq`.
+    Update(updates::WireUpdate),
+    /// The reply to an `install_update` that asked: `threads` threads are
+    /// working, so nothing was done.
+    UpdateWouldInterrupt { request_id: u64, threads: u64 },
     /// GitHub as the daemon last read it through the user's `gh`, to a
     /// client watching it: it replaces what the client knew. Observed, not
     /// logged, so it carries no `seq`.
@@ -2361,6 +2395,78 @@ mod tests {
             serde_json::from_str::<ServerMessage>(json).unwrap(),
             message
         );
+    }
+
+    /// Updates are watched and checked for with bare messages; the state
+    /// arrives beside the version, tagged by what it is.
+    #[test]
+    fn updates_wire_format_is_stable() {
+        for (message, json) in [
+            (ClientMessage::WatchUpdates, r#"{"type":"watch_updates"}"#),
+            (
+                ClientMessage::CheckForUpdates,
+                r#"{"type":"check_for_updates"}"#,
+            ),
+            (
+                ClientMessage::InstallUpdate {
+                    request_id: 3,
+                    ask: false,
+                },
+                r#"{"type":"install_update","request_id":3}"#,
+            ),
+            (
+                ClientMessage::InstallUpdate {
+                    request_id: 3,
+                    ask: true,
+                },
+                r#"{"type":"install_update","request_id":3,"ask":true}"#,
+            ),
+        ] {
+            assert_eq!(serde_json::to_string(&message).unwrap(), json);
+            assert_eq!(
+                serde_json::from_str::<ClientMessage>(json).unwrap(),
+                message
+            );
+        }
+        let update = |state| {
+            ServerMessage::Update(updates::WireUpdate {
+                version: "0.1.0".into(),
+                state,
+            })
+        };
+        for (message, json) in [
+            (
+                update(updates::WireUpdateState::Unavailable {
+                    reason: updates::WireNoUpdates::Development,
+                }),
+                r#"{"type":"update","version":"0.1.0","state":{"state":"unavailable","reason":{"reason":"development"}}}"#,
+            ),
+            (
+                update(updates::WireUpdateState::UpToDate {
+                    checked_at_ms: 1_000,
+                }),
+                r#"{"type":"update","version":"0.1.0","state":{"state":"up_to_date","checked_at_ms":1000}}"#,
+            ),
+            (
+                update(updates::WireUpdateState::Ready {
+                    version: "0.2.0".into(),
+                }),
+                r#"{"type":"update","version":"0.1.0","state":{"state":"ready","version":"0.2.0"}}"#,
+            ),
+            (
+                ServerMessage::UpdateWouldInterrupt {
+                    request_id: 3,
+                    threads: 2,
+                },
+                r#"{"type":"update_would_interrupt","request_id":3,"threads":2}"#,
+            ),
+        ] {
+            assert_eq!(serde_json::to_string(&message).unwrap(), json);
+            assert_eq!(
+                serde_json::from_str::<ServerMessage>(json).unwrap(),
+                message
+            );
+        }
     }
 
     /// Providers are watched and checked with bare messages; a status

@@ -51,6 +51,7 @@ pub use resume::{Change, Opened, ResumeStream};
 pub use tasks::{SubagentPage, TaskChange, TaskList};
 pub use transcripts::{PAGE_TURNS, TranscriptChange, TranscriptPage, TurnHeader};
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -209,6 +210,14 @@ impl EngineHandle {
     ) -> Result<Result<WorkingFolder, DecideError>, EngineError> {
         let (reply, rx) = oneshot::channel();
         self.call(Request::GitFolder { thread_id, reply }, rx).await
+    }
+
+    /// The threads that stopping the engine would interrupt: those doing
+    /// something ([`oneiric_core::State::working_threads`]), and those with
+    /// a background task running.
+    pub async fn working_threads(&self) -> Result<BTreeSet<ThreadId>, EngineError> {
+        let (reply, rx) = oneshot::channel();
+        self.call(Request::WorkingThreads { reply }, rx).await
     }
 
     /// The working folder of each thread in a project that neither it

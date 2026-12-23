@@ -9,6 +9,8 @@
 //! - [`logging`]: where log records (ours and GPUI's) go.
 //! - [`preferences`]: what the app keeps on this device itself (the theme),
 //!   apart from the daemon's settings.
+//! - [`relaunch`]: starting the app again in the version an update made
+//!   current.
 //! - [`run`]: open the app. The `oneiric` binary calls it with a no-op hook;
 //!   the dev-only `oneiric-dev` (crate `oneiric-automation`) passes a hook that
 //!   starts its MCP control surface. Nothing dev-only lives in this crate.
@@ -29,6 +31,7 @@ pub mod keymap_file;
 pub mod logging;
 mod pasted;
 pub mod preferences;
+pub mod relaunch;
 #[cfg(feature = "test-support")]
 pub mod test_support;
 

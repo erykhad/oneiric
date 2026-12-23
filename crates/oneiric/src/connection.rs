@@ -4,7 +4,8 @@
 //! project and thread rows and settings the daemon sends, and what became
 //! of each command and setting write) and sends what the UI hands to
 //! [`CommandSender`], selecting over both. Every connection watches the
-//! daemon's settings, the plan usage and the providers' setup, so they
+//! daemon's settings, the plan usage, the providers' setup and how the
+//! daemon stands with a newer version of Oneiric, so they
 //! arrive after each (re)connect and on change, and follows the transcript
 //! of the thread the UI last asked for ([`CommandSender::watch_transcript`]),
 //! again after each reconnect.
@@ -44,6 +45,7 @@ use oneiric_protocol::terminal::{TerminalId, WireBlock, WireScript, WireTerminal
 use oneiric_protocol::transcript::{
     TranscriptChange, WireEntry, WireEntryAt, WireStreaming, WireTask, WireTurn,
 };
+use oneiric_protocol::updates::WireUpdate;
 use oneiric_protocol::usage::WireUsage;
 use oneiric_protocol::{
     ProjectId, ServerMessage, ThreadId, WireCommand, WireMachine, WireProject, WireThread,
@@ -53,6 +55,7 @@ use oneiric_ui::view_model::pull_request_panel::{Followed, PullRequestKey, PullR
 use oneiric_ui::view_model::settings::{SETTINGS_CHANGED, SettingWrite};
 use oneiric_ui::view_model::start_from::{NoStartPoints, StartPoints};
 use oneiric_ui::view_model::terminals::{TerminalReply, TerminalRequest};
+use oneiric_ui::view_model::updates::{AskedIn, InstallOutcome};
 use oneiric_ui::view_model::{CommandOutcome, NOT_CONNECTED, SubmissionId};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
@@ -145,6 +148,11 @@ pub enum Update {
     /// GitHub as the daemon last read it through the user's `gh`: whether
     /// it is signed in, and every thread's pull request.
     Github(oneiric_protocol::github::WireGithub),
+    /// The daemon's version and how it stands with a newer one.
+    Oneiric(WireUpdate),
+    /// What became of a restart to update asked for in this window
+    /// ([`CommandSender::install_update`]).
+    InstallUpdate(AskedIn, InstallOutcome),
     /// A page of the followed thread's turns: the newest (`before` is
     /// `None`) or one asked for with [`CommandSender::read_transcript`].
     TranscriptPage {
@@ -285,6 +293,14 @@ enum Submission {
     Setting(SubmissionId, SettingWrite),
     /// Check the providers again; nothing replies but their statuses.
     CheckProviders,
+    /// Check for a newer version of Oneiric; nothing replies but how the
+    /// daemon then stands with one.
+    CheckForUpdates,
+    /// Restart to update, with `ask` only if no thread is working.
+    InstallUpdate {
+        asked_in: AskedIn,
+        ask: bool,
+    },
     /// Read the pull requests again; nothing replies but them.
     RefreshPullRequests,
     /// Do this to a pull request.
@@ -376,6 +392,8 @@ enum Origin {
     Image(u64),
     /// A request about this thread's terminals.
     Terminal(ThreadId),
+    /// A restart to update asked for in this window.
+    Install(AskedIn),
 }
 
 impl Submission {
@@ -400,9 +418,11 @@ impl Submission {
             Submission::FindFiles { id, .. } => Some(Origin::Files(*id)),
             Submission::ListCommands { id, .. } => Some(Origin::Commands(*id)),
             Submission::SaveImage { id, .. } => Some(Origin::Image(*id)),
+            Submission::InstallUpdate { asked_in, .. } => Some(Origin::Install(*asked_in)),
             Submission::Terminal(_)
             | Submission::FollowTerminals(_)
             | Submission::CheckProviders
+            | Submission::CheckForUpdates
             | Submission::Reconnect
             | Submission::RefreshPullRequests
             | Submission::StageFiles { .. }
@@ -456,6 +476,13 @@ impl Origin {
                 id,
                 saved: Err(problem(&outcome)),
             },
+            Origin::Install(asked_in) => Update::InstallUpdate(
+                asked_in,
+                match outcome {
+                    CommandOutcome::Accepted => InstallOutcome::Started,
+                    outcome => InstallOutcome::NotStarted(problem(&outcome)),
+                },
+            ),
         }
     }
 
@@ -501,6 +528,9 @@ impl Origin {
                 id,
                 saved: Ok(path),
             },
+            (Origin::Install(asked_in), Reply::UpdateWouldInterrupt(threads)) => {
+                Update::InstallUpdate(asked_in, InstallOutcome::WouldInterrupt(threads))
+            }
             (Origin::Terminal(thread_id), Reply::TerminalOpened(id)) => Update::TerminalReply {
                 thread_id,
                 reply: Ok(TerminalReply::Opened(id)),
@@ -552,6 +582,19 @@ impl CommandSender {
     /// their statuses. Dropped while not connected.
     pub fn check_providers(&self) -> Result<(), String> {
         self.submit(Submission::CheckProviders)
+    }
+
+    /// Have the daemon check for a newer version of Oneiric; how it then
+    /// stands arrives as [`Update::Oneiric`]. Dropped while not connected.
+    pub fn check_for_updates(&self) {
+        let _ = self.submit(Submission::CheckForUpdates);
+    }
+
+    /// Restart to update, as asked for in `asked_in`; with `ask`, only if no
+    /// thread is working. What became of it arrives as
+    /// [`Update::InstallUpdate`].
+    pub fn install_update(&self, asked_in: AskedIn, ask: bool) {
+        let _ = self.submit(Submission::InstallUpdate { asked_in, ask });
     }
 
     /// Read every thread's pull request, and the followed panel's, again
@@ -828,6 +871,9 @@ async fn serve(
     if let Err(err) = client.watch_github().await {
         return Stop::Lost(err.to_string());
     }
+    if let Err(err) = client.watch_updates().await {
+        return Stop::Lost(err.to_string());
+    }
     if following.thread.is_some()
         && let Err(err) = client.watch_transcript(following.thread).await
     {
@@ -884,6 +930,7 @@ async fn serve(
                         Update::Providers(providers)
                     }
                     Ok(Incoming::Message(ServerMessage::Github(github))) => Update::Github(github),
+                    Ok(Incoming::Message(ServerMessage::Update(update))) => Update::Oneiric(update),
                     Ok(Incoming::Message(ServerMessage::TranscriptPage {
                         thread_id,
                         before,
@@ -1088,6 +1135,10 @@ async fn serve(
                         }
                     }
                     Submission::CheckProviders => client.check_providers().await,
+                    Submission::CheckForUpdates => client.check_for_updates().await,
+                    Submission::InstallUpdate { asked_in, ask } => {
+                        client.install_update(ask, Origin::Install(asked_in)).await
+                    }
                     Submission::RefreshPullRequests => client.refresh_pull_requests().await,
                     Submission::ActOnPullRequest(request) => {
                         let PullRequestRequest {
@@ -1252,6 +1303,8 @@ fn outcome(reply: Reply) -> CommandOutcome {
         Reply::Files(_) | Reply::SlashCommands(_) | Reply::ImageSaved { .. } => {
             CommandOutcome::Accepted
         }
+        // Only a restart to update gets this, likewise.
+        Reply::UpdateWouldInterrupt(_) => CommandOutcome::Accepted,
         // Nor these but a terminal request, which reads them the same way.
         Reply::TerminalOpened(_)
         | Reply::ScriptsFile(_)

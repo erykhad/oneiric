@@ -313,6 +313,18 @@ expression: json_schema()
           "type": "string"
         }
       ]
+    },
+    "UpdateSettings": {
+      "properties": {
+        "auto": {
+          "default": true,
+          "description": "Checks for a new version every hour and downloads it. It is\ninstalled only when you restart to update.",
+          "title": "Auto update",
+          "type": "boolean",
+          "x-oneiric-scope": "machine"
+        }
+      },
+      "type": "object"
     }
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -428,6 +440,13 @@ expression: json_schema()
         "workingDirectory": "worktree"
       },
       "description": "The terminals oneiricd runs: a thread's own, and its scripts'."
+    },
+    "updates": {
+      "$ref": "#/$defs/UpdateSettings",
+      "default": {
+        "auto": true
+      },
+      "description": "Oneiric's own updates."
     }
   },
   "title": "Settings",

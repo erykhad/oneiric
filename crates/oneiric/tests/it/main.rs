@@ -9,4 +9,5 @@ mod conversation;
 mod keymap;
 mod settings_window;
 mod terminal;
+mod updates;
 mod usage_meter;

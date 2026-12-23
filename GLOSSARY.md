@@ -364,7 +364,10 @@
   and side-by-side `versions\<version>\` directories.
 - **Pointer**: `version.json`, naming the current and previous versions.
 - **Staged version**: a verified version unpacked next to the running one,
-  not yet current.
+  not yet current. `updates\staged.json` names it and the archive it came
+  from. Clients are told it is **ready**.
+- **Hand-over**: the daemon starting the staged version's updater and exiting
+  once that has durably recorded the update (`apply --report`; ADR 0030).
 - **Trial**: a new daemon started by the updater that reports ready and
   serves no one until the update is committed.
 - **Rollback**: restoring the pre-update database snapshot and starting the
@@ -396,6 +399,9 @@
   (`custody::admit`): a normal daemon is refused while any fence is up; a
   trial only on a state fenced for its update; the updater waits for the
   lock and checks the fence itself.
+- **Download lock**: `updates\download.lock`, held while a release is
+  downloaded, so two updaters never write one download. The updater lock is
+  taken only to unpack it.
 - **Updater lock**: `updates\update.lock`, held by `apply`, `recover`,
   staging and `activate`, so one of them runs at a time per install root.
 - **Journal**: an install root's update records (`pending.json`,

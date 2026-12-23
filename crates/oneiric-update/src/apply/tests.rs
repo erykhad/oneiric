@@ -352,6 +352,7 @@ impl Fixture {
             listen: None,
             exit_timeout: Duration::from_secs(30),
             ready_timeout: Some(Duration::from_secs(20)),
+            report: None,
         }
     }
 
@@ -437,6 +438,51 @@ impl Fixture {
             other => panic!("expected RolledBack, got {other:?}"),
         }
     }
+}
+
+/// The daemon exits only once it has been told the update is recorded, so
+/// that must be true by then: an updater that dies next leaves a record
+/// `recover` finishes.
+#[test]
+fn the_daemon_is_told_once_the_update_is_recorded() {
+    let mut f = Fixture::new();
+    let report = f.root.updates_dir().join("report.json");
+    // The daemon stays: the last thing that happened before was the report.
+    f.host.foreign_exits.insert(OLD_PID, false);
+    let mut request = f.request();
+    request.report = Some(report.clone());
+    let outcome = apply(&f.root, &mut f.host, &request).unwrap();
+    assert!(
+        matches!(outcome, ApplyOutcome::Aborted { .. }),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        ApplyReport::read(&report),
+        Some(ApplyReport::Recorded {
+            update_id: "u1".into()
+        })
+    );
+}
+
+/// A daemon that cannot be told would run on, waiting: the update is given
+/// up at once, with nothing changed and nothing started.
+#[test]
+fn an_update_the_daemon_cannot_be_told_of_is_given_up() {
+    let mut f = Fixture::new();
+    let mut request = f.request();
+    request.report = Some(f.root.path().join("no-such-dir").join("report.json"));
+    let outcome = apply(&f.root, &mut f.host, &request).unwrap();
+    let ApplyOutcome::Aborted {
+        reason,
+        restarted_pid: None,
+    } = outcome
+    else {
+        panic!("expected an abort, got {outcome:?}");
+    };
+    assert!(reason.contains("telling the daemon"), "{reason}");
+    assert!(f.host.spawned.is_empty());
+    assert_eq!(f.current(), v("0.1.0"));
+    assert_eq!(pending(&f.root).unwrap(), None);
 }
 
 #[test]

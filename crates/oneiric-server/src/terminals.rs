@@ -18,7 +18,7 @@
 //! a thread's in [`Inner::opening`], [`Inner::saving`],
 //! [`Inner::threads`], a terminal's [`Live`], [`Inner::channels`].
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -831,6 +831,22 @@ impl Terminals {
             drop(live);
             self.tell(thread_id, What::List);
         }
+    }
+
+    /// The threads with a terminal that runs something at this moment.
+    /// Blocks.
+    pub(crate) fn working_threads(&self) -> BTreeSet<ThreadId> {
+        let open: Vec<(ThreadId, u64)> = lock(&self.inner.threads)
+            .iter()
+            .flat_map(|(thread_id, terminals)| {
+                let ids = terminals.iter().map(|terminal| terminal.about.id);
+                ids.map(|id| (*thread_id, id))
+            })
+            .collect();
+        open.into_iter()
+            .filter(|(_, id)| self.runs_something(*id))
+            .map(|(thread_id, _)| thread_id)
+            .collect()
     }
 
     /// Whether terminal `id` runs something at this moment.

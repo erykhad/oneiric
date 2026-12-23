@@ -33,6 +33,7 @@ image = { workspace = true, features = ["bmp"] }
 jsonc-parser.workspace = true
 oneiric-client.workspace = true
 oneiric-install.workspace = true
+oneiric-process.workspace = true
 oneiric-protocol.workspace = true
 oneiric-server = { workspace = true, optional = true }
 oneiric-ui.workspace = true
