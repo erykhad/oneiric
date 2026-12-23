@@ -3342,7 +3342,7 @@ mod tests {
         let searched = listed(&[], "size");
         assert_eq!((searched.expanded, searched.groups.len()), (true, 4));
         // Every section has some, each over a setting of its own if any.
-        for section in SECTIONS.iter().filter(|section| !section.keys.is_empty()) {
+        for section in SECTIONS {
             assert!(!section.groups.is_empty(), "{}", section.label);
             let mut over = section.groups.iter().filter_map(|(_, key)| *key);
             assert!(over.all(|key| section.keys.contains(&key)));
