@@ -530,6 +530,7 @@ mod tests {
                 "terminal.restore",
                 "terminal.shell",
                 "terminal.workingDirectory",
+                "updates.auto",
             ]
         );
         assert_eq!(

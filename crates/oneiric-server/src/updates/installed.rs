@@ -79,7 +79,10 @@ impl Updater for InstalledUpdater {
         let args =
             updater::recover_args(&self.installed.root, &self.state_dir, Some(NO_TRIAL_SECS));
         let spawn = Spawn::background(self.program()).args(args);
-        Box::pin(async move { run(spawn, RECOVER_NOW_TIMEOUT).await?.succeeded() })
+        Box::pin(async move {
+            let ran = run(spawn, RECOVER_NOW_TIMEOUT).await?;
+            ran.succeeded().map(drop)
+        })
     }
 
     fn hand_over(&self, version: String) -> Asked<()> {
@@ -186,8 +189,8 @@ pub async fn recover_at_start(
     let program = updater::program(root, &installed.version, UPDATER);
     let args = updater::recover_args(root, &launch.state_dir, None);
     let ran = run(Spawn::background(program).args(args), RECOVER_TIMEOUT).await?;
-    tracing::info!(updater = %ran.stdout.trim(), "an unfinished update was ended");
-    ran.succeeded()?;
+    let said = ran.succeeded()?;
+    tracing::info!(updater = %said.trim(), "an unfinished update was ended");
     match installed.current_version() {
         Some(version) if version != installed.version => {
             let pid = start_other(root, &version, launch)?;
@@ -224,9 +227,10 @@ struct Ran {
 }
 
 impl Ran {
-    fn succeeded(self) -> Result<(), String> {
+    /// What it printed, if it did what it was run for.
+    fn succeeded(self) -> Result<String, String> {
         if self.success {
-            Ok(())
+            Ok(self.stdout)
         } else {
             Err(self.problem())
         }
