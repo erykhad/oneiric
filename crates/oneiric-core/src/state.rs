@@ -98,6 +98,9 @@ pub struct Thread {
     pub turn: Option<CurrentTurn>,
     /// How the last turn ended, until the next one starts.
     pub last_outcome: Option<TurnOutcome>,
+    /// The last turn's number, if it ended by itself (nobody stopped it,
+    /// nor did the daemon's stop cut it off), until the next one starts.
+    pub ended: Option<u64>,
     /// Messages sent while a turn ran, in the order they go.
     pub queue: Vec<QueuedMessage>,
     /// How many messages were ever queued; the next is number
@@ -173,6 +176,17 @@ pub struct TerminalPlace {
 }
 
 impl Thread {
+    /// The turn whose end the user may want to be told of: the last one,
+    /// if it ended by itself and no queued message goes next. A turn's end
+    /// and what follows it are events of one commit, and clients get the
+    /// thread after each: the queue says what is about to follow.
+    pub fn ended_turn(&self) -> Option<u64> {
+        let goes_on = self.sending_queued
+            || self.queue.iter().any(|message| message.sending)
+            || (!self.queue_paused && !self.queue.is_empty());
+        self.ended.filter(|_| !goes_on)
+    }
+
     /// What it is doing, from its current turn; while none runs, how the
     /// last one ended, if it failed or a usage limit stopped it.
     pub fn status(&self) -> ThreadStatus {
@@ -321,6 +335,7 @@ impl State {
                         turns: 0,
                         turn: None,
                         last_outcome: None,
+                        ended: None,
                         queue: Vec::new(),
                         queued: 0,
                         queue_paused: false,
@@ -576,6 +591,7 @@ impl State {
                     thread.sending_queued = false;
                     thread.turns = thread.turns.max(*turn);
                     thread.last_outcome = None;
+                    thread.ended = None;
                     // The thread went on after its setup failed.
                     if let Some(worktree) = thread.worktree.as_mut() {
                         worktree.setup_failure = None;
@@ -746,6 +762,8 @@ impl State {
                     if *outcome != TurnOutcome::Completed {
                         thread.queue_paused = true;
                     }
+                    thread.ended = (!current.stopping && *outcome != TurnOutcome::Interrupted)
+                        .then_some(*turn);
                     thread.last_outcome = Some(outcome.clone());
                 }
             }

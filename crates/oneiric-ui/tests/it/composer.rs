@@ -102,6 +102,7 @@ fn the_row_appears_when_the_daemon_event_arrives(cx: &mut TestAppContext) {
     cx.update(|window, cx| {
         view.update(cx, |view, cx| {
             let thread = WireThread {
+                ended_turn: None,
                 created_by: None,
                 context: None,
                 effort: None,
@@ -296,6 +297,7 @@ fn a_sent_thread_is_selected_and_focused_when_it_arrives(cx: &mut TestAppContext
                 cx,
             );
             let thread = WireThread {
+                ended_turn: None,
                 created_by: None,
                 context: None,
                 effort: None,

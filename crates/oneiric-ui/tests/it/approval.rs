@@ -55,6 +55,7 @@ fn deny_answers_it_and_the_card_goes_when_the_row_says_so(cx: &mut TestAppContex
             view.command_outcome(id, CommandOutcome::Accepted, window, cx);
             view.upsert_thread(
                 &WireThread {
+                    ended_turn: None,
                     created_by: None,
                     context: None,
                     effort: None,

@@ -12,6 +12,7 @@
 //!             composer-typed, composer-rejected, composer-not-sent,
 //!             settings, settings-modified, settings-problems,
 //!             settings-disconnected, settings-search, settings-appearance,
+//!             settings-notifications,
 //!             settings-auto-resume, settings-auto-resume-off, auto-resume-menu,
 //!             settings-keymap, settings-keymap-recording, settings-keymap-refused,
 //!             settings-keymap-conflict, settings-keymap-changed,
@@ -145,6 +146,7 @@ const COMPONENTS: &str = "workspace, workspace-empty, first-run, project-without
                           composer-rejected, composer-not-sent, \
                           settings, settings-modified, settings-problems, \
                           settings-disconnected, settings-search, settings-appearance, \
+                          settings-notifications, \
                           settings-auto-resume, settings-auto-resume-off, auto-resume-menu, \
                           settings-keymap, settings-keymap-recording, settings-keymap-refused, \
                           settings-keymap-conflict, settings-keymap-changed, \
@@ -1230,6 +1232,7 @@ fn fixture(component: &str) -> Option<(WorkspaceModel, &'static str)> {
         "sidebar-archived-finishing" => {
             let mut model = WorkspaceModel::fixture_with_archived();
             model.upsert_thread(&WireThread {
+                ended_turn: None,
                 created_by: None,
                 context: None,
                 effort: None,
@@ -1278,6 +1281,7 @@ fn fixture(component: &str) -> Option<(WorkspaceModel, &'static str)> {
             let mut model = WorkspaceModel::fixture_with_projects();
             model.set_providers(&[claude_with_models()]);
             model.upsert_thread(&WireThread {
+                ended_turn: None,
                 created_by: None,
                 terminal: None,
                 context: None,

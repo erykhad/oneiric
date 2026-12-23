@@ -54,7 +54,7 @@ oneiric-core.workspace = true
 tempfile.workspace = true
 
 [target."cfg(windows)".dependencies]
-winsafe.workspace = true
+winsafe = { workspace = true, features = ["user"] }
 
 [build-dependencies]
 embed-resource = "3.0.12"

@@ -1258,6 +1258,12 @@ pub struct WireThread {
     /// What it is doing; left out while it is idle.
     #[serde(default, skip_serializing_if = "WireThreadStatus::is_idle")]
     pub status: WireThreadStatus,
+    /// The number of its last turn, once that has ended by itself (the user
+    /// did not stop it) and no queued message follows: what a client may
+    /// notify the user of, once for each number. How it ended is `status`:
+    /// `idle` for a turn that completed. Left out otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_turn: Option<u64>,
     /// The tool calls its agent waits for an answer to, oldest first; left
     /// out when there are none. While there are any, `status` is
     /// `needs_approval`.
@@ -1599,6 +1605,7 @@ mod tests {
     #[test]
     fn a_threads_status_is_on_its_row_unless_idle() {
         let thread = |status| WireThread {
+            ended_turn: None,
             created_by: None,
             context: None,
             effort: None,
@@ -1658,6 +1665,7 @@ mod tests {
     #[test]
     fn a_thread_needing_approval_lists_its_requests() {
         let thread = WireThread {
+            ended_turn: None,
             created_by: None,
             context: None,
             effort: None,
@@ -1793,6 +1801,7 @@ mod tests {
     #[test]
     fn a_threads_queue_is_on_its_row_unless_empty() {
         let thread = WireThread {
+            ended_turn: None,
             created_by: None,
             context: None,
             effort: None,
@@ -2111,6 +2120,7 @@ mod tests {
     #[test]
     fn ids_are_bare_numbers_on_the_wire() {
         let thread = WireThread {
+            ended_turn: None,
             created_by: None,
             context: None,
             effort: None,
@@ -2788,6 +2798,7 @@ mod tests {
             r#""allow_always""#
         );
         let thread = WireThread {
+            ended_turn: None,
             created_by: None,
             context: None,
             effort: None,

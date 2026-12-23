@@ -36,6 +36,7 @@ pub mod git_panel;
 pub mod keymap;
 pub mod mode_choice;
 pub mod model_choice;
+pub mod notifications;
 pub mod preferences;
 pub mod pull_request;
 pub mod pull_request_panel;

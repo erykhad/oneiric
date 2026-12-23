@@ -81,7 +81,21 @@ Source: "{#SourceDir}\oneiricd.exe"; DestDir: "{app}\versions\{#AppVersion}"; Fl
 Source: "{#SourceDir}\oneiric-updater.exe"; DestDir: "{app}\versions\{#AppVersion}"; Flags: ignoreversion
 
 [Icons]
-Name: "{autoprograms}\Oneiric"; Filename: "{app}\oneiric-launcher.exe"; WorkingDir: "{app}"
+; AppUserModelID is the identity the app gives itself (APP_ID in
+; crates/oneiric/src/notify.rs): with it Windows takes the shortcut and the
+; running window for one app, and shows its icon on the app's notifications.
+; AppUserModelToastActivatorCLSID (ACTIVATOR in notify/toasts.rs) has Windows
+; keep them in the notification center; no COM server has that id.
+Name: "{autoprograms}\Oneiric"; Filename: "{app}\oneiric-launcher.exe"; WorkingDir: "{app}"; \
+  AppUserModelID: "Oneiric.Oneiric"; \
+  AppUserModelToastActivatorCLSID: "C2A7D3F4-5B0E-4E39-9C61-8F1D7A64B2E5"
+
+[Registry]
+; The app writes these at each start (notify/toasts.rs): its name on
+; notifications, and that it opens the oneiric: links they carry. Setup only
+; removes them when oneiric is uninstalled.
+Root: HKCU; Subkey: "Software\Classes\AppUserModelId\Oneiric.Oneiric"; Flags: dontcreatekey uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\oneiric"; Flags: dontcreatekey uninsdeletekey
 
 [Run]
 ; version.json is switched in CurStepChanged below, where its result is checked.

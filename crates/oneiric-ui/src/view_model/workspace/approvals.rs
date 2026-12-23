@@ -212,7 +212,7 @@ pub(super) fn cards(
 }
 
 /// `text`'s first non-empty line, with an ellipsis if more follows.
-fn one_line(text: &str) -> String {
+pub(in crate::view_model) fn one_line(text: &str) -> String {
     let mut lines = text.trim().lines();
     let first = lines.next().unwrap_or_default().trim_end();
     if lines.next().is_some() {

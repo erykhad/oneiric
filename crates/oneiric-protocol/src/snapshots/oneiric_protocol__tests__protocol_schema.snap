@@ -7830,6 +7830,15 @@ expression: json_schema()
               "null"
             ]
           },
+          "ended_turn": {
+            "description": "The number of its last turn, once that has ended by itself (the user\ndid not stop it) and no queued message follows: what a client may\nnotify the user of, once for each number. How it ended is `status`:\n`idle` for a turn that completed. Left out otherwise.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "git": {
             "anyOf": [
               {
