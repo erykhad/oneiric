@@ -140,6 +140,10 @@ impl AppView {
                 {
                     this.commands.watch_pull_requests(followed);
                 }
+                // And whatever showed another project.
+                if let Some(project_id) = workspace.update(cx, |view, _| view.follow_open_items()) {
+                    this.commands.watch_open_items(project_id);
+                }
             }),
             // Which key a shortcut is depends on the keyboard's layout.
             cx.on_keyboard_layout_change(|cx| keymap::set(keymap::current(cx), cx)),
@@ -711,6 +715,9 @@ impl AppView {
             Update::PullRequests { thread_id, list } => self
                 .workspace
                 .update(cx, |view, cx| view.pull_requests(thread_id, list, cx)),
+            Update::OpenItems { project_id, items } => self
+                .workspace
+                .update(cx, |view, cx| view.set_open_items(project_id, items, cx)),
             Update::PullRequestActed { key, id, outcome } => {
                 self.workspace.update(cx, |view, cx| {
                     view.pull_request_acted(key, id, outcome, cx);
@@ -832,6 +839,9 @@ impl AppView {
                 self.commands.draft_commit_message(*thread_id);
             }
             WorkspaceEvent::RefreshPullRequests => self.commands.refresh_pull_requests(),
+            WorkspaceEvent::ReadMoreOpenItems { project_id, kind } => {
+                self.commands.read_more_open_items(*project_id, *kind);
+            }
             WorkspaceEvent::ActOnPullRequest(request) => {
                 if let Err(reason) = self.commands.act_on_pull_request(request.clone()) {
                     let (key, id) = ((request.thread_id, request.number), request.id);

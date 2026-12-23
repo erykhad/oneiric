@@ -34,6 +34,9 @@
 //!   deletes it, after a dialog that says what goes and what stays
 //!   ([`crate::view_model::DeletePrompt`]), as Del ([`Delete`]) does for
 //!   the selected thread.
+//!   Under the list, over a line that is dragged to resize it, the open
+//!   pull requests and issues of the project shown (`open_items`), while
+//!   its repository is on GitHub.
 //! - Centre: the selected thread's conversation (`conversation`: its
 //!   turns as rows in a virtualized list, the newest at the bottom), with
 //!   the composer that sends it a message at the bottom and, over it, a
@@ -70,6 +73,8 @@ mod commits;
 mod composer;
 mod conversation;
 mod git;
+mod model_picker;
+mod open_items;
 mod pull_requests;
 pub mod settings;
 mod start_from;
@@ -106,7 +111,7 @@ use gpui_component::input::{
 };
 use gpui_component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_component::popover::Popover;
-use gpui_component::resizable::{ResizableState, h_resizable, resizable_panel};
+use gpui_component::resizable::{ResizableState, h_resizable, resizable_panel, v_resizable};
 use gpui_component::{
     Icon, IconName, Sizable as _, VirtualListScrollHandle, WindowExt as _, v_virtual_list,
 };
@@ -196,6 +201,12 @@ pub enum WorkspaceEvent {
     /// Read the pull requests again now: every thread's, and the Pull
     /// requests panel's own.
     RefreshPullRequests,
+    /// Read the next page of a kind of `project_id`'s open items; it
+    /// arrives through [`WorkspaceView::set_open_items`].
+    ReadMoreOpenItems {
+        project_id: ProjectId,
+        kind: oneiric_protocol::open_items::WireOpenItemKind,
+    },
     /// Comment on, edit, review, merge or close a pull request of a
     /// thread's; what
     /// became of it arrives through [`WorkspaceView::pull_request_acted`].
@@ -516,8 +527,10 @@ const LEFT_MAX_WIDTH: Pixels = px(800.);
 const RIGHT_WIDTH: Pixels = px(400.);
 const RIGHT_MIN_WIDTH: Pixels = px(280.);
 const RIGHT_MAX_WIDTH: Pixels = px(540.);
-/// The space over the sidebar's first row.
-const SIDEBAR_LIST_TOP: Pixels = px(2.);
+/// The space over the sidebar's first row, and over each later group's
+/// header, as the design's.
+const SIDEBAR_LIST_TOP: Pixels = px(6.);
+const GROUP_GAP: Pixels = px(4.);
 /// The composer's widest, and its insets: the field's 14 at the sides,
 /// 10 over it and 4 under; the toolbar's 6.
 const COMPOSER_MAX_WIDTH: Pixels = px(760.);
@@ -562,6 +575,8 @@ pub struct WorkspaceView {
     rename: Entity<InputState>,
     /// The draft's issue or base branch list, while one is open.
     start_list: Option<start_from::OpenStartList>,
+    /// The composer's model picker, while it is open.
+    model_picker: Option<model_picker::OpenModelPicker>,
     /// The search waiting for typing to pause; replaced on every change.
     _start_search_timer: Task<()>,
     /// The placeholder the draft's composer was last given.
@@ -585,6 +600,9 @@ pub struct WorkspaceView {
     /// The sidebar's and the rest's widths, so the title bar's part over
     /// the sidebar is as wide as the sidebar.
     panes: Entity<ResizableState>,
+    /// The heights of the sidebar's threads and of the open items under
+    /// them, kept while those are hidden.
+    sidebar_panes: Entity<ResizableState>,
     /// The conversation's list: where it is scrolled, and its rows'
     /// heights.
     conversation: ListState,
@@ -692,6 +710,7 @@ impl WorkspaceView {
             message_placeholder: MESSAGE_PLACEHOLDER,
             rename,
             start_list: None,
+            model_picker: None,
             _start_search_timer: Task::ready(()),
             draft_placeholder: TASK_PLACEHOLDER.into(),
             focus: cx.focus_handle(),
@@ -701,6 +720,7 @@ impl WorkspaceView {
             menu_bar: MenuBar::default(),
             app_menu: None,
             panes: cx.new(|_| ResizableState::default()),
+            sidebar_panes: cx.new(|_| ResizableState::default()),
             conversation: {
                 let list = ListState::new(0, ListAlignment::Top, conversation::OVERDRAW);
                 list.set_follow_mode(FollowMode::Tail);
@@ -856,6 +876,23 @@ impl WorkspaceView {
     /// that changed; see [`WorkspaceModel::follow_pull_requests`].
     pub fn follow_pull_requests(&mut self) -> Option<Followed> {
         self.model.follow_pull_requests()
+    }
+
+    /// Follow the open items of the project shown, if that changed; see
+    /// [`WorkspaceModel::follow_open_items`].
+    pub fn follow_open_items(&mut self) -> Option<Option<ProjectId>> {
+        self.model.follow_open_items()
+    }
+
+    /// A project's open pull requests and issues came.
+    pub fn set_open_items(
+        &mut self,
+        project_id: ProjectId,
+        items: oneiric_protocol::open_items::WireOpenItems,
+        cx: &mut Context<Self>,
+    ) {
+        self.model.set_open_items(project_id, items);
+        cx.notify();
     }
 
     /// A thread's pull requests came, for the Pull requests panel.
@@ -1615,15 +1652,22 @@ impl WorkspaceView {
     /// The window's title bar: over the sidebar (while it is shown) the
     /// search box that opens the command palette, then the app's menu (on
     /// macOS the system's menu bar has it), the title of what the centre
-    /// shows, and the account.
+    /// shows (hidden while the menus' names show, as Zed's title bar hides
+    /// its project), and the account.
     fn render_title_bar(&mut self, cx: &mut Context<Self>) -> TitleBar {
         let bar = self
             .render_app_menu(cx)
             .into_iter()
             .fold(TitleBar::new(), TitleBar::start)
-            .title(self.model.title())
-            .after_title(self.render_checkout(cx))
             .end(self.render_account(cx));
+        // The menus' names take the room of the title and of the checkout
+        // after it while they show.
+        let bar = if self.menu_bar.is_expanded() {
+            bar
+        } else {
+            bar.title(self.model.title())
+                .after_title(self.render_checkout(cx))
+        };
         // The sidebar's width as last laid out, which is zero on the frame
         // it comes back on (the model then remembers the width it had).
         let measured = self
@@ -1809,6 +1853,7 @@ impl WorkspaceView {
             ),
             Icon::empty().path(PANEL_RIGHT_ICON),
         )
+        .control_size(ControlSize::Chip)
         .toggle_state(self.model.shows_panel(RightPanel::Review))
         .on_click(cx.listener(|this, _, _window, cx| {
             this.model.toggle_panel(RightPanel::Review);
@@ -1828,6 +1873,7 @@ impl WorkspaceView {
             ),
             Icon::empty().path(SUBAGENTS_ICON),
         )
+        .control_size(ControlSize::Chip)
         .badge(subagents.badge())
         .toggle_state(self.model.shows_panel(RightPanel::Subagents))
         .on_click(cx.listener(|this, _, _window, cx| {
@@ -1847,6 +1893,7 @@ impl WorkspaceView {
             ),
             Icon::empty().path(pull_requests::PULL_REQUEST_ICON),
         )
+        .control_size(ControlSize::Chip)
         .toggle_state(self.model.shows_panel(RightPanel::PullRequests))
         .on_click(cx.listener(|this, _, _window, cx| {
             this.model.toggle_panel(RightPanel::PullRequests);
@@ -1854,12 +1901,13 @@ impl WorkspaceView {
         }))
     }
 
-    fn render_sidebar(&self, cx: &mut Context<Self>) -> Pane {
+    fn render_sidebar(&self, window: &Window, cx: &mut Context<Self>) -> Pane {
         let add_project = |id: &'static str, cx: &mut Context<Self>| {
             IconButton::new(
                 Tag::new(id, Role::Button, ADD_PROJECT_LABEL),
                 Icon::empty().path(FOLDER_PLUS_ICON),
             )
+            .control_size(ControlSize::Chip)
             .on_click(cx.listener(|this, _, window, cx| this.pick_project_folder(window, cx)))
         };
 
@@ -1897,7 +1945,13 @@ impl WorkspaceView {
                     .model
                     .entries()
                     .iter()
-                    .map(|entry| size(px(0.), entry_height(entry).height()))
+                    .enumerate()
+                    .map(|(index, entry)| {
+                        size(
+                            px(0.),
+                            entry_gap(index, entry) + entry_height(entry).height(),
+                        )
+                    })
                     .collect::<Vec<Size<Pixels>>>();
                 v_virtual_list(
                     cx.entity(),
@@ -1907,7 +1961,7 @@ impl WorkspaceView {
                         range
                             .filter_map(|index| {
                                 let entry = this.model.entries().get(index)?.clone();
-                                Some(sidebar_row(entry, &this.rename, cx))
+                                Some(sidebar_row(index, entry, &this.rename, cx))
                             })
                             .collect::<Vec<_>>()
                     },
@@ -1926,6 +1980,7 @@ impl WorkspaceView {
             ),
             Icon::empty().path(PANEL_LEFT_ICON),
         )
+        .control_size(ControlSize::Chip)
         .on_click(cx.listener(|this, _, _window, cx| this.toggle_sidebar(cx)));
         let archived = IconButton::new(
             Tag::new(
@@ -1935,6 +1990,7 @@ impl WorkspaceView {
             ),
             Icon::empty().path(CLOCK_ICON),
         )
+        .control_size(ControlSize::Chip)
         // Nothing to show while nothing is archived (the archive closes
         // when its last row leaves).
         .disabled(!self.model.has_archived())
@@ -1960,16 +2016,27 @@ impl WorkspaceView {
         } else {
             Pane::new()
         };
-        pane.body(
-            div()
-                .flex_1()
-                .min_h_0()
-                .flex()
-                .flex_col()
-                .pt(SIDEBAR_LIST_TOP)
-                .child(list),
-        )
-        .footer(
+        let list = div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .pt(SIDEBAR_LIST_TOP)
+            .child(list);
+        let body = match self.render_open_items(cx) {
+            Some(open_items) => v_resizable("sidebar-panes")
+                .with_state(&self.sidebar_panes)
+                .child(resizable_panel().child(list))
+                .child(
+                    resizable_panel()
+                        .size(open_items::HEIGHT)
+                        .size_range(open_items::LEAST..open_items::most(window))
+                        .fixed()
+                        .child(open_items),
+                )
+                .into_any_element(),
+            None => list.into_any_element(),
+        };
+        pane.body(div().flex_1().min_h_0().child(body)).footer(
             StatusBar::pane()
                 .start(collapse)
                 .start(archived)
@@ -2271,8 +2338,8 @@ impl WorkspaceView {
 
     /// The window's status bar: while the sidebar is collapsed, the button
     /// that brings it back; what is wrong, in its tone, when anything is;
-    /// the Claude usage meter, while there is usage to show; the button
-    /// that shows or hides the right pane at its end. The meter's
+    /// the Claude usage meter, while there is usage to show; at its end the
+    /// terminal's button, then, after a line, the right pane's. The meter's
     /// countdowns stay true because the view hands the model the time
     /// every [`AGE_TICK`].
     fn render_status_bar(&self, cx: &mut Context<Self>) -> StatusBar {
@@ -2281,6 +2348,7 @@ impl WorkspaceView {
                 Tag::new(selector::SIDEBAR_TOGGLE, Role::Button, EXPAND_SIDEBAR_LABEL),
                 Icon::empty().path(PANEL_LEFT_ICON),
             )
+            .control_size(ControlSize::Chip)
             .on_click(cx.listener(|this, _, _window, cx| this.toggle_sidebar(cx)))
         });
         let problem = self.model.banner().map(|banner| {
@@ -2306,7 +2374,7 @@ impl WorkspaceView {
             None => bar,
         };
         let bar = match self.terminal_toggle(cx) {
-            Some(toggle) => bar.end(toggle),
+            Some(toggle) => bar.end(toggle).end_divider(cx),
             None => bar,
         };
         bar.end(self.subagents_toggle(cx))
@@ -2552,6 +2620,15 @@ fn entry_height(entry: &SidebarEntry) -> RowHeight {
     }
 }
 
+/// The space over a sidebar row: a group's header stands a little apart
+/// from the threads over it; the first row, `index` 0, has none over it.
+fn entry_gap(index: usize, entry: &SidebarEntry) -> Pixels {
+    match entry {
+        SidebarEntry::Group { .. } if index > 0 => GROUP_GAP,
+        _ => px(0.),
+    }
+}
+
 /// One sidebar row: "No threads yet" under a project with none, a project
 /// (its folder, unless it is "No project", then its name, its chevron after
 /// the name on hover; click to show or hide its threads; `+`, always shown,
@@ -2561,12 +2638,14 @@ fn entry_height(entry: &SidebarEntry) -> RowHeight {
 /// and archives (or unarchives) from its context menu, and while it is
 /// being renamed shows the `rename` field in its label's place.
 fn sidebar_row(
+    index: usize,
     entry: SidebarEntry,
     rename: &Entity<InputState>,
     cx: &mut Context<WorkspaceView>,
 ) -> AnyElement {
     let view = cx.entity().downgrade();
     let height = entry_height(&entry);
+    let gap = entry_gap(index, &entry);
     let row = match entry {
         SidebarEntry::NoThreads { group } => {
             return PlaceholderRow::new(Tag::new(
@@ -2749,7 +2828,7 @@ fn sidebar_row(
                 ))
         }
     };
-    row.into_any_element()
+    div().pt(gap).child(row).into_any_element()
 }
 
 /// One of the app's menus by name, in the title bar while a menu is open:
@@ -2897,6 +2976,17 @@ fn auto_resume_items(
     menu
 }
 
+/// A line where a searchable list's rows would be, or under them.
+fn note(text: SharedString, cx: &App) -> impl IntoElement + use<> {
+    div()
+        .w_full()
+        .px_3()
+        .py_2()
+        .typography(TextSize::Meta, cx)
+        .text_color(cx.colors().color(Color::Muted))
+        .child(text)
+}
+
 /// A menu item of `title` with what it means under it, muted.
 fn described_item(
     title: impl Into<SharedString>,
@@ -3000,6 +3090,7 @@ impl Render for WorkspaceView {
         self.sync_message_draft(window, cx);
         self.sync_message_placeholder(window, cx);
         self.sync_start_pickers(window, cx);
+        self.sync_model_picker();
         // The projects and the archive share the list: one does not keep
         // where the other was scrolled to.
         if self.model.archived_open() != self.sidebar_shows_archive {
@@ -3059,7 +3150,7 @@ impl Render for WorkspaceView {
                     .size_range(LEFT_MIN_WIDTH..LEFT_MAX_WIDTH)
                     .fixed()
                     .visible(self.model.sidebar_shown())
-                    .child(self.render_sidebar(cx)),
+                    .child(self.render_sidebar(window, cx)),
             )
             .child(resizable_panel().child(main));
         div()

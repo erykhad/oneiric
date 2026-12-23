@@ -7,7 +7,11 @@
 //! are dropped) and what is picked, and says what the new thread starts
 //! from.
 
-use oneiric_protocol::start::{WireIssueRef, WireStartFrom, WireStartKind, WireStartPoint};
+use oneiric_protocol::start::{
+    WireBranchCommit, WireIssueRef, WireStartFrom, WireStartKind, WireStartPoint,
+};
+
+use super::commits::relative_time;
 
 /// The two searchable pickers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -61,13 +65,53 @@ pub struct StartRow {
     pub number: Option<String>,
     /// The issue's title or the branch's name.
     pub label: String,
-    /// Where a branch is, or that it is the default; empty for an issue.
-    pub note: &'static str,
+    /// Where a branch is, or that it is the default; `None` for an issue.
+    pub place: Option<BranchPlace>,
+    /// The commit a branch is at, if it is known.
+    pub commit: Option<WireBranchCommit>,
     /// It is what is picked now.
     pub checked: bool,
     /// It can be picked: not while it answers an earlier search than what
     /// is typed now, so Enter picks nothing the user has not seen.
     pub enabled: bool,
+}
+
+/// Where a base branch is, which its icon shows and its section says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BranchPlace {
+    /// Where a new branch starts unless another is picked; over the rest.
+    Default,
+    Local,
+    Remote,
+}
+
+impl BranchPlace {
+    /// The section it is listed in, as Zed's branch picker names them.
+    pub fn section(self) -> Option<&'static str> {
+        match self {
+            BranchPlace::Default => None,
+            BranchPlace::Local => Some("Local branches"),
+            BranchPlace::Remote => Some("Remote branches"),
+        }
+    }
+}
+
+impl StartRow {
+    /// The line under a branch's name, in the parts a dot sets apart, as
+    /// Zed's branch picker has it: who committed to it last, when, and
+    /// what. Empty for an issue.
+    pub fn detail(&self, now_ms: u64, utc_offset_ms: i64) -> Vec<String> {
+        match (&self.commit, self.place) {
+            (Some(commit), _) => vec![
+                commit.author.clone(),
+                relative_time(commit.committed_at_ms, now_ms, utc_offset_ms),
+                commit.subject.clone(),
+            ],
+            (None, Some(BranchPlace::Default)) => vec![DEFAULT_BASE_DETAIL.to_owned()],
+            (None, Some(_)) => vec![NO_COMMIT.to_owned()],
+            (None, None) => Vec::new(),
+        }
+    }
 }
 
 /// What the daemon found for a search.
@@ -92,6 +136,9 @@ pub enum NoStartPoints {
 
 /// The base branch while the daemon has not said which is the default.
 const DEFAULT_BASE: &str = "Default base";
+/// Under the default branch, and under one whose commit is not known.
+const DEFAULT_BASE_DETAIL: &str = "The default branch";
+const NO_COMMIT: &str = "No commits found";
 /// The issue picker with nothing picked, and the row that unpicks one.
 const ISSUE_LABEL: &str = "Issue";
 const NO_ISSUE: &str = "No issue";
@@ -273,7 +320,8 @@ impl StartPicker {
                 pick: StartPick::NoIssue,
                 number: None,
                 label: NO_ISSUE.to_owned(),
-                note: "",
+                place: None,
+                commit: None,
                 checked: false,
                 enabled: true,
             }),
@@ -281,12 +329,14 @@ impl StartPicker {
                 pick: StartPick::DefaultBase,
                 number: None,
                 label: self.default_base().to_owned(),
-                note: "default",
+                place: Some(BranchPlace::Default),
+                commit: None,
                 checked: self.base.is_none(),
                 enabled: true,
             }),
             StartList::Issues | StartList::Bases => {}
         }
+        // As the daemon ordered them: local branches, then origin's.
         rows.extend(found.points.iter().filter_map(|point| match point {
             WireStartPoint::Issue { number, title, .. } => {
                 let issue = WireIssueRef {
@@ -298,16 +348,26 @@ impl StartPicker {
                     pick: StartPick::Issue(issue),
                     number: Some(format!("#{number}")),
                     label: title.clone(),
-                    note: "",
+                    place: None,
+                    commit: None,
                     enabled,
                 })
             }
-            WireStartPoint::Branch { name, local } => Some(StartRow {
+            WireStartPoint::Branch {
+                name,
+                local,
+                commit,
+            } => Some(StartRow {
                 checked: self.base.as_ref() == Some(name),
                 pick: StartPick::Base(name.clone()),
                 number: None,
                 label: name.clone(),
-                note: if *local { "local" } else { "origin" },
+                place: Some(if *local {
+                    BranchPlace::Local
+                } else {
+                    BranchPlace::Remote
+                }),
+                commit: commit.clone(),
                 enabled,
             }),
             // Neither list asks for pull requests.
@@ -421,6 +481,7 @@ mod tests {
         WireStartPoint::Branch {
             name: name.into(),
             local,
+            commit: None,
         }
     }
 
@@ -432,11 +493,11 @@ mod tests {
         })
     }
 
-    fn labels(picker: &StartPicker, list: StartList) -> Vec<(String, &'static str, bool)> {
+    fn labels(picker: &StartPicker, list: StartList) -> Vec<(String, BranchPlace, bool)> {
         picker
             .rows(list)
             .into_iter()
-            .map(|row| (row.label, row.note, row.checked))
+            .map(|row| (row.label, row.place.unwrap(), row.checked))
             .collect()
     }
 
@@ -459,9 +520,9 @@ mod tests {
         assert_eq!(
             labels(&picker, StartList::Bases),
             [
-                ("origin/main".to_owned(), "default", true),
-                ("main".to_owned(), "local", false),
-                ("release/2".to_owned(), "origin", false),
+                ("origin/main".to_owned(), BranchPlace::Default, true),
+                ("main".to_owned(), BranchPlace::Local, false),
+                ("release/2".to_owned(), BranchPlace::Remote, false),
             ]
         );
         picker.pick(StartPick::Base("release/2".into()));
@@ -477,11 +538,54 @@ mod tests {
         picker.found(typed, ok(None, vec![branch("main", true)]));
         assert_eq!(
             labels(&picker, StartList::Bases),
-            [("main".to_owned(), "local", false)]
+            [("main".to_owned(), BranchPlace::Local, false)]
         );
         assert_eq!(picker.label(StartList::Bases), "release/2");
         picker.pick(StartPick::DefaultBase);
         assert_eq!(picker.worktree_start(), WireStartFrom::DefaultBranch);
+    }
+
+    /// As Zed's branch picker: local branches over origin's, each with its
+    /// last commit.
+    #[test]
+    fn a_branch_says_who_committed_to_it_last_when_and_what() {
+        const DAY: u64 = 24 * 60 * 60 * 1000;
+        let with_commit = |name: &str, local| WireStartPoint::Branch {
+            name: name.into(),
+            local,
+            commit: Some(WireBranchCommit {
+                author: "Ana".into(),
+                committed_at_ms: 100 * DAY,
+                subject: "Cut 2.0".into(),
+            }),
+        };
+        let mut picker = StartPicker::default();
+        let search = picker.first_search().unwrap();
+        picker.found(
+            search.id,
+            ok(
+                Some("origin/main"),
+                vec![with_commit("main", true), with_commit("release/2", false)],
+            ),
+        );
+        let rows = picker.rows(StartList::Bases);
+        let shown: Vec<_> = rows
+            .iter()
+            .map(|row| (row.label.as_str(), row.place.unwrap().section()))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("origin/main", None),
+                ("main", Some("Local branches")),
+                ("release/2", Some("Remote branches")),
+            ]
+        );
+        assert_eq!(
+            rows[1].detail(103 * DAY, 0),
+            ["Ana", "3 days ago", "Cut 2.0"]
+        );
+        assert_eq!(rows[0].detail(103 * DAY, 0), ["The default branch"]);
     }
 
     #[test]
@@ -549,7 +653,7 @@ mod tests {
         assert_ne!(bases.id, issues.id);
         picker.found(issues.id, ok(None, vec![issue(12345, "CSV")]));
         picker.found(bases.id, ok(None, vec![branch("main", true)]));
-        assert_eq!(labels(&picker, StartList::Issues).len(), 1);
+        assert_eq!(picker.rows(StartList::Issues).len(), 1);
         assert_eq!(labels(&picker, StartList::Bases).len(), 2);
     }
 

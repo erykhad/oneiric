@@ -69,7 +69,14 @@ pub enum WireStartKind {
 pub enum WireStartPoint {
     /// A branch to check out or to branch from: local, or only
     /// `origin`'s.
-    Branch { name: String, local: bool },
+    Branch {
+        name: String,
+        local: bool,
+        /// The commit it is at, as last fetched for one only `origin` has;
+        /// left out when git did not say.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        commit: Option<WireBranchCommit>,
+    },
     /// An open pull request; its head branch `branch` is checked out.
     /// One `from_fork` has its head in a fork, which cannot be checked
     /// out yet.
@@ -86,4 +93,15 @@ pub enum WireStartPoint {
         title: String,
         branch: String,
     },
+}
+
+/// The commit a branch is at, for people telling branches apart.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WireBranchCommit {
+    /// Its author's name.
+    pub author: String,
+    /// When it was committed, in milliseconds since the Unix epoch.
+    pub committed_at_ms: u64,
+    /// Its message's first line.
+    pub subject: String,
 }

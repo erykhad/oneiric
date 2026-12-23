@@ -684,6 +684,7 @@ impl WorkspaceView {
                 Tag::new(selector::TERMINAL_TOGGLE, Role::Button, TOGGLE_LABEL),
                 Icon::empty().path(super::TERMINAL_ICON),
             )
+            .control_size(ControlSize::Chip)
             .tooltip_with_action(TOGGLE_LABEL, &ToggleTerminal, super::KEY_CONTEXT)
             .toggle_state(terminals.is_open(thread_id))
             .on_click(cx.listener(|this, _, window, cx| {

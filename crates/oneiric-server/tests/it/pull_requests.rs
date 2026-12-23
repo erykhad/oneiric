@@ -607,3 +607,53 @@ async fn a_pull_request_is_commented_on_and_merged_through_gh() {
         Reply::Failed("Head branch was modified. Review and try the merge again.".into())
     );
 }
+
+/// A thread whose branch goes to a fork can still open a pull request of
+/// the repository `origin` points at, as the sidebar lists them: the
+/// number is that repository's, and so is what is done to it.
+#[tokio::test]
+async fn a_pull_request_of_origin_opens_whatever_the_branch_is_pushed_to() {
+    let folder = tempfile::tempdir().unwrap();
+    let root = repository(folder.path(), "ours", REMOTE, "eng-412");
+    let fork = "https://github.com/octocat/oneiric";
+    git(&root, &["remote", "add", "fork", fork]);
+    git(&root, &["config", "branch.eng-412.remote", "fork"]);
+    let merge = "refs/heads/eng-412";
+    git(&root, &["config", "branch.eng-412.merge", merge]);
+    let gh = recorded_gh();
+    let daemon = TestDaemon::start_with_github(gh.clone()).await;
+    let mut client = connect(&daemon).await;
+    let thread = thread_in(&mut client, &root, 1).await;
+
+    client
+        .watch_pull_requests(Some(thread), Some(75), false)
+        .await
+        .unwrap();
+    let theirs = view_of(&mut client, thread, 75).await;
+    assert_eq!(theirs.pull_request, None, "the fork has none");
+
+    client
+        .watch_pull_request_of_origin(thread, 75, false)
+        .await
+        .unwrap();
+    let view = view_of(&mut client, thread, 75).await;
+    let repository = view.pull_request.unwrap().repository;
+    assert_eq!(repository.owner, "erykhad");
+
+    let cancel = || WirePullRequestAction::CancelMergeWhenReady;
+    client
+        .act_on_pull_request(thread, repository, 75, cancel(), ())
+        .await
+        .unwrap();
+    assert_eq!(reply(&mut client).await, Reply::Accepted);
+    let elsewhere = WireGithubRepository {
+        owner: "acme".into(),
+        name: "web".into(),
+    };
+    client
+        .act_on_pull_request(thread, elsewhere, 75, cancel(), ())
+        .await
+        .unwrap();
+    assert!(matches!(reply(&mut client).await, Reply::Rejected(_)));
+    assert_eq!(gh.actions().len(), 1);
+}

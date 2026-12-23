@@ -14,6 +14,7 @@ mod git_actions;
 mod git_commits;
 mod git_status;
 mod github;
+mod open_items;
 mod project_settings;
 mod pull_requests;
 mod self_update;

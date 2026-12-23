@@ -38,7 +38,7 @@ pub use background::BackgroundFetch;
 pub use commits::{Author, BranchCommit, BranchCommits, MAX_HISTORY};
 pub use push_target::{PushTarget, WorktreeTargets};
 pub use snapshots::{FileChanges, MAX_BRANCHES, MAX_COMMITS, Sources, TurnPoint, turn_ref};
-pub use start::{BranchRef, Checkout, ORIGIN};
+pub use start::{BranchRef, Checkout, ORIGIN, TipCommit};
 pub use status::{
     ChangeKind, ChangedFile, LineCounts, MAX_FILES, RepoStatus, Staging, Status, Upstream,
 };

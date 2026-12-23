@@ -69,8 +69,11 @@ fn the_hamburger_shows_the_menus_while_one_is_open(cx: &mut TestAppContext) {
     let (_view, _recorder, cx) = open(cx, WorkspaceModel::fixture_with_projects());
     assert!(cx.debug_bounds(selector::APP_MENU).is_some());
     assert!(!menu_shown(cx, "File"));
+    assert!(cx.debug_bounds(selector::TITLE).is_some());
 
     click(cx, selector::APP_MENU);
+    // They take the title's room.
+    assert!(cx.debug_bounds(selector::TITLE).is_none());
     for menu in ["File", "Edit", "View", "Thread"] {
         assert!(menu_shown(cx, menu), "{menu}");
     }
@@ -80,6 +83,23 @@ fn the_hamburger_shows_the_menus_while_one_is_open(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert!(!menu_shown(cx, "File"));
     assert!(cx.debug_bounds(selector::APP_MENU).is_some());
+    assert!(cx.debug_bounds(selector::TITLE).is_some());
+}
+
+/// The thread's branch after the title gives way to the menus too, as
+/// Zed's project and branch do.
+#[gpui::test]
+fn the_branch_hides_while_the_menus_show(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_menus(app_menus()));
+    let model = WorkspaceModel::fixture_changes("changes-list").unwrap();
+    let (_view, _recorder, cx) = open(cx, model);
+    assert!(cx.debug_bounds(selector::TITLE_BAR_BRANCH).is_some());
+
+    click(cx, selector::APP_MENU);
+    assert!(cx.debug_bounds(selector::TITLE_BAR_BRANCH).is_none());
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds(selector::TITLE_BAR_BRANCH).is_some());
 }
 
 /// The menus the app sets are the ones the title bar shows, and their

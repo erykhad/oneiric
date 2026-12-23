@@ -8,37 +8,53 @@
 //! The words, the rows and what is picked come from
 //! [`crate::view_model::start_from`]; the view draws them, waits for
 //! typing to pause before it searches, and emits
-//! [`WorkspaceEvent::FindStartPoints`].
+//! [`WorkspaceEvent::FindStartPoints`]. A branch's row is Zed's branch
+//! picker's: its name over who committed to it last, when and what, local
+//! branches apart from remote ones.
 
 use std::time::Duration;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    Anchor, AnyElement, App, AppContext as _, Context, Entity, Focusable as _, IntoElement,
+    Anchor, AnyElement, AppContext as _, Context, Entity, Focusable as _, IntoElement,
     ParentElement, Pixels, Role, SharedString, StatefulInteractiveElement as _, Styled, WeakEntity,
     Window, div, px,
 };
-use gpui_component::command::{Command, CommandItem, CommandState};
+use gpui_component::command::{Command, CommandGroup, CommandItem, CommandState};
 use gpui_component::menu::DropdownMenu as _;
 use gpui_component::popover::Popover;
 use gpui_component::tooltip::Tooltip;
-use gpui_component::{Disableable as _, IndexPath};
+use gpui_component::{Disableable as _, Icon, IndexPath};
 use oneiric_protocol::ProjectId;
 
-use super::{WorkspaceEvent, WorkspaceView, described_item};
+use super::{WorkspaceEvent, WorkspaceView, described_item, note};
 use crate::components::{MenuTrigger, TriggerFace};
 use crate::elements::{Tag, selector};
-use crate::theme::{ActiveColors as _, Color, ControlSize, StyledTypography as _, TextSize};
-use crate::view_model::start_from::{StartList, StartRow, StartSearch};
+use crate::theme::{
+    ActiveColors as _, Color, ControlSize, IconSize, StyledTypography as _, TextSize,
+};
+use crate::view_model::Tone;
+use crate::view_model::start_from::{BranchPlace, StartList, StartRow, StartSearch};
 
 const ISSUE_ICON: &str = "icons/circle.svg";
 const GIT_BRANCH_ICON: &str = "icons/git-branch.svg";
 const FOLDER_ICON: &str = "icons/folder.svg";
+const CHECK_ICON: &str = "icons/check.svg";
+/// A remote branch's icon: its host's, or any other's.
+const GITHUB_ICON: &str = "icons/brand-github.svg";
+const SERVER_ICON: &str = "icons/server.svg";
 const CURRENT_CHECKOUT: &str = "Current checkout";
 const NEW_WORKTREE: &str = "New worktree";
-/// A list's width, and its rows' height before it scrolls.
+/// A list's width, and its rows' height before it scrolls: the issues',
+/// and the branches', as wide as Zed's branch picker when it drops down
+/// from a button (20 rems; its modal is 34).
 const LIST_WIDTH: Pixels = px(340.);
 const LIST_MAX_HEIGHT: Pixels = px(240.);
+const BRANCHES_WIDTH: Pixels = px(320.);
+const BRANCHES_MAX_HEIGHT: Pixels = px(320.);
+/// What a branch's two lines take back of a [`CommandItem`]'s padding (6),
+/// to have that of Zed's rows (4).
+const BRANCH_INSET: Pixels = px(-2.);
 /// The space over the row under the composer.
 const PLACE_ROW_TOP: Pixels = px(4.);
 /// How long typing must pause before the daemon is asked: a search costs
@@ -151,7 +167,10 @@ impl WorkspaceView {
         Popover::new(SharedString::from(format!("{selector}-list")))
             .anchor(anchor)
             .p_0()
-            .w(LIST_WIDTH)
+            .w(match list {
+                StartList::Issues => LIST_WIDTH,
+                StartList::Bases => BRANCHES_WIDTH,
+            })
             .open(open.is_some())
             .on_open_change({
                 let view = view.clone();
@@ -171,6 +190,15 @@ impl WorkspaceView {
                 let rows = picker.rows(list);
                 let empty = SharedString::from(picker.empty_text(list));
                 let problem = picker.problem(list).map(str::to_owned);
+                let branches = BranchRows {
+                    now_ms: self.model.now_ms(),
+                    utc_offset_ms: self.model.utc_offset_ms(),
+                    remote_icon: if self.model.on_github() {
+                        GITHUB_ICON
+                    } else {
+                        SERVER_ICON
+                    },
+                };
                 popover
                     .track_focus(&state.focus_handle(cx))
                     .content(move |_, _, _| {
@@ -180,6 +208,7 @@ impl WorkspaceView {
                             rows.clone(),
                             empty.clone(),
                             problem.clone(),
+                            branches,
                             view.clone(),
                         )
                     })
@@ -284,10 +313,23 @@ fn start_list(
     rows: Vec<StartRow>,
     empty: SharedString,
     problem: Option<String>,
+    branches: BranchRows,
     view: WeakEntity<WorkspaceView>,
 ) -> impl IntoElement + use<> {
-    let picks: Vec<_> = rows.iter().map(|row| row.pick.clone()).collect();
     let problem = problem.filter(|_| !rows.is_empty()).map(SharedString::from);
+    // The rows come section by section.
+    let mut sections: Vec<(Option<&'static str>, Vec<StartRow>)> = Vec::new();
+    for row in rows {
+        let title = row.place.and_then(BranchPlace::section);
+        match sections.last_mut() {
+            Some((last, rows)) if *last == title => rows.push(row),
+            _ => sections.push((title, vec![row])),
+        }
+    }
+    let picks: Vec<Vec<_>> = sections
+        .iter()
+        .map(|(_, rows)| rows.iter().map(|row| row.pick.clone()).collect())
+        .collect();
     let on_query = view.clone();
     let on_cancel = view.clone();
     Command::new(state)
@@ -295,8 +337,25 @@ fn start_list(
         // The daemon matched them.
         .filterable(false)
         .placeholder(list.placeholder())
-        .max_h(LIST_MAX_HEIGHT)
-        .items(rows.into_iter().map(start_item))
+        .max_h(match list {
+            StartList::Issues => LIST_MAX_HEIGHT,
+            StartList::Bases => BRANCHES_MAX_HEIGHT,
+        })
+        .map(|command| {
+            sections
+                .into_iter()
+                .fold(command, |command, (title, rows)| {
+                    let items = rows.into_iter().map(|row| match row.place {
+                        Some(place) => branch_item(row, place, branches),
+                        None => issue_item(row),
+                    });
+                    let group = CommandGroup::new().items(items);
+                    command.group(match title {
+                        Some(title) => group.label(title),
+                        None => group,
+                    })
+                })
+        })
         .empty(move |_, _, cx| note(empty.clone(), cx))
         .when_some(problem, |command, problem| {
             command.footer(move |_, _, cx| note(problem.clone(), cx))
@@ -305,7 +364,11 @@ fn start_list(
             let _ = on_query.update(cx, |this, cx| this.start_query_changed(list, query, cx));
         })
         .on_confirm(move |path: IndexPath, window, cx| {
-            let Some(pick) = picks.get(path.row).cloned() else {
+            let Some(pick) = picks
+                .get(path.section)
+                .and_then(|picks| picks.get(path.row))
+                .cloned()
+            else {
                 return;
             };
             let _ = view.update(cx, |this, cx| {
@@ -318,19 +381,94 @@ fn start_list(
         })
 }
 
-/// A line where rows would be, or under them.
-fn note(text: SharedString, cx: &App) -> impl IntoElement + use<> {
-    div()
-        .w_full()
-        .px_3()
-        .py_2()
-        .typography(TextSize::Meta, cx)
-        .text_color(cx.colors().color(Color::Muted))
-        .child(text)
+/// What the branches' rows are drawn with: the time, for how long ago each
+/// was committed to, and a remote branch's icon.
+#[derive(Clone, Copy)]
+struct BranchRows {
+    now_ms: u64,
+    utc_offset_ms: i64,
+    remote_icon: &'static str,
 }
 
-/// One row: an issue's number and title, or a branch and where it is.
-fn start_item(row: StartRow) -> CommandItem {
+/// A branch, as Zed's branch picker draws it: where it is as an icon (a
+/// check when it is the one picked), its name, and under it who committed
+/// to it last, when, and what.
+fn branch_item(row: StartRow, place: BranchPlace, with: BranchRows) -> CommandItem {
+    let detail = row.detail(with.now_ms, with.utc_offset_ms);
+    let icon = match place {
+        _ if row.checked => CHECK_ICON,
+        BranchPlace::Remote => with.remote_icon,
+        BranchPlace::Default | BranchPlace::Local => GIT_BRANCH_ICON,
+    };
+    CommandItem::new()
+        .label(row.label.clone())
+        .disabled(!row.enabled)
+        .child(move |_, cx| {
+            let colors = cx.colors();
+            let icon_color = if row.checked {
+                colors.tone(Tone::Accent)
+            } else {
+                colors.color(Color::Muted)
+            };
+            let last = detail.len().saturating_sub(1);
+            let detail = detail.iter().enumerate().flat_map(|(index, part)| {
+                let dot =
+                    (index > 0).then(|| div().flex_none().text_color(colors.separator).child("•"));
+                // What was committed takes the rest, cut to fit.
+                let part = div().child(part.clone()).map(|part| {
+                    if index == last {
+                        part.flex_1().min_w_0().truncate()
+                    } else {
+                        part.flex_none()
+                    }
+                });
+                dot.into_iter().chain([part])
+            });
+            div()
+                .flex_1()
+                .min_w_0()
+                .my(BRANCH_INSET)
+                .flex()
+                .items_center()
+                .gap_2p5()
+                .child(
+                    Icon::empty()
+                        .path(icon)
+                        .size(IconSize::Small.px())
+                        .text_color(icon_color),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .truncate()
+                                .typography(TextSize::Ui, cx)
+                                .when(!row.enabled, |name| {
+                                    name.text_color(colors.color(Color::Placeholder))
+                                })
+                                .child(row.label.clone()),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .flex()
+                                .gap_1p5()
+                                .whitespace_nowrap()
+                                .typography(TextSize::Meta, cx)
+                                .text_color(colors.color(Color::Muted))
+                                .children(detail),
+                        ),
+                )
+        })
+}
+
+/// An issue's number and title.
+fn issue_item(row: StartRow) -> CommandItem {
     let name = match &row.number {
         Some(number) => format!("{number} {}", row.label),
         None => row.label.clone(),
@@ -359,12 +497,5 @@ fn start_item(row: StartRow) -> CommandItem {
                         .child(number)
                 }))
                 .child(div().flex_1().min_w_0().truncate().child(row.label.clone()))
-                .child(
-                    div()
-                        .flex_none()
-                        .typography(TextSize::Meta, cx)
-                        .text_color(colors.color(Color::Muted))
-                        .child(row.note),
-                )
         })
 }

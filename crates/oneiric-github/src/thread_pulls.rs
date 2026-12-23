@@ -84,7 +84,7 @@ fn query(branches: usize) -> String {
 }
 
 /// What a list row needs of a pull request.
-const SUMMARY_FRAGMENT: &str = "fragment summary on PullRequest { number title url state isDraft createdAt \
+pub(crate) const SUMMARY_FRAGMENT: &str = "fragment summary on PullRequest { number title url state isDraft createdAt \
      author { login } reviewDecision baseRefName headRefName isCrossRepository comments { totalCount } \
      commits(last: 1) { nodes { commit { statusCheckRollup { state contexts(first: 0) { \
      checkRunCountsByState { state count } statusContextCountsByState { state count } } } } } } }";
@@ -192,7 +192,7 @@ pub(crate) struct Count {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct SummaryNode {
+pub(crate) struct SummaryNode {
     number: u64,
     title: String,
     url: String,
@@ -249,7 +249,7 @@ struct StateCount {
 }
 
 impl SummaryNode {
-    fn into_summary(self) -> PullSummary {
+    pub(crate) fn into_summary(self) -> PullSummary {
         let rollup = self
             .commits
             .and_then(|commits| commits.nodes.into_iter().flatten().next())

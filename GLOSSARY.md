@@ -224,6 +224,10 @@
   checked out in its project's folder), and opening one as GitHub's page
   shows it, to comment on, edit, review, merge or close; read on demand for
   the connection that shows it (ADR 0023).
+- **Open items**: the open pull requests and issues of a project's
+  repository on GitHub, listed at the foot of the sidebar for the project
+  shown. Read a page at a time by GitHub's cursors, for the connection that
+  follows the project, never logged (ADR 0032).
 - **Review thread**: comments on lines of a pull request's diff, answered
   and resolved as one. **Pending review**: the user's review not yet
   submitted, its comments seen only by them; it lives on GitHub (ADR 0023).

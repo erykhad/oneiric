@@ -109,6 +109,14 @@
 //! changes, it also gets its diffs
 //! ([`ServerMessage::PullRequestChanges`]).
 //!
+//! A client that sends [`ClientMessage::WatchOpenItems`] for a project
+//! gets the newest open pull requests and issues of its repository on
+//! GitHub ([`ServerMessage::OpenItems`]), and the next page of either each
+//! time it sends [`ClientMessage::ReadMoreOpenItems`]: read for it alone,
+//! at once, every minute while it follows them, and at once on
+//! [`ClientMessage::RefreshPullRequests`] and after it acts on a pull
+//! request.
+//!
 //! A client starting a thread in its own worktree can ask what it may
 //! start from with [`ClientMessage::FindStartPoints`]: the project's
 //! branches, or its open pull requests or issues on GitHub, searched as
@@ -135,6 +143,7 @@ use serde::{Deserialize, Serialize};
 pub mod composer;
 pub mod git;
 pub mod github;
+pub mod open_items;
 pub mod providers;
 pub mod pull_requests;
 pub mod settings;
@@ -203,13 +212,32 @@ pub enum ClientMessage {
     /// thread changes only the pull request followed; `null` stops. With
     /// `changes`, that pull request's diffs come too
     /// (`pull_request_changes`): at once, when its commits change, and on
-    /// `refresh_pull_requests`.
+    /// `refresh_pull_requests`. `number` is one of the repository the
+    /// thread's branches are pushed to or, with `of_origin`, of the one
+    /// its project's `origin` points at, whose open pull requests
+    /// `open_items` lists: they differ when it works on a fork.
     WatchPullRequests {
         thread_id: Option<ThreadId>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         number: Option<u64>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        of_origin: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         changes: bool,
+    },
+    /// Follow the open pull requests and issues of project `project_id`'s
+    /// repository on GitHub (`open_items`): the newest few of each, read
+    /// through the user's `gh` at once, then every minute while followed,
+    /// and at once on `refresh_pull_requests`. One project at a time:
+    /// another replaces it, and `null` stops. One this connection followed
+    /// before goes on with what was read of it, at most a hundred of each.
+    WatchOpenItems { project_id: Option<ProjectId> },
+    /// Read the next page of `kind` of the open items this client follows,
+    /// which must be `project_id`'s (else nothing happens). They come as
+    /// `open_items`, first with `loading: true`; nothing else replies.
+    ReadMoreOpenItems {
+        project_id: ProjectId,
+        kind: open_items::WireOpenItemKind,
     },
     /// Read what detail `field` of pull request `number` of `repository`,
     /// thread `thread_id`'s, can be set to. The reply is
@@ -223,8 +251,8 @@ pub enum ClientMessage {
         field: pull_requests::WireDetailField,
     },
     /// Do `action` to pull request `number` of `repository`, the one
-    /// thread `thread_id`'s branches are pushed to, through the user's own
-    /// `gh`.
+    /// thread `thread_id`'s branches are pushed to or its `origin` points
+    /// at, through the user's own `gh`.
     /// Done on GitHub at once and not logged (ADR 0023). The reply is
     /// `accepted` once GitHub has done it, `rejected` (a blank comment, a
     /// thread whose branches are not on GitHub, or by now go to another
@@ -588,6 +616,13 @@ pub enum ServerMessage {
         thread_id: ThreadId,
         number: u64,
         changes: Box<pull_requests::WirePullRequestChanges>,
+    },
+    /// The open items of the project a client follows with
+    /// `watch_open_items`, as far as they were read: they replace what it
+    /// had. Observed, not logged, so it carries no `seq`.
+    OpenItems {
+        project_id: ProjectId,
+        items: open_items::WireOpenItems,
     },
     /// The reply to `read_pull_request_options`.
     PullRequestOptions {
@@ -1982,6 +2017,42 @@ mod tests {
     }
 
     #[test]
+    fn open_items_wire_format() {
+        use open_items::*;
+        let more = ClientMessage::ReadMoreOpenItems {
+            project_id: ProjectId::new(3),
+            kind: WireOpenItemKind::PullRequest,
+        };
+        let json = r#"{"type":"read_more_open_items","project_id":3,"kind":"pull_request"}"#;
+        assert_eq!(serde_json::to_string(&more).unwrap(), json);
+        assert_eq!(serde_json::from_str::<ClientMessage>(json).unwrap(), more);
+        let items = ServerMessage::OpenItems {
+            project_id: ProjectId::new(3),
+            items: WireOpenItems {
+                repository: Some(pull_requests::WireGithubRepository {
+                    owner: "acme".into(),
+                    name: "web".into(),
+                }),
+                issues: vec![WireOpenIssue {
+                    number: 418,
+                    title: "CSV export breaks on emoji".into(),
+                    url: "https://github.com/acme/web/issues/418".into(),
+                }],
+                more_issues: WireMoreItems {
+                    total: 12,
+                    more: true,
+                    loading: false,
+                },
+                read_at_ms: Some(1),
+                ..WireOpenItems::default()
+            },
+        };
+        let json = r#"{"type":"open_items","project_id":3,"items":{"repository":{"owner":"acme","name":"web"},"pull_requests":[],"more_pull_requests":{"total":0,"more":false,"loading":false},"issues":[{"number":418,"title":"CSV export breaks on emoji","url":"https://github.com/acme/web/issues/418"}],"more_issues":{"total":12,"more":true,"loading":false},"read_at_ms":1}}"#;
+        assert_eq!(serde_json::to_string(&items).unwrap(), json);
+        assert_eq!(serde_json::from_str::<ServerMessage>(json).unwrap(), items);
+    }
+
+    #[test]
     fn find_start_points_wire_format() {
         let request = ClientMessage::FindStartPoints {
             request_id: 5,
@@ -2007,11 +2078,21 @@ mod tests {
                 start::WireStartPoint::Branch {
                     name: "main".into(),
                     local: true,
+                    commit: None,
+                },
+                start::WireStartPoint::Branch {
+                    name: "release/2".into(),
+                    local: false,
+                    commit: Some(start::WireBranchCommit {
+                        author: "Ana".into(),
+                        committed_at_ms: 1000,
+                        subject: "Cut 2.0".into(),
+                    }),
                 },
             ],
             no_repository: false,
         };
-        let json = r#"{"type":"start_points","request_id":5,"base":"origin/main","points":[{"kind":"issue","number":418,"title":"CSV export breaks on emoji","branch":"418-csv-export-breaks-on-emoji"},{"kind":"branch","name":"main","local":true}]}"#;
+        let json = r#"{"type":"start_points","request_id":5,"base":"origin/main","points":[{"kind":"issue","number":418,"title":"CSV export breaks on emoji","branch":"418-csv-export-breaks-on-emoji"},{"kind":"branch","name":"main","local":true},{"kind":"branch","name":"release/2","local":false,"commit":{"author":"Ana","committed_at_ms":1000,"subject":"Cut 2.0"}}]}"#;
         assert_eq!(serde_json::to_string(&found).unwrap(), json);
         assert_eq!(serde_json::from_str::<ServerMessage>(json).unwrap(), found);
     }
@@ -2208,10 +2289,21 @@ mod tests {
             serde_json::to_string(&ClientMessage::WatchPullRequests {
                 thread_id: Some(ThreadId::new(7)),
                 number: Some(131),
+                of_origin: false,
                 changes: false,
             })
             .unwrap(),
             r#"{"type":"watch_pull_requests","thread_id":7,"number":131}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&ClientMessage::WatchPullRequests {
+                thread_id: Some(ThreadId::new(7)),
+                number: Some(131),
+                of_origin: true,
+                changes: false,
+            })
+            .unwrap(),
+            r#"{"type":"watch_pull_requests","thread_id":7,"number":131,"of_origin":true}"#
         );
         assert_eq!(
             serde_json::from_str::<ClientMessage>(
@@ -2221,6 +2313,7 @@ mod tests {
             ClientMessage::WatchPullRequests {
                 thread_id: None,
                 number: None,
+                of_origin: false,
                 changes: false,
             }
         );
