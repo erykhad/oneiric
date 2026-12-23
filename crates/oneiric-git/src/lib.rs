@@ -8,7 +8,8 @@
 //! and undoing the last commit (ADR 0017); where a folder's branch is
 //! pushed, for its pull request (ADR 0020); and what a worktree starts
 //! from: `origin`'s default branch after a fetch, an existing branch or a
-//! pull request's head (ADR 0022).
+//! pull request's head (ADR 0022); and the fetches nobody asked for, which
+//! ask nobody anything (ADR 0031).
 //!
 //! The CLI, not a library: it is what the user's other tools run, it reads
 //! their configuration and hooks, and it refuses to clobber uncommitted
@@ -20,10 +21,12 @@ use std::ffi::OsStr;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use oneiric_process::{ResolveError, Spawn};
+use oneiric_process::{Finished, ResolveError, Spawn};
 
 mod actions;
+mod background;
 mod commits;
 mod push_target;
 mod snapshots;
@@ -31,6 +34,7 @@ mod start;
 mod status;
 
 pub use actions::{Commit, Pushed};
+pub use background::BackgroundFetch;
 pub use commits::{Author, BranchCommit, BranchCommits, MAX_HISTORY};
 pub use push_target::{PushTarget, WorktreeTargets};
 pub use snapshots::{FileChanges, MAX_BRANCHES, MAX_COMMITS, Sources, TurnPoint, turn_ref};
@@ -145,33 +149,42 @@ impl Git {
         I: IntoIterator<Item = A>,
         A: AsRef<OsStr>,
     {
-        let mut spawn = Spawn::background(&self.program)
+        let mut spawn = self.spawn(dir, args, env);
+        if let Some(input) = input {
+            spawn = spawn.input(input.to_vec());
+        }
+        printed(spawn.run(), ok)
+    }
+
+    /// [`Git::run_env`], for at most `limit`.
+    fn run_within<I, A>(
+        &self,
+        dir: &Path,
+        args: I,
+        env: &[(&str, &OsStr)],
+        limit: Duration,
+    ) -> Result<Vec<u8>, GitError>
+    where
+        I: IntoIterator<Item = A>,
+        A: AsRef<OsStr>,
+    {
+        printed(self.spawn(dir, args, env).run_within(limit), &[0])
+    }
+
+    /// Git, to run in `dir` with `args` and `env` set.
+    fn spawn<I, A>(&self, dir: &Path, args: I, env: &[(&str, &OsStr)]) -> Spawn
+    where
+        I: IntoIterator<Item = A>,
+        A: AsRef<OsStr>,
+    {
+        let spawn = Spawn::background(&self.program)
             .current_dir(dir)
             .args(args.into_iter().map(|arg| arg.as_ref().to_owned()))
             // Never wait for a password or an editor nobody can see.
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_EDITOR", "true");
-        for (key, value) in env {
-            spawn = spawn.env(*key, *value);
-        }
-        if let Some(input) = input {
-            spawn = spawn.input(input.to_vec());
-        }
-        let finished = spawn.run().map_err(GitError::Spawn)?;
-        if finished.code.is_some_and(|code| ok.contains(&code)) {
-            return Ok(finished.stdout);
-        }
-        let said = if finished.stderr.iter().all(u8::is_ascii_whitespace) {
-            &finished.stdout
-        } else {
-            &finished.stderr
-        };
-        let message = String::from_utf8_lossy(said).trim().to_owned();
-        Err(GitError::Failed(if message.is_empty() {
-            format!("git exited with {:?}", finished.code)
-        } else {
-            message
-        }))
+        env.iter()
+            .fold(spawn, |spawn, (key, value)| spawn.env(*key, *value))
     }
 
     /// Whether the repository at `repo` has a local branch `branch`.
@@ -380,6 +393,26 @@ impl Git {
             recent_subjects,
         })
     }
+}
+
+/// What git printed on stdout if it `ran` and exited with a code in `ok`,
+/// else what it said is wrong.
+fn printed(ran: io::Result<Finished>, ok: &[i32]) -> Result<Vec<u8>, GitError> {
+    let finished = ran.map_err(GitError::Spawn)?;
+    if finished.code.is_some_and(|code| ok.contains(&code)) {
+        return Ok(finished.stdout);
+    }
+    let said = if finished.stderr.iter().all(u8::is_ascii_whitespace) {
+        &finished.stdout
+    } else {
+        &finished.stderr
+    };
+    let message = String::from_utf8_lossy(said).trim().to_owned();
+    Err(GitError::Failed(if message.is_empty() {
+        format!("git exited with {:?}", finished.code)
+    } else {
+        message
+    }))
 }
 
 /// How many of the latest commit subjects come with [`Changes`].
