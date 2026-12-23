@@ -311,7 +311,7 @@ impl CommandLister for NoClaude {
     }
 }
 
-/// A daemon on an ephemeral loopback port, by default with an in-memory
+/// A daemon on a loopback port of its own ([`listen`]), by default with an in-memory
 /// store. One started on disk ([`TestDaemon::start_on_disk`]) can be
 /// restarted on the same port, keeping its log or with a fresh one, so a
 /// client's reconnect and resume can be tested.
@@ -463,7 +463,7 @@ impl TestDaemon {
                 now_ms: || FIXED_NOW_MS,
             },
         );
-        let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
+        let listener = listen().await;
         let addr = listener.local_addr().expect("local addr");
         let config = tempfile::tempdir().expect("temporary directory");
         let settings = Watched::start(config.path().join(oneiric_settings::FILE_NAME));
@@ -675,6 +675,27 @@ impl TestDaemon {
             self.updates.clone(),
         );
     }
+}
+
+/// Where test daemons listen: under the ports a daemon gives its threads
+/// (from 20000) and those the system gives out by itself (from 32768 on
+/// Linux, 49152 on Windows and macOS).
+const PORTS: std::ops::Range<u16> = 10_000..20_000;
+
+/// Listen on a port of [`PORTS`]. A restarted daemon comes back on its
+/// port, and one the system had given it could meanwhile be any other
+/// program's: the tests, which run at once, take many. Each test's process
+/// looks from a place of its own.
+async fn listen() -> TcpListener {
+    let count = PORTS.end - PORTS.start;
+    let own = std::process::id() % u32::from(count);
+    let from = u16::try_from(own).expect("less than how many there are");
+    for port in (PORTS.start + from..PORTS.end).chain(PORTS.start..PORTS.start + from) {
+        if let Ok(listener) = TcpListener::bind(("127.0.0.1", port)).await {
+            return listener;
+        }
+    }
+    panic!("no port of {PORTS:?} is free");
 }
 
 impl Running {

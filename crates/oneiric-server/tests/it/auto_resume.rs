@@ -163,16 +163,15 @@ async fn claude_waits_for_a_limit_as_the_setting_says_unless_the_thread_chooses(
 
     let told: Vec<_> = claude.launches().iter().map(|l| l.auto_resume).collect();
     assert_eq!(told, [Some(true), Some(false), Some(true)]);
-    let args: Vec<String> = claude.launches()[1]
-        .args()
-        .iter()
-        .map(|arg| arg.to_string_lossy().into_owned())
-        .collect();
-    assert!(
-        args.contains(
-            &r#"{"autoContinueAtUsageLimit":false,"autoCompactEnabled":true}"#.to_owned()
-        )
-    );
+    // As JSON: the order of its keys depends on what else is built.
+    let settings = serde_json::json!({
+        "autoContinueAtUsageLimit": false,
+        "autoCompactEnabled": true,
+    });
+    assert!(claude.launches()[1].args().iter().any(|arg| {
+        serde_json::from_str::<serde_json::Value>(&arg.to_string_lossy()).ok()
+            == Some(settings.clone())
+    }));
 }
 
 /// A daemon that stops while a turn waits for the limit leaves the turn

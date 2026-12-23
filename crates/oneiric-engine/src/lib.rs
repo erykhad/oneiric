@@ -267,8 +267,9 @@ impl EngineHandle {
     /// Stop the engine, even while other handles remain: tell running
     /// effects, commit what they send for up to the grace period, then
     /// close the store. Resolves once the engine has stopped; requests sent
-    /// after it fail with [`EngineError::Stopped`]. Dropping every handle
-    /// stops the engine the same way, without waiting for it.
+    /// after it fail at once with [`EngineError::Stopped`], also while
+    /// effects still run. Dropping every handle stops the engine the same
+    /// way, without waiting for it.
     pub async fn shutdown(&self) {
         let (reply, rx) = oneshot::channel();
         if self

@@ -710,6 +710,51 @@ mod tests {
         }
     }
 
+    /// What an effect asks through a handle (a thread's folder, say) would
+    /// else hold up the engine that waits for it, for the whole grace
+    /// period.
+    #[tokio::test]
+    async fn a_stopping_engine_refuses_what_a_running_effect_asks_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (fake, mut started) = fake(dir.path());
+        let engine = engine_grace(dir.path(), fake, Duration::from_secs(10));
+        let run = running(&engine, &mut started).await;
+        let asked = engine.clone();
+        let effect = tokio::spawn(async move {
+            run.ctx.stopping().await;
+            let answer = asked.latest_seq().await;
+            let _ = run.finish.send(Some(end(1)));
+            answer
+        });
+        let began = std::time::Instant::now();
+        engine.shutdown().await;
+        let took = began.elapsed();
+        assert!(took < Duration::from_secs(2), "shutdown took {took:?}");
+        assert!(matches!(effect.await.unwrap(), Err(EngineError::Stopped)));
+        assert!(matches!(last_event(dir.path()), Event::TurnEnded { .. }));
+    }
+
+    #[tokio::test]
+    async fn a_second_shutdown_waits_until_the_engine_has_stopped_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let (fake, mut started) = fake(dir.path());
+        let engine = engine_grace(dir.path(), fake, Duration::from_secs(10));
+        let run = running(&engine, &mut started).await;
+        let first = tokio::spawn({
+            let engine = engine.clone();
+            async move { engine.shutdown().await }
+        });
+        run.ctx.stopping().await;
+        let second = engine.shutdown();
+        tokio::pin!(second);
+        let early = tokio::time::timeout(Duration::from_millis(100), &mut second).await;
+        assert!(early.is_err(), "an effect still runs");
+        let _ = run.finish.send(Some(end(1)));
+        second.await;
+        assert!(matches!(last_event(dir.path()), Event::TurnEnded { .. }));
+        first.await.unwrap();
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn run_is_called_inside_the_daemon_runtime() {
         let dir = tempfile::tempdir().unwrap();

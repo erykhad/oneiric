@@ -168,22 +168,27 @@ impl<C: Clock> Actor<C> {
         mut internal: mpsc::Receiver<Internal>,
     ) {
         self.recover();
-        let shutdown = loop {
+        let mut shutdowns = Vec::new();
+        loop {
             tokio::select! {
                 request = requests.recv() => match request {
-                    None => break None,
-                    Some(Request::Shutdown { reply }) => break Some(reply),
+                    None => break,
+                    Some(Request::Shutdown { reply }) => {
+                        shutdowns.push(reply);
+                        break;
+                    }
                     Some(request) => self.handle(request),
                 },
                 Some(message) = internal.recv() => self.handle_internal(message),
                 lost = self.worker.next_lost() => self.lost(lost),
             }
-        };
-        self.stop_effects(&mut internal).await;
+        }
+        self.stop_effects(&mut requests, &mut shutdowns, &mut internal)
+            .await;
         // Close the store before saying so.
         drop(self);
         tracing::debug!("engine thread stopped");
-        if let Some(reply) = shutdown {
+        for reply in shutdowns {
             let _ = reply.send(());
         }
     }
@@ -394,7 +399,17 @@ impl<C: Clock> Actor<C> {
     /// Tell running effects the engine is stopping and commit what they
     /// send for up to the grace period; drop the ones still running then.
     /// They stay pending, and the next start reports them interrupted.
-    async fn stop_effects(&mut self, internal: &mut mpsc::Receiver<Internal>) {
+    ///
+    /// Meanwhile every request is refused at once: left waiting, one from
+    /// an effect would hold up the engine that waits for that effect.
+    /// Others that ask it to shut down are added to `shutdowns`, told once
+    /// it has.
+    async fn stop_effects(
+        &mut self,
+        requests: &mut mpsc::Receiver<Request>,
+        shutdowns: &mut Vec<oneshot::Sender<()>>,
+        internal: &mut mpsc::Receiver<Internal>,
+    ) {
         self.worker.stop();
         let deadline = tokio::time::sleep(self.grace);
         tokio::pin!(deadline);
@@ -403,6 +418,12 @@ impl<C: Clock> Actor<C> {
         while !self.worker.is_idle() {
             tokio::select! {
                 Some(message) = internal.recv() => self.handle_internal(message),
+                // Dropped, its reply says the engine has stopped.
+                Some(request) = requests.recv() => {
+                    if let Request::Shutdown { reply } = request {
+                        shutdowns.push(reply);
+                    }
+                }
                 lost = self.worker.next_lost() => self.lost(lost),
                 () = &mut deadline => break,
             }
