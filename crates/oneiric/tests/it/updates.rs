@@ -20,9 +20,12 @@ use oneiric::relaunch::Relaunch;
 use oneiric::test_support::{Daemon, click, open_root, wait_for_app};
 use oneiric_install::Installed;
 use oneiric_install::updater::EndedUpdate;
+use oneiric_protocol::ThreadId;
 use oneiric_server::test_support::{FAKE_VERSION, FakeClaude, FakeUpdater, Recorded};
 use oneiric_ui::elements::selector;
 use oneiric_ui::view_model::ConnectionStatus;
+use oneiric_ui::view_model::unsent::Unsent;
+use oneiric_ui::views::NewThread;
 
 /// The app as if installed in a root of its own, whose pointer the test
 /// moves, counting how often it starts itself again.
@@ -39,18 +42,25 @@ impl InstalledApp {
         };
         this.point_at(FAKE_VERSION);
         let started = this.started.clone();
-        let relaunch = Relaunch::with(
-            Some(Installed {
-                root: this.dir.path().to_owned(),
-                version: FAKE_VERSION.into(),
-            }),
-            move |_| {
-                started.set(started.get() + 1);
-                Ok(())
-            },
-        );
-        cx.update(|_, cx| app.update(cx, |app, _| app.set_relaunch(relaunch)));
+        this.start_with(app, cx, move || {
+            started.set(started.get() + 1);
+            Ok(())
+        });
         this
+    }
+
+    fn start_with(
+        &self,
+        app: &Entity<AppView>,
+        cx: &mut VisualTestContext,
+        start: impl Fn() -> std::io::Result<()> + 'static,
+    ) {
+        let installed = Installed {
+            root: self.dir.path().to_owned(),
+            version: FAKE_VERSION.into(),
+        };
+        let relaunch = Relaunch::with(Some(installed), move |_| start());
+        cx.update(|_, cx| app.update(cx, |app, _| app.set_relaunch(relaunch)));
     }
 
     fn point_at(&self, version: &str) {
@@ -111,6 +121,131 @@ fn the_account_menu_restarts_into_the_new_version(cx: &mut TestAppContext) {
     wait_for_app(cx, &app, "the app to start again", |_, _| {
         install.started.get() > 0
     });
+}
+
+/// Start a thread with the message `text`; it is then shown.
+fn start_thread(app: &Entity<AppView>, cx: &mut VisualTestContext, id: u64, text: &str) {
+    write_draft(cx, text);
+    cx.simulate_keystrokes("enter");
+    wait_for_app(cx, app, "the new thread", |app, cx| {
+        let view = app.workspace().read(cx);
+        view.model().selected_thread() == Some(ThreadId::new(id))
+    });
+}
+
+fn write_draft(cx: &mut VisualTestContext, text: &str) {
+    cx.dispatch_action(NewThread);
+    cx.run_until_parked();
+    click(cx, selector::COMPOSER_INPUT);
+    cx.simulate_input(text);
+}
+
+fn write_message(cx: &mut VisualTestContext, text: &str) {
+    click(cx, selector::MESSAGE_INPUT);
+    cx.simulate_input(text);
+    cx.run_until_parked();
+}
+
+fn unsent(app: &Entity<AppView>, cx: &mut VisualTestContext) -> Unsent {
+    cx.update(|_, cx| app.read(cx).workspace().read(cx).unsent(cx))
+}
+
+fn files_left(daemon: &Daemon) -> usize {
+    let dir = daemon.settings_file();
+    let entries = std::fs::read_dir(dir.parent().unwrap()).unwrap();
+    let names = entries.map(|entry| entry.unwrap().file_name());
+    names
+        .filter(|name| name.to_string_lossy().starts_with("unsent-"))
+        .count()
+}
+
+/// Two threads with half a message each, the second shown, and half a new
+/// thread; then an update. Returns what was written just before it.
+fn write_and_update(
+    app: &Entity<AppView>,
+    cx: &mut VisualTestContext,
+    install: &InstalledApp,
+    daemon: &mut Daemon,
+) -> Unsent {
+    wait_until_ready(app, cx);
+    start_thread(app, cx, 1, "One");
+    write_message(cx, "for the first");
+    start_thread(app, cx, 2, "Two");
+    write_draft(cx, "a third one");
+    click(cx, "thread-row-2");
+    write_message(cx, "for the second");
+    let written = unsent(app, cx);
+
+    restart_from_the_menu(cx);
+    wait_for_app(cx, app, "the update to start", |app, cx| {
+        let view = app.workspace().read(cx);
+        view.model().updates().installing().is_some()
+    });
+    daemon.until_stopped();
+    install.point_at("0.2.0");
+    daemon.restart_with_updater("0.2.0", installed("0.2.0"));
+    written
+}
+
+fn wait_for_second_thread(app: &Entity<AppView>, cx: &mut VisualTestContext) {
+    wait_for_app(cx, app, "the thread that was shown", |app, cx| {
+        let view = app.workspace().read(cx);
+        view.model().selected_thread() == Some(ThreadId::new(2))
+    });
+}
+
+/// Nothing the user wrote is lost, nor where they were.
+#[gpui::test]
+fn what_was_not_sent_is_there_after_the_restart(cx: &mut TestAppContext) {
+    let mut daemon = Daemon::start_with_updater(FakeUpdater::offering("0.2.0"));
+    let (app, window) = open_root(cx, &daemon);
+    let install = InstalledApp::new(&app, window);
+    let written = write_and_update(&app, window, &install, &mut daemon);
+    assert_eq!(written.open, Some(ThreadId::new(2)));
+    assert_eq!(written.draft.text, "a third one");
+    let mut messages: Vec<_> = written.messages.iter().map(|m| m.text.as_str()).collect();
+    messages.sort();
+    assert_eq!(messages, ["for the first", "for the second"]);
+
+    wait_for_app(window, &app, "the app to start again", |_, _| {
+        install.started.get() > 0
+    });
+    assert_eq!(files_left(&daemon), 1);
+
+    let (again, window) = open_root(cx, &daemon);
+    wait_for_second_thread(&again, window);
+    assert_eq!(unsent(&again, window), written);
+    let shown = window.update(|_, cx| again.read(cx).workspace().read(cx).message_text(cx));
+    assert_eq!(shown, "for the second");
+    assert_eq!(files_left(&daemon), 0, "it is put back once");
+}
+
+/// The new version could not be started, so the user is asked to: what they
+/// write until they close the window is there when they do.
+#[gpui::test]
+fn what_was_not_sent_outlives_a_restart_by_hand(cx: &mut TestAppContext) {
+    let mut daemon = Daemon::start_with_updater(FakeUpdater::offering("0.2.0"));
+    let (app, window) = open_root(cx, &daemon);
+    let install = InstalledApp::new(&app, window);
+    install.start_with(&app, window, || Err(std::io::Error::other("no launcher")));
+    write_and_update(&app, window, &install, &mut daemon);
+    wait_for_app(window, &app, "to be asked to restart", |app, cx| {
+        banner(app, cx).is_some_and(|text| text.contains("start Oneiric again"))
+    });
+    assert_eq!(files_left(&daemon), 0, "this window has it");
+
+    write_message(window, ", and more");
+    let written = unsent(&app, window);
+    // Only the main window keeps the app's view alive.
+    drop(app);
+    window.update(|window, _| window.remove_window());
+    window.run_until_parked();
+    assert_eq!(files_left(&daemon), 1);
+
+    let (again, window) = open_root(cx, &daemon);
+    wait_for_second_thread(&again, window);
+    assert_eq!(unsent(&again, window), written);
+    assert_eq!(files_left(&daemon), 0);
 }
 
 /// The new version did not run: this window stays, and says so.

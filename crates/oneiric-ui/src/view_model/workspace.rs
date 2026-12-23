@@ -95,6 +95,7 @@ mod status;
 mod submissions;
 mod tasks;
 mod title_bar;
+mod unsent;
 
 pub use self::approvals::{ALLOW_ALL_EDITS_LABEL, ALWAYS_ALLOW_LABEL, AlwaysButton, ApprovalCard};
 pub use self::queue::{QUEUE_PLACEHOLDER, QueueEntry, QueueList};

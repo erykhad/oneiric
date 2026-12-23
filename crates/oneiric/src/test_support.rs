@@ -29,6 +29,7 @@ pub use oneiric_ui::test_support::{click, composer_text, status_label};
 use crate::AppView;
 use crate::keymap_file::KeymapFile;
 use crate::preferences::Preferences;
+use crate::unsent::UnsentFile;
 
 /// A real daemon (server, engine, SQLite store) on its own runtime.
 pub struct Daemon {
@@ -199,7 +200,9 @@ pub fn open_root<'a>(
     let (_, cx) = cx.add_window_view(|window, cx| {
         let preferences = Preferences::load(&config_dir);
         let keymap_file = KeymapFile::load(&config_dir);
-        let app = cx.new(|cx| AppView::new(connection, preferences, keymap_file, window, cx));
+        let unsent = UnsentFile::take(&config_dir);
+        let app =
+            cx.new(|cx| AppView::new(connection, preferences, keymap_file, unsent, window, cx));
         root = Some(app.clone());
         Root::new(app, window, cx)
     });

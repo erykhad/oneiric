@@ -11,6 +11,7 @@
 //!   apart from the daemon's settings.
 //! - [`relaunch`]: starting the app again in the version an update made
 //!   current.
+//! - [`unsent`]: what was written and not sent, kept over that.
 //! - [`run`]: open the app. The `oneiric` binary calls it with a no-op hook;
 //!   the dev-only `oneiric-dev` (crate `oneiric-automation`) passes a hook that
 //!   starts its MCP control surface. Nothing dev-only lives in this crate.
@@ -34,6 +35,7 @@ pub mod preferences;
 pub mod relaunch;
 #[cfg(feature = "test-support")]
 pub mod test_support;
+pub mod unsent;
 
 pub use app::AppView;
 
@@ -67,6 +69,7 @@ pub fn run(
     let config_dir = oneiric_install::default_local_config_dir();
     let preferences = preferences::Preferences::load(&config_dir);
     let keymap_file = keymap_file::KeymapFile::load(&config_dir);
+    let unsent = unsent::UnsentFile::take(&config_dir);
     // The UI's init runs inside GPUI's event loop; its error comes out here.
     let init_error = Rc::new(RefCell::new(None));
     let init_error_in_loop = init_error.clone();
@@ -94,8 +97,9 @@ pub fn run(
                     ..Default::default()
                 },
                 move |window, cx| {
-                    let app =
-                        cx.new(|cx| AppView::new(connection, preferences, keymap_file, window, cx));
+                    let app = cx.new(|cx| {
+                        AppView::new(connection, preferences, keymap_file, unsent, window, cx)
+                    });
                     on_window_open(window, app.clone(), cx);
                     cx.new(|cx| Root::new(app, window, cx))
                 },

@@ -76,6 +76,16 @@ that a restart interrupts.
   able to talk to it (a new `PROTOCOL_VERSION`). After a rollback the pointer
   is unchanged, so the window stays, the old daemon answers, and a notice says
   why. Every window that was open does this, whichever asked.
+- **What was not sent goes along.** Just before it starts the new version, a
+  window writes what the user wrote and has not sent to a file of its own,
+  `unsent-<pid>.json` in the app's local config directory: every composer's
+  words, attachments and choices, the commit message, comments on pull
+  requests, and which thread was shown. A window that opens takes the oldest
+  such file, puts it back once the daemon has sent its threads, and only then
+  deletes it. If it cannot be written, or the new version cannot be started,
+  the old window stays and asks the user to restart by hand; it then writes
+  the file as it closes. Any other close keeps nothing, as before. The file
+  crosses versions, so its parts may only be added to.
 - **A failed check never nags.** It is on the settings' General page only.
   The main window shows an update that is ready (the dot, the menu item) and
   what became of one the user started.
@@ -94,6 +104,8 @@ that a restart interrupts.
 - **Closing the app at once and starting it again when the update ends.**
   Rejected: something else would have to wait for the end, and a failed
   update would leave the user without a window that says so.
+- **The daemon keeps what is not sent.** Rejected for now: it is about one
+  window on one device, and the daemon is away just when it would be written.
 - **Waiting for agents to finish before updating.** Left for later: turns can
   wait hours for a usage limit, and the user can click when they are done.
 
@@ -110,7 +122,7 @@ that a restart interrupts.
   (`oneiric_update::cli::Releases`).
 - If the updater dies after the daemon has exited, nothing starts a daemon by
   itself; the next start recovers. The app does not start the daemon yet.
-- Text typed but not sent is lost when the app starts itself again, in every
-  open window.
+- An image pasted but not yet saved by the daemon, and what is typed at a
+  terminal's prompt, are still lost when the app starts itself again.
 - Not yet proved, since no release exists: a download from GitHub, and the
   installed app starting itself again through the launcher.

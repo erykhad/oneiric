@@ -365,6 +365,12 @@ impl ComposerModel {
         self.attached.get(&of).is_some_and(|a| !a.is_empty())
     }
 
+    /// Everything attached to composer `of`, but an image still on its way.
+    pub fn attachments(&self, of: Selection) -> Vec<WireAttachment> {
+        let attached = self.attached.get(&of).into_iter().flatten();
+        attached.filter_map(|a| a.what.clone()).collect()
+    }
+
     /// Everything attached to composer `of`, which then has nothing: it
     /// goes with its message.
     pub fn take(&mut self, of: Selection) -> Vec<WireAttachment> {

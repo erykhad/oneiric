@@ -46,6 +46,7 @@ pub mod terminal_preferences;
 pub mod terminals;
 pub mod title_bar;
 pub mod transcript;
+pub mod unsent;
 pub mod updates;
 pub mod usage;
 

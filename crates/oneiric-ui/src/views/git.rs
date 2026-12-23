@@ -81,11 +81,11 @@ impl CommitBox {
         }
     }
 
-    fn text(&self, cx: &App) -> String {
+    pub(super) fn text(&self, cx: &App) -> String {
         self.input.read(cx).value().to_string()
     }
 
-    fn set_text(&self, text: &str, window: &mut Window, cx: &mut App) {
+    pub(super) fn set_text(&self, text: &str, window: &mut Window, cx: &mut App) {
         self.input
             .update(cx, |input, cx| input.set_value(text, window, cx));
     }

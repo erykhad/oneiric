@@ -64,6 +64,20 @@ pub struct CommitDraft {
     pub problem: Option<String>,
 }
 
+impl CommitBoxState {
+    /// A box holding a message for `thread_id`'s changes.
+    pub(super) fn holding(thread_id: ThreadId) -> Self {
+        Self {
+            thread_id: Some(thread_id),
+            sent: None,
+        }
+    }
+
+    pub(super) fn thread_id(&self) -> Option<ThreadId> {
+        self.thread_id
+    }
+}
+
 impl WorkspaceModel {
     /// The selected thread's git status, as last read.
     fn git_status(&self) -> Option<&WireGitStatus> {

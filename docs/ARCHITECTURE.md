@@ -1533,7 +1533,9 @@ oneiricd 0.1.0                          oneiric-updater
   user started (`view_model::updates::UpdateNews`). While one is under way,
   `AppView` looks at the install's `version.json` whenever its connection
   changes and, once that names another version, starts the launcher and quits
-  (`oneiric::relaunch`).
+  (`oneiric::relaunch`). What the user wrote and has not sent
+  (`view_model::unsent::Unsent`) goes along in `unsent-<pid>.json`, which the
+  next window puts back after its first snapshot (`oneiric::unsent`).
 - **At start.** A daemon refused by a fence has the updater `recover`, then
   takes the state, or starts the version that turned out current in its place
   (`recover_at_start`).

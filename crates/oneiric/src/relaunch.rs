@@ -56,14 +56,19 @@ impl Relaunch {
     }
 
     /// Start the version that is current now, if it is not this program's:
-    /// whether it did, and this one is to quit.
-    pub fn into_current_version(&self) -> io::Result<bool> {
+    /// whether it did, and this one is to quit. `prepare` runs just before;
+    /// if it fails, nothing is started.
+    pub fn into_current_version(
+        &self,
+        prepare: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<bool> {
         let Some(installed) = &self.installed else {
             return Ok(false);
         };
         match installed.current_version() {
             Some(current) if current != installed.version => {
                 tracing::info!(from = installed.version, to = current, "starting again");
+                prepare()?;
                 (self.start)(&installed.root).map(|()| true)
             }
             _ => Ok(false),
@@ -95,15 +100,19 @@ mod tests {
                 }
             },
         );
-        assert!(!relaunch.into_current_version().unwrap(), "no pointer");
+        let too_early = || panic!("prepared");
+        let unchanged = relaunch.into_current_version(too_early);
+        assert!(!unchanged.unwrap(), "no pointer");
         std::fs::write(&pointer, r#"{"current":"0.1.0"}"#).unwrap();
-        assert!(!relaunch.into_current_version().unwrap());
-        assert_eq!(started.get(), 0);
+        assert!(!relaunch.into_current_version(too_early).unwrap());
         std::fs::write(&pointer, r#"{"current":"0.2.0"}"#).unwrap();
-        assert!(relaunch.into_current_version().unwrap());
+        let failed = relaunch.into_current_version(|| Err(io::Error::other("disk full")));
+        assert_eq!(failed.unwrap_err().to_string(), "disk full");
+        assert_eq!(started.get(), 0);
+        assert!(relaunch.into_current_version(|| Ok(())).unwrap());
         assert_eq!(started.get(), 1);
 
         let development = Relaunch::with(None, |_| panic!("started"));
-        assert!(!development.into_current_version().unwrap());
+        assert!(!development.into_current_version(too_early).unwrap());
     }
 }

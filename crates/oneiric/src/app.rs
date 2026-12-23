@@ -37,6 +37,7 @@ use crate::keymap_file::{KeymapError, KeymapFile};
 use crate::pasted;
 use crate::preferences::{Preferences, Save, SaveError};
 use crate::relaunch::Relaunch;
+use crate::unsent::UnsentFile;
 
 /// Set the app's menus ([`views::app_menus`]: the title bar draws them on
 /// Windows, macOS's menu bar shows them) and handle their Exit
@@ -57,7 +58,8 @@ struct SettingsWindow {
 /// for to the connection thread, applies the connection's updates as they
 /// arrive, and applies and keeps the theme the settings window chooses.
 /// Once an update it was told of has gone through, it starts the app again
-/// in the new version ([`Relaunch`]).
+/// in the new version ([`Relaunch`]), which puts back what was written and
+/// not sent ([`UnsentFile`]).
 /// Dropping it drops
 /// the subscriptions and cancels the update task, which drops the
 /// connection's ends, so the connection thread stops too.
@@ -80,6 +82,11 @@ pub struct AppView {
     saving: Option<Task<()>>,
     commands: CommandSender,
     relaunch: Relaunch,
+    /// What was written and not sent, over that.
+    unsent: UnsentFile,
+    /// The new version could not be started, and the user was asked to do
+    /// it: what is not sent is kept as this window closes.
+    restart_by_hand: bool,
     _subscriptions: Vec<Subscription>,
     _updates: Task<()>,
 }
@@ -87,11 +94,12 @@ pub struct AppView {
 impl AppView {
     /// The app over `connection`, in the theme `preferences` name and with
     /// the shortcuts of `keymap_file` (applied here, before the first
-    /// frame).
+    /// frame); what `unsent` holds is put back once the threads are here.
     pub fn new(
         connection: Connection,
         preferences: Preferences,
         keymap_file: KeymapFile,
+        unsent: UnsentFile,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -143,7 +151,10 @@ impl AppView {
             }),
             // Quitting waits for the last save (within GPUI's shutdown
             // timeout), so a theme chosen just before is kept.
-            cx.on_app_quit(|this: &mut Self, _| finish(this.saving.take())),
+            cx.on_app_quit(|this: &mut Self, cx| {
+                this.keep_for_restart_by_hand(cx);
+                finish(this.saving.take())
+            }),
         ];
         let updates = cx.spawn_in(window, async move |this, cx| {
             while let Some(update) = updates.recv().await {
@@ -156,6 +167,7 @@ impl AppView {
         // The settings window works through this view: without it, it
         // would show settings nobody updates and send writes nowhere.
         cx.on_release(|this: &mut Self, cx| {
+            this.keep_for_restart_by_hand(cx);
             if let Some(open) = this.settings_window.take() {
                 let handle = open.handle;
                 cx.defer(move |cx| {
@@ -184,6 +196,8 @@ impl AppView {
             saving: None,
             commands,
             relaunch: Relaunch::of_this_app(),
+            unsent,
+            restart_by_hand: false,
             _subscriptions: subscriptions,
             _updates: updates,
         }
@@ -505,19 +519,31 @@ impl AppView {
     }
 
     /// While an update is under way: once it has gone through, start the
-    /// app again in the new version and quit.
+    /// app again in the new version and quit. What is not sent goes along;
+    /// if it cannot be written down, this window stays, which has it.
     fn follow_update(&mut self, cx: &mut Context<Self>) {
         if !self.updating(cx) {
             return;
         }
-        match self.relaunch.into_current_version() {
+        let keep = || self.unsent.keep(&self.workspace.read(cx).unsent(cx));
+        match self.relaunch.into_current_version(keep) {
             Ok(true) => cx.quit(),
             Ok(false) => {}
             Err(err) => {
+                self.restart_by_hand = true;
+                self.unsent.forget();
                 tracing::error!("the app was not started again: {err}");
                 self.workspace
                     .update(cx, |view, cx| view.not_restarted(&err.to_string(), cx));
             }
+        }
+    }
+
+    fn keep_for_restart_by_hand(&self, cx: &App) {
+        if self.restart_by_hand
+            && let Err(err) = self.unsent.keep(&self.workspace.read(cx).unsent(cx))
+        {
+            tracing::error!("what was not sent is lost: {err}");
         }
     }
 
@@ -558,9 +584,17 @@ impl AppView {
                 self.set_status(ConnectionStatus::Disconnected(reason), cx);
             }
             Update::Snapshot { projects, threads } => {
+                let unsent = self.unsent.restore();
+                let put_back = unsent.is_some();
                 self.workspace.update(cx, |view, cx| {
-                    view.show_snapshot(&projects, &threads, window, cx)
+                    view.show_snapshot(&projects, &threads, window, cx);
+                    if let Some(unsent) = unsent {
+                        view.restore_unsent(unsent, window, cx);
+                    }
                 });
+                if put_back {
+                    self.unsent.forget();
+                }
                 self.list_projects(cx);
             }
             Update::ProjectUpserted(project) => {

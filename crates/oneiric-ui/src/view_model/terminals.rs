@@ -21,6 +21,7 @@ use oneiric_protocol::terminal::{
 use oneiric_protocol::transcript::{
     WireEntry, WireToolCall, WireToolKind, WireToolStatus, WireTurn,
 };
+use serde::{Deserialize, Serialize};
 
 use super::Tone;
 use super::terminal_preferences::TerminalPreferences;
@@ -164,7 +165,8 @@ pub struct AgentHeader {
 }
 
 /// A command and what it printed, to send to the agent.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Excerpt {
     pub command: Option<String>,
     pub exit_code: Option<i32>,

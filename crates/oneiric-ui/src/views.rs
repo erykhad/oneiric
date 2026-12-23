@@ -84,6 +84,7 @@ mod setup;
 mod subagents;
 pub(crate) mod terminals;
 mod title_bar;
+mod unsent;
 pub mod updates;
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;

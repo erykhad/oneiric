@@ -18,5 +18,6 @@ mod sidebar;
 mod subagents;
 mod terminals;
 mod title_bar;
+mod unsent;
 mod usage;
 mod window_layout;
