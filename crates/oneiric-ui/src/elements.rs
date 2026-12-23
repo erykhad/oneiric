@@ -202,6 +202,16 @@ pub mod selector {
     pub const SETTINGS_SCOPE: &str = "settings-scope";
     /// That nothing on the page can be changed for the project chosen.
     pub const SETTINGS_PAGE_NOTE: &str = "settings-page-note";
+    /// On the Keymap page: what of its file could not be used, what is said
+    /// while a shortcut is changed with its buttons, and Reset all.
+    pub const SETTINGS_KEYMAP_PROBLEMS: &str = "settings-keymap-problems";
+    pub const SETTINGS_RECORDING: &str = "settings-recording";
+    pub const SETTINGS_RECORDING_GO_ON: &str = "settings-recording-go-on";
+    pub const SETTINGS_RECORDING_UNASSIGN: &str = "settings-recording-unassign";
+    pub const SETTINGS_RECORDING_CANCEL: &str = "settings-recording-cancel";
+    pub const SETTINGS_RESET_ALL: &str = "settings-reset-all";
+    pub const SETTINGS_RESET_ALL_CONFIRM: &str = "settings-reset-all-confirm";
+    pub const SETTINGS_RESET_ALL_CANCEL: &str = "settings-reset-all-cancel";
     /// What the Providers section says when it has no list.
     pub const SETTINGS_PROVIDERS: &str = "settings-providers";
     /// The Source Control section's version control list, while it waits
@@ -598,6 +608,11 @@ pub mod selector {
 
     pub fn settings_field(key: &str) -> String {
         format!("settings-field-{key}")
+    }
+
+    /// The key cap of the command `id`'s shortcut `at`.
+    pub fn settings_keys(id: &str, at: usize) -> String {
+        format!("settings-keys-{id}-{at}")
     }
 
     /// What adds to the row at `key`, and what removes a part of it.

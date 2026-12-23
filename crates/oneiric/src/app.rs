@@ -8,46 +8,32 @@ use std::rc::Rc;
 
 use gpui::{
     App, AppContext as _, Bounds, Context, Entity, FocusHandle, Focusable as _,
-    InteractiveElement as _, IntoElement, KeyBinding, ParentElement as _, Render, Styled as _,
-    Subscription, Task, TitlebarOptions, Window, WindowBounds, WindowHandle, WindowOptions,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, Styled as _, Subscription,
+    Task, TitlebarOptions, Window, WindowBounds, WindowHandle, WindowOptions,
 };
 use gpui_component::Root;
 use oneiric_ui::elements::frame_root;
+use oneiric_ui::keymap;
 use oneiric_ui::preferences::set_preferences;
-use oneiric_ui::terminal::{self, GridSize};
+use oneiric_ui::terminal::GridSize;
 use oneiric_ui::theme;
 use oneiric_ui::view_model::git_panel::GitPanelPreferences;
+use oneiric_ui::view_model::keymap::Keymap;
 use oneiric_ui::view_model::settings::scope::SettingsScope;
 use oneiric_ui::view_model::settings::{SettingsChange, SettingsModel};
 use oneiric_ui::view_model::terminal_preferences::TerminalPreferences;
 use oneiric_ui::view_model::title_bar::TitleBarPreferences;
 use oneiric_ui::view_model::{CommandOutcome, ConnectionStatus, ThemeId, WorkspaceModel};
 use oneiric_ui::views::settings::{
-    self, OpenSettings, SETTINGS_WINDOW, SETTINGS_WINDOW_MIN, SettingsEvent, SettingsView, TITLE,
+    OpenSettings, SETTINGS_WINDOW, SETTINGS_WINDOW_MIN, SettingsEvent, SettingsView, TITLE,
     write_outcome,
 };
 use oneiric_ui::views::{self, WorkspaceEvent, WorkspaceView};
 
 use crate::connection::{CommandSender, Connection, Update};
+use crate::keymap_file::{KeymapError, KeymapFile};
 use crate::pasted;
 use crate::preferences::{Preferences, Save, SaveError};
-
-/// The keystroke that opens the settings, as platforms have it.
-pub const OPEN_SETTINGS_KEY: &str = if cfg!(target_os = "macos") {
-    "cmd-,"
-} else {
-    "ctrl-,"
-};
-
-/// Bind the app's keys: [`OPEN_SETTINGS_KEY`] opens the settings, then the
-/// workspace's ([`views::key_bindings`]) and the settings window's own
-/// ([`settings::key_bindings`]).
-pub fn bind_keys(cx: &mut App) {
-    cx.bind_keys([KeyBinding::new(OPEN_SETTINGS_KEY, OpenSettings, None)]);
-    cx.bind_keys(views::key_bindings());
-    cx.bind_keys(settings::key_bindings());
-    cx.bind_keys(terminal::key_bindings());
-}
 
 /// Set the app's menus ([`views::app_menus`]: the title bar draws them on
 /// Windows, macOS's menu bar shows them) and handle their Exit
@@ -60,7 +46,7 @@ pub fn set_menus(cx: &mut App) {
 /// The open settings window.
 struct SettingsWindow {
     handle: WindowHandle<Root>,
-    _events: Subscription,
+    _events: [Subscription; 2],
 }
 
 /// Owns the workspace, the daemon's settings, the settings window, this
@@ -79,7 +65,12 @@ pub struct AppView {
     /// The settings window is being opened.
     opening_settings: bool,
     preferences: Preferences,
-    /// The last write of the preferences, which the next one waits for, so
+    /// The user's shortcuts as their file last had them.
+    keymap_file: KeymapFile,
+    /// How often a shortcut was changed here: what is read of the file
+    /// from before the last change is out of date.
+    keymap_changes: u64,
+    /// The last write of the preferences or the shortcuts, which the next one waits for, so
     /// the file ends with the last choice.
     saving: Option<Task<()>>,
     commands: CommandSender,
@@ -91,11 +82,13 @@ pub struct AppView {
 }
 
 impl AppView {
-    /// The app over `connection`, in the theme `preferences` name (applied
-    /// here, before the first frame).
+    /// The app over `connection`, in the theme `preferences` name and with
+    /// the shortcuts of `keymap_file` (applied here, before the first
+    /// frame).
     pub fn new(
         connection: Connection,
         preferences: Preferences,
+        keymap_file: KeymapFile,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -108,7 +101,12 @@ impl AppView {
         set_preferences(preferences.title_bar(), cx);
         set_preferences(preferences.git_panel(), cx);
         let workspace = cx.new(|cx| WorkspaceView::new(WorkspaceModel::default(), window, cx));
-        let settings = cx.new(|_| SettingsModel::default());
+        keymap::set(keymap_file.keymap().clone(), cx);
+        let settings = cx.new(|_| {
+            let mut settings = SettingsModel::default();
+            settings.show_keymap_problems(keymap_file.problems().to_vec());
+            settings
+        });
         let subscriptions = vec![
             cx.subscribe_in(&workspace, window, Self::on_workspace_event),
             // Whatever selected another thread, the daemon follows it.
@@ -130,6 +128,14 @@ impl AppView {
                 if let Some(followed) = workspace.update(cx, |view, _| view.follow_pull_requests())
                 {
                     this.commands.watch_pull_requests(followed);
+                }
+            }),
+            // Which key a shortcut is depends on the keyboard's layout.
+            cx.on_keyboard_layout_change(|cx| keymap::set(keymap::current(cx), cx)),
+            // Back from an editor, perhaps the keymap file's.
+            cx.observe_window_activation(window, |this, window, cx| {
+                if window.is_window_active() {
+                    this.read_keymap_again(cx);
                 }
             }),
             // Quitting waits for the last save (within GPUI's shutdown
@@ -169,6 +175,8 @@ impl AppView {
             settings_window: None,
             opening_settings: false,
             preferences,
+            keymap_file,
+            keymap_changes: 0,
             saving: None,
             commands,
             focus,
@@ -229,9 +237,18 @@ impl AppView {
         let opening = cx.open_window(options, move |window, cx| {
             let view = cx.new(|cx| SettingsView::new(model, window, cx));
             window.focus(&view.focus_handle(cx), cx);
-            *events_in_window.borrow_mut() = Some(cx.subscribe(&view, move |view, event, cx| {
+            let activated = app.clone();
+            let activation = view.update(cx, |_, cx| {
+                cx.observe_window_activation(window, move |_, window, cx| {
+                    if window.is_window_active() {
+                        let _ = activated.update(cx, |this, cx| this.read_keymap_again(cx));
+                    }
+                })
+            });
+            let asked = cx.subscribe(&view, move |view, event, cx| {
                 let _ = app.update(cx, |this, cx| this.on_settings_event(view, event, cx));
-            }));
+            });
+            *events_in_window.borrow_mut() = Some([asked, activation]);
             cx.new(|cx| Root::new(view, window, cx))
         });
         self.opening_settings = true;
@@ -293,6 +310,84 @@ impl AppView {
         let save = self.preferences.set_git_panel(&preferences);
         set_preferences(preferences, cx);
         self.keep(save, SettingsModel::window_layout_saved, cx);
+    }
+
+    /// Put `keymap` in effect in every window and keep it, as the theme. A
+    /// file changed by hand meanwhile wins: its shortcuts are used instead.
+    fn choose_keymap(&mut self, keymap: Keymap, cx: &mut Context<Self>) {
+        let save = self.keymap_file.set(&keymap);
+        use_keymap(keymap, cx);
+        self.keymap_changes += 1;
+        let save = match save {
+            Ok(save) => save,
+            Err(err) => return self.keymap_saved(&Err(err), cx),
+        };
+        let (changes, path) = (self.keymap_changes, self.keymap_file.path().to_path_buf());
+        let previous = self.saving.take();
+        self.saving = Some(cx.spawn(async move |this, cx| {
+            if let Some(previous) = previous {
+                previous.await;
+            }
+            let (result, file) = cx
+                .background_spawn(async move {
+                    let result = save.run();
+                    let file = result.is_err().then(|| KeymapFile::read(path));
+                    (result, file)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.keymap_saved(&result, cx);
+                let Some(file) = file.filter(|_| this.keymap_changes == changes) else {
+                    return;
+                };
+                if matches!(result, Err(KeymapError::Changed)) {
+                    this.use_keymap_file(file, cx);
+                } else {
+                    // The shortcuts stay as chosen; the next change is one
+                    // of the file as it is.
+                    this.keymap_file = file;
+                }
+            });
+        }));
+    }
+
+    fn keymap_saved(&mut self, result: &Result<(), KeymapError>, cx: &mut Context<Self>) {
+        if let Err(err) = result {
+            tracing::warn!("a shortcut was not saved: {err}");
+        }
+        let result = result.as_ref().map_err(ToString::to_string).copied();
+        self.settings.update(cx, |model, cx| {
+            model.keymap_saved(result);
+            cx.notify();
+        });
+    }
+
+    /// Use the keymap file if it was changed by hand since it was read.
+    fn read_keymap_again(&mut self, cx: &mut Context<Self>) {
+        let (changes, path) = (self.keymap_changes, self.keymap_file.path().to_path_buf());
+        let previous = self.saving.take();
+        self.saving = Some(cx.spawn(async move |this, cx| {
+            if let Some(previous) = previous {
+                previous.await;
+            }
+            let file = cx
+                .background_spawn(async move { KeymapFile::read(path) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.keymap_changes == changes && !file.is_same(&this.keymap_file) {
+                    this.use_keymap_file(file, cx);
+                }
+            });
+        }));
+    }
+
+    fn use_keymap_file(&mut self, file: KeymapFile, cx: &mut Context<Self>) {
+        use_keymap(file.keymap().clone(), cx);
+        self.settings.update(cx, |model, cx| {
+            model.show_keymap_problems(file.problems().to_vec());
+            cx.notify();
+        });
+        self.keymap_file = file;
     }
 
     /// Write this app's preferences, after any write still running, and
@@ -708,6 +803,9 @@ impl AppView {
             SettingsEvent::Change(SettingsChange::GitPanel(preferences)) => {
                 self.choose_git_panel(*preferences, cx);
             }
+            SettingsEvent::Change(SettingsChange::Keymap(keymap)) => {
+                self.choose_keymap(keymap.clone(), cx);
+            }
             SettingsEvent::Change(SettingsChange::CheckProviders) => {
                 // A stopped connection thread is already reported as
                 // disconnected, which the card says.
@@ -717,6 +815,15 @@ impl AppView {
             }
             SettingsEvent::Close => self.close_settings(cx),
         }
+    }
+}
+
+/// Put `keymap` in effect, also in macOS's menu bar, which shows each
+/// item's keys as they were when it was set.
+fn use_keymap(keymap: Keymap, cx: &mut App) {
+    keymap::set(keymap, cx);
+    if cfg!(target_os = "macos") {
+        cx.set_menus(views::app_menus());
     }
 }
 

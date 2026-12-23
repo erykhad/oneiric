@@ -8,6 +8,7 @@ pub mod assets;
 pub mod clock;
 pub mod components;
 pub mod elements;
+pub mod keymap;
 pub mod preferences;
 pub mod terminal;
 #[cfg(feature = "test-support")]

@@ -51,8 +51,8 @@ use std::rc::Rc;
 
 use gpui::{
     Action, AnyElement, App, ClickEvent, Context, Div, ElementId, Hsla, IntoElement, KeyContext,
-    Keystroke, MouseButton, ParentElement, Pixels, RenderOnce, SharedString, Stateful, Styled,
-    Window, WindowControlArea, div, prelude::*, px, relative, svg,
+    MouseButton, ParentElement, Pixels, RenderOnce, SharedString, Stateful, Styled, Window,
+    WindowControlArea, div, prelude::*, px, relative, svg,
 };
 use gpui_component::kbd::Kbd;
 use gpui_component::menu::{ContextMenuExt as _, DropdownMenu, PopupMenu};
@@ -60,6 +60,7 @@ use gpui_component::tooltip::Tooltip;
 use gpui_component::{Icon, Selectable};
 
 use crate::elements::{Accessible as _, Tag};
+use crate::keymap;
 use crate::theme::{
     ActiveColors as _, BarHeight, Color, ControlSize, HEADING_WEIGHT, IconSize, Radius, RowHeight,
     StyledTypography as _, TextSize,
@@ -76,26 +77,14 @@ pub use usage::UsageIndicator;
 
 type ClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
 
-/// How a key cap shows `keystroke`: the platform's own spelling
-/// (gpui-component's, "Ctrl K" or "⌘K"), with a space between keys as the
-/// design draws them, wherever a key is shown (the search box, the add
-/// button, tooltips).
-pub fn key_text(keystroke: &Keystroke) -> SharedString {
-    Kbd::format(keystroke).replace('+', " ").into()
-}
-
 /// The key bound to `action` in the key context `context`, as
-/// [`key_text`] shows it; the first keystroke of the binding that takes
+/// a key cap shows it; the first keystroke of the binding that takes
 /// precedence, as gpui-component's tooltips pick it.
 fn bound_key(action: &dyn Action, context: &str, window: &Window) -> Option<SharedString> {
     let context = KeyContext::parse(context).ok()?;
     let binding = window.highest_precedence_binding_for_action_in_context(action, context)?;
     let key = binding.keystrokes().first()?;
-    Some(key_text(&Keystroke {
-        modifiers: *key.modifiers(),
-        key: key.key().into(),
-        key_char: None,
-    }))
+    Some(keymap::keys(key.modifiers(), key.key()).label().into())
 }
 
 /// A button's click: it goes no further (a row the button sits in does
@@ -2572,19 +2561,6 @@ mod tests {
     use super::*;
 
     actions!(components_test, [Probe]);
-
-    /// Keys read as the design draws them, "Ctrl K" (not "Ctrl+K"), in
-    /// tooltips as on the search box.
-    #[test]
-    fn a_key_reads_with_a_space_between_keys() {
-        let key = Keystroke::parse("ctrl-shift-g").unwrap();
-        let expected = if cfg!(target_os = "macos") {
-            "⌃⇧G"
-        } else {
-            "Ctrl Shift G"
-        };
-        assert_eq!(key_text(&key), expected);
-    }
 
     /// A tooltip finds the key bound to its action in the workspace, also
     /// one bound only while no text field has focus.

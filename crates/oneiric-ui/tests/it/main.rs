@@ -10,6 +10,7 @@ mod composer;
 mod conversation;
 mod delete;
 mod history;
+mod keymap;
 mod no_colour_literals;
 mod pull_requests;
 mod rename;

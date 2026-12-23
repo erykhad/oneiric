@@ -5,6 +5,7 @@
 //!   resume, outgoing commands).
 //! - [`app`]: the root view, [`AppView`]: the workspace wired to a
 //!   connection.
+//! - [`keymap_file`]: the user's shortcuts on disk, `keymap.json`.
 //! - [`logging`]: where log records (ours and GPUI's) go.
 //! - [`preferences`]: what the app keeps on this device itself (the theme),
 //!   apart from the daemon's settings.
@@ -24,6 +25,7 @@ use gpui_component::Root;
 
 pub mod app;
 pub mod connection;
+pub mod keymap_file;
 pub mod logging;
 mod pasted;
 pub mod preferences;
@@ -59,7 +61,9 @@ pub fn run(
     on_window_open: impl FnOnce(&mut Window, Entity<AppView>, &mut App) + 'static,
 ) -> Result<(), RunError> {
     let connection = connection::start(daemon)?;
-    let preferences = preferences::Preferences::load(&oneiric_install::default_local_config_dir());
+    let config_dir = oneiric_install::default_local_config_dir();
+    let preferences = preferences::Preferences::load(&config_dir);
+    let keymap_file = keymap_file::KeymapFile::load(&config_dir);
     // The UI's init runs inside GPUI's event loop; its error comes out here.
     let init_error = Rc::new(RefCell::new(None));
     let init_error_in_loop = init_error.clone();
@@ -71,7 +75,6 @@ pub fn run(
                 cx.quit();
                 return;
             }
-            app::bind_keys(cx);
             app::set_menus(cx);
             // Room for the workspace's three panes: the 264px sidebar and
             // the 400px right pane leave the centre 616px.
@@ -88,7 +91,8 @@ pub fn run(
                     ..Default::default()
                 },
                 move |window, cx| {
-                    let app = cx.new(|cx| AppView::new(connection, preferences, window, cx));
+                    let app =
+                        cx.new(|cx| AppView::new(connection, preferences, keymap_file, window, cx));
                     on_window_open(window, app.clone(), cx);
                     cx.new(|cx| Root::new(app, window, cx))
                 },

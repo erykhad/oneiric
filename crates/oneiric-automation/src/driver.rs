@@ -22,8 +22,8 @@ use std::time::Duration;
 
 use crate::registry::{ElementRegistry, TaggedElement};
 use gpui::{
-    AnyWindowHandle, App, AppContext as _, AsyncApp, Keystroke, Modifiers, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, PlatformInput, Point,
+    AnyWindowHandle, App, AppContext as _, AsyncApp, KeybindingKeystroke, Keystroke, Modifiers,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, PlatformInput, Point,
 };
 use tokio::sync::oneshot;
 
@@ -186,10 +186,17 @@ pub fn type_text(text: &str) -> Result<Gesture, String> {
 /// e.g. `enter` or `ctrl-a backspace`. Fails unless every keystroke parses.
 pub fn press_keys(keys: &str, cx: &App) -> Result<Gesture, String> {
     let os = cx.platform_info().os;
+    let mapper = cx.keyboard_mapper().as_ref();
     let keystrokes = keys
         .split_whitespace()
         .map(|source| {
+            // What the keyboard reports: Ctrl+Shift+5 is Ctrl+% on Windows.
             Keystroke::parse_with_os(source, os)
+                .map(|keys| {
+                    KeybindingKeystroke::new_with_mapper(keys, false, mapper)
+                        .inner()
+                        .clone()
+                })
                 .map(Input::Key)
                 .map_err(|err| format!("invalid keystroke {source:?}: {err}"))
         })

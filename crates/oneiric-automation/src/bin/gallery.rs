@@ -13,6 +13,9 @@
 //!             settings, settings-modified, settings-problems,
 //!             settings-disconnected, settings-search, settings-appearance,
 //!             settings-auto-resume, settings-auto-resume-off, auto-resume-menu,
+//!             settings-keymap, settings-keymap-recording, settings-keymap-refused,
+//!             settings-keymap-conflict, settings-keymap-changed,
+//!             settings-keymap-terminal, settings-keymap-search,
 //!             settings-providers, settings-providers-path, settings-providers-newer,
 //!             settings-providers-too-old, settings-providers-not-found,
 //!             settings-providers-launcher, settings-providers-no-plan,
@@ -100,6 +103,10 @@ use oneiric_ui::elements::{frame_root, selector};
 use oneiric_ui::preferences::set_preferences;
 use oneiric_ui::view_model::changes::fixture_status;
 use oneiric_ui::view_model::git_panel::{CommitEditor, DateFormat, FileView, GitPanelPreferences};
+use oneiric_ui::view_model::keymap::recording::Press;
+use oneiric_ui::view_model::keymap::{
+    Change, Context as Where, Keymap, Keys, command_at, commands,
+};
 use oneiric_ui::view_model::settings::scope::SettingsScope;
 use oneiric_ui::view_model::settings::{
     ClientPreferences, SETTINGS_CHANGED, SectionId, SettingsChange, SettingsModel,
@@ -125,6 +132,9 @@ const COMPONENTS: &str = "workspace, workspace-empty, first-run, project-without
                           settings, settings-modified, settings-problems, \
                           settings-disconnected, settings-search, settings-appearance, \
                           settings-auto-resume, settings-auto-resume-off, auto-resume-menu, \
+                          settings-keymap, settings-keymap-recording, settings-keymap-refused, \
+                          settings-keymap-conflict, settings-keymap-changed, \
+                          settings-keymap-terminal, settings-keymap-search, \
                           settings-source-control, settings-source-control-set, \
                           settings-source-control-signed-out, settings-source-control-missing, \
                           thread-setting-up, thread-setup-failed, sidebar-pull-requests, \
@@ -344,6 +354,8 @@ enum Component {
     /// The settings window over a model, with text in its search box, on
     /// a section (`None`: the one it opens on).
     Settings(Box<SettingsModel>, &'static str, Option<SectionId>),
+    /// The settings window's Keymap page, as the fixture's name says.
+    Keymap(String),
     /// A preview function's sheet.
     Preview(PreviewFn),
 }
@@ -433,6 +445,13 @@ fn component(name: &str) -> Option<Component> {
                 Component::Settings(Box::new(model), "", Some(SectionId::SourceControl))
             })
         }
+        "settings-keymap"
+        | "settings-keymap-recording"
+        | "settings-keymap-refused"
+        | "settings-keymap-conflict"
+        | "settings-keymap-changed"
+        | "settings-keymap-terminal"
+        | "settings-keymap-search" => Some(Component::Keymap(name.to_owned())),
         _ if name.starts_with("settings-providers") => providers_fixture(name)
             .map(|model| Component::Settings(Box::new(model), "", Some(SectionId::Providers))),
         "project-renaming" => Some(Component::Renaming(
@@ -1233,6 +1252,8 @@ fn main() {
             let (title_bar, git_panel) = window_layout(&name);
             set_preferences(title_bar, cx);
             set_preferences(git_panel, cx);
+            // As the app binds them, so what shows a key does.
+            oneiric_ui::keymap::set(shortcuts(&name), cx);
             // As the app sets them, so the title bar shows its menus.
             cx.set_menus(oneiric_ui::views::app_menus());
             let window_size = match component {
@@ -1254,7 +1275,7 @@ fn main() {
                 Component::Settings(_, _, Some(SectionId::WindowLayout)) => {
                     size(SETTINGS_WINDOW.width, px(1060.0))
                 }
-                Component::Settings(..) => SETTINGS_WINDOW,
+                Component::Settings(..) | Component::Keymap(_) => SETTINGS_WINDOW,
                 Component::TerminalSettings(..) => size(px(960.0), px(980.0)),
                 Component::Preview(_) => size(px(1280.0), px(980.0)),
             };
@@ -1280,6 +1301,7 @@ fn main() {
                             | Component::Draft(..)
                             | Component::Suggesting(..)
                             | Component::TerminalSettings(..)
+                            | Component::Keymap(_)
                     );
                     if let Some(path) = out {
                         if let Component::Pointing(_, selector) = &component {
@@ -1447,6 +1469,10 @@ fn main() {
                             });
                             cx.new(|cx| Root::new(view, window, cx))
                         }
+                        Component::Keymap(name) => {
+                            let view = cx.new(|cx| keymap_page(&name, window, cx));
+                            cx.new(|cx| Root::new(view, window, cx))
+                        }
                         Component::Preview(preview) => {
                             let view = cx.new(|_| Preview(preview));
                             cx.new(|cx| Root::new(view, window, cx))
@@ -1457,6 +1483,74 @@ fn main() {
             .detach_and_log_err(cx);
             cx.activate(true);
         });
+}
+
+/// The shortcuts in effect in the component `name`: the default ones, but
+/// where changed ones are shown.
+fn shortcuts(name: &str) -> Keymap {
+    if name != "settings-keymap-changed" {
+        return Keymap::default();
+    }
+    let change = |context, keys: &str, id: &str| {
+        Some(Change {
+            context,
+            keys: Keys::parse(keys)?,
+            command: command_at(id),
+        })
+    };
+    let changes = [
+        change(Where::OutsideTerminals, "ctrl-n", "workspace::NewThread"),
+        // No command: the keys do nothing.
+        change(Where::OutsideTerminals, "ctrl-o", ""),
+        change(
+            Where::TerminalPanel,
+            "ctrl-k",
+            "terminal_panel::SplitTerminal",
+        ),
+    ];
+    Keymap::with_changes(&changes.into_iter().flatten().collect::<Vec<_>>())
+}
+
+/// The settings window on its Keymap page, in the state `name` says.
+fn keymap_page(
+    name: &str,
+    window: &mut gpui::Window,
+    cx: &mut Context<SettingsView>,
+) -> SettingsView {
+    let model = cx.new(|_| {
+        let mut model = SettingsModel::fixture(LogLevel::Info);
+        if name == "settings-keymap-changed" {
+            model.show_keymap_problems(vec![
+                "“ctrl-2”: there is no command “workspace::Fly”.".to_owned(),
+            ]);
+        }
+        model
+    });
+    let mut view = SettingsView::new(model, window, cx);
+    view.select(SectionId::Keymap, window, cx);
+    view.toggle_section(SectionId::Keymap, cx);
+    let mut press = |view: &mut SettingsView, keys: Option<&str>| {
+        view.record(commands::COMMAND_PALETTE, Some(0), window, cx);
+        if let Some(keys) = keys.and_then(Keys::parse) {
+            let press = Press {
+                keys,
+                types_text: false,
+                fields_use: false,
+            };
+            view.press(&press, cx);
+        }
+    };
+    match name {
+        "settings-keymap-recording" => press(&mut view, None),
+        "settings-keymap-refused" => press(&mut view, Some("j")),
+        "settings-keymap-conflict" => press(&mut view, Some("ctrl-o")),
+        "settings-keymap-terminal" => {
+            view.open_group(SectionId::Keymap, "In a terminal", window, cx);
+        }
+        "settings-keymap-search" => view.set_query("ctrl+shift", window, cx),
+        _ => {}
+    }
+    view
 }
 
 /// Move the pointer to the element with `selector`.
