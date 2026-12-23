@@ -98,6 +98,9 @@ pub struct AppView {
     /// The new version could not be started, and the user was asked to do
     /// it: what is not sent is kept as this window closes.
     restart_by_hand: bool,
+    /// The new version was started and this one is quitting, which takes a
+    /// moment: whatever comes in it starts no other.
+    restarted: bool,
     _subscriptions: Vec<Subscription>,
     _updates: Task<()>,
 }
@@ -236,6 +239,7 @@ impl AppView {
             relaunch: Relaunch::of_this_app(),
             unsent,
             restart_by_hand: false,
+            restarted: false,
             _subscriptions: subscriptions,
             _updates: updates,
         }
@@ -654,12 +658,15 @@ impl AppView {
     /// app again in the new version and quit. What is not sent goes along;
     /// if it cannot be written down, this window stays, which has it.
     fn follow_update(&mut self, cx: &mut Context<Self>) {
-        if !self.updating(cx) {
+        if self.restarted || !self.updating(cx) {
             return;
         }
         let keep = || self.unsent.keep(&self.workspace.read(cx).unsent(cx));
         match self.relaunch.into_current_version(keep) {
-            Ok(true) => cx.quit(),
+            Ok(true) => {
+                self.restarted = true;
+                cx.quit();
+            }
             Ok(false) => {}
             Err(err) => {
                 self.restart_by_hand = true;
