@@ -203,6 +203,9 @@ pub const SECTIONS: &[SectionDef] = &[
             "gitPanel.view",
             "gitPanel.diffStats",
             "gitPanel.commitEditor",
+            "git.fallbackBranchName",
+            "git.autoFetch",
+            "git.autoFetchInterval",
         ],
         groups: &[
             ("Title bar", Some("titleBar.accountButton")),
@@ -1128,8 +1131,8 @@ impl SettingsModel {
         let def = self.definition(key).cloned()?;
         // One that means nothing now is not there.
         if let Some(under) = &def.under {
-            let other = self.last_value_of(&under.setting)?.as_str()?;
-            if !under.values.iter().any(|value| value == other) {
+            let other = self.last_value_of(&under.setting)?;
+            if !under.values.contains(other) {
                 return None;
             }
         }
@@ -1150,9 +1153,14 @@ impl SettingsModel {
             SettingControl::Switch => {
                 RowControl::Switch(self.value_of(key).and_then(serde_json::Value::as_bool))
             }
-            SettingControl::Number { max, unit } => RowControl::Number(NumberField {
+            SettingControl::Text { default } => RowControl::Text(TextField {
+                value: self.values().and(value).map(str::to_owned),
+                placeholder: default,
+                code: true,
+            }),
+            SettingControl::Number { min, max, unit } => RowControl::Number(NumberField {
                 value: self.value_of(key).and_then(serde_json::Value::as_u64),
-                min: 0,
+                min,
                 max,
                 unit: unit.unwrap_or_default(),
             }),
@@ -1334,8 +1342,9 @@ impl SettingsModel {
         self.write(key, Some(serde_json::Value::Bool(on)))
     }
 
-    /// The change for what was typed into the field at `key`: words, or a
-    /// number, brought within what it can be. `None` if it is so already,
+    /// The change for what was typed into the field at `key`: text (blank:
+    /// its default, or, with a project chosen, the user's), words, or a
+    /// number brought within what it can be. `None` if it is so already,
     /// it is no number where one goes, or nothing can be sent now.
     pub fn type_value(
         &mut self,
@@ -1347,9 +1356,16 @@ impl SettingsModel {
             return None;
         }
         let row = self.row(key, None, current)?;
+        let is_text = self
+            .definition(key)
+            .is_some_and(|def| matches!(def.control, SettingControl::Text { .. }));
         let value: serde_json::Value = match row.control {
             RowControl::Number(field) => field.read(typed)?.into(),
             RowControl::Text(_) if row.scope == RowScope::ClientPreference => typed.trim().into(),
+            RowControl::Text(_) if is_text => match typed.trim() {
+                "" => return self.reset(key, ClientPreferences::default()),
+                typed => typed.into(),
+            },
             RowControl::Text(_) => typed.split_whitespace().collect::<Vec<_>>().into(),
             RowControl::Command(_) => return self.set_text(key, typed),
             _ => return None,
@@ -1512,6 +1528,15 @@ impl SettingsModel {
             (
                 "git.confirmDefaultBranchCommit",
                 git.confirm_default_branch_commit != defaults.confirm_default_branch_commit,
+            ),
+            (
+                "git.fallbackBranchName",
+                git.fallback_branch_name != defaults.fallback_branch_name,
+            ),
+            ("git.autoFetch", git.auto_fetch != defaults.auto_fetch),
+            (
+                "git.autoFetchInterval",
+                git.auto_fetch_interval != defaults.auto_fetch_interval,
             ),
         ];
         let settings = Settings {
@@ -1872,6 +1897,7 @@ mod tests {
         let model = SettingsModel::fixture_with_git(GitSettings {
             setup_script: Some("pnpm i".into()),
             confirm_default_branch_commit: false,
+            ..GitSettings::default()
         });
         let rows = git_rows(&model);
         assert_eq!(
@@ -1933,7 +1959,9 @@ mod tests {
         assert!(!providers.is_empty());
         assert!(providers.iter().all(|card| *card == Some("claude")));
         assert_eq!(cards(SectionId::SourceControl, ""), [None, Some("git")]);
-        assert_eq!(cards(SectionId::Providers, "default branch"), [None]);
+        // The guard, and the fallback for that branch.
+        let found = cards(SectionId::Providers, "default branch");
+        assert_eq!(found, [None, None]);
     }
 
     #[test]
@@ -2761,14 +2789,105 @@ mod tests {
                 (None, "View"),
                 (None, "Diff stats"),
                 (None, "Commit editor"),
+                (None, "Fallback branch name"),
+                (None, "Auto fetch"),
             ]
         );
         for row in &rows {
-            assert_eq!(row.scope, RowScope::ClientPreference);
+            // What the daemon does for the panel is its settings'.
+            let scope = match row.key.starts_with("git.") {
+                true => RowScope::User,
+                false => RowScope::ClientPreference,
+            };
+            assert_eq!(row.scope, scope, "{}", row.key);
             assert!(!row.modified && row.enabled, "{}", row.key);
         }
         assert_eq!(selected(&rows[0]), ["avatar"]);
         assert_eq!(selected(&rows[4]), ["status"]);
+    }
+
+    /// How often shows under the switch while it is on, for the project
+    /// chosen as for the user.
+    #[test]
+    fn how_often_to_fetch_shows_while_auto_fetch_is_on() {
+        let on = GitSettings {
+            auto_fetch: true,
+            ..GitSettings::default()
+        };
+        let model = SettingsModel::fixture_with_git(on.clone());
+        let rows = page(&model, SectionId::WindowLayout, "").rows;
+        let last = rows.last().unwrap();
+        assert_eq!(
+            (last.key.as_str(), last.under),
+            ("git.autoFetchInterval", true)
+        );
+        let RowControl::Number(every) = &last.control else {
+            panic!("a number of seconds");
+        };
+        assert_eq!((every.value, every.unit.as_str()), (Some(60), "seconds"));
+        assert_eq!(every.read("5"), Some(15), "no more often than that");
+        // Found, by the switch, while it is off.
+        let off = SettingsModel::fixture_with_git(GitSettings::default());
+        let found = page(&off, SectionId::WindowLayout, "fetch every").rows;
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].key, "git.autoFetch");
+
+        let mut model = SettingsModel::fixture_with_projects();
+        let web = ProjectId::new(1);
+        let settings = Settings {
+            git: on,
+            ..Settings::default()
+        };
+        model.show_projects(vec![ProjectSettings {
+            project_id: web,
+            settings,
+            status: Vec::new(),
+            own_variables: Vec::new(),
+            problems: Vec::new(),
+        }]);
+        let shows = |model: &SettingsModel| {
+            let page = page(model, SectionId::WindowLayout, "");
+            assert_eq!(page.note, None);
+            page.rows
+                .iter()
+                .any(|row| row.key == "git.autoFetchInterval")
+        };
+        assert!(!shows(&model));
+        model.set_scope(SettingsScope::Project(web));
+        assert!(shows(&model));
+    }
+
+    /// Typed as it is, spaces around it aside; left blank it is the
+    /// default again, or the user's with a project chosen.
+    #[test]
+    fn the_fallback_branch_is_typed_and_cleared() {
+        const FALLBACK: &str = "git.fallbackBranchName";
+        let current = ClientPreferences::default();
+        let develop = || {
+            SettingsModel::fixture_with_git(GitSettings {
+                fallback_branch_name: "develop".into(),
+                ..GitSettings::default()
+            })
+        };
+        let row = develop().row(FALLBACK, None, &current).unwrap();
+        assert_eq!(
+            row.control,
+            RowControl::Text(TextField {
+                value: Some("develop".into()),
+                placeholder: "main".into(),
+                code: true,
+            })
+        );
+        assert!(row.modified);
+        let typed = |text: &str| {
+            let change = develop().type_value(FALLBACK, text, &current)?;
+            Some(write_of(change).1.value)
+        };
+        assert_eq!(typed(" trunk "), Some(Some("trunk".into())));
+        assert_eq!(typed("develop"), None);
+        assert_eq!(typed(" "), Some(None));
+        let mut unset = SettingsModel::fixture_with_git(GitSettings::default());
+        assert_eq!(unset.type_value(FALLBACK, "", &current), None);
     }
 
     /// Each changes and resets its own group, whichever it is in.
