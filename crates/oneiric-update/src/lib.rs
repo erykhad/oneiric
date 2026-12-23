@@ -7,17 +7,20 @@
 //! - [`layout`]: the per-user install root, side-by-side versions, the
 //!   pointer file.
 //! - [`stage`]: unpacking a verified archive next to the running version.
+//! - [`staged`]: which version is staged, and which archive it came from.
 //! - [`apply`]: switching versions with a SQLite snapshot, a trial daemon
 //!   and rollback.
 //! - [`install`]: what the installer may do (no downgrades, never under a
 //!   running daemon).
 //! - [`release`]: writing a manifest in the release workflow.
+//! - [`cli`]: the command line over all of the above.
 //!
-//! Binaries: `oneiric-updater` (CLI over all of the above) and
+//! Binaries: `oneiric-updater` ([`cli`]) and
 //! `oneiric-launcher` (what shortcuts start).
 
 pub mod apply;
 pub mod check;
+pub mod cli;
 mod disk;
 pub mod fetch;
 pub mod install;
@@ -26,6 +29,7 @@ pub mod layout;
 pub mod manifest;
 pub mod release;
 pub mod stage;
+pub mod staged;
 pub mod trust;
 
 use std::time::SystemTime;
@@ -55,6 +59,8 @@ pub enum UpdateError {
     Layout(#[from] LayoutError),
     #[error("signature file is not UTF-8")]
     SignatureNotText,
+    #[error("another oneiric-updater is downloading a release in this install root")]
+    Downloading,
 }
 
 impl From<Rejection> for UpdateError {
@@ -89,6 +95,12 @@ pub struct StageRequest<'a> {
 /// Fetch the manifest and its signature, verify them, and if a newer
 /// version is offered to this install, download, verify and unpack it into
 /// the install root. Never touches the running version or the pointer.
+///
+/// A version already staged from the very archive the manifest names is not
+/// downloaded again. One such run at a time per install root
+/// ([`UpdateError::Downloading`]): two would write the same download. It
+/// takes the updater lock only to unpack, so a download never keeps an
+/// `apply` or the installer waiting.
 pub fn fetch_and_stage(
     fetcher: &Fetcher,
     key: &TrustedKey,
@@ -116,6 +128,13 @@ pub fn fetch_and_stage(
         Outcome::NotInRollout { version } => return Ok(StageOutcome::NotInRollout { version }),
         Outcome::Available { manifest, file } => (manifest, file),
     };
+    let downloading = Downloading::start(root)?;
+    let version = manifest.version;
+    if staged::read(root)
+        .is_some_and(|staged| staged.version == version && staged.sha256 == file.sha256)
+    {
+        return Ok(StageOutcome::Staged { version });
+    }
     let downloads = root.updates_dir().join("downloads");
     std::fs::create_dir_all(&downloads).map_err(|source| FetchError::Io {
         action: "creating",
@@ -125,10 +144,45 @@ pub fn fetch_and_stage(
     // `check` guarantees the name is a plain file name.
     let archive = downloads.join(&file.name);
     fetcher.download(&file, &archive)?;
-    let staged = stage::unpack(root, &manifest.version, &archive);
+    // Not what is recorded any more once its directory is replaced.
+    staged::forget(root)?;
+    let unpacked = stage::unpack(root, &version, &archive);
     let _ = std::fs::remove_file(&archive);
-    staged?;
-    Ok(StageOutcome::Staged {
-        version: manifest.version,
-    })
+    unpacked?;
+    staged::record(root, &version, &file.sha256)?;
+    drop(downloading);
+    Ok(StageOutcome::Staged { version })
+}
+
+/// Held while a release is downloaded into an install root: an OS file lock
+/// (`updates\download.lock`), released if its holder dies.
+struct Downloading {
+    _lock: std::fs::File,
+}
+
+impl Downloading {
+    fn start(root: &InstallRoot) -> Result<Self, UpdateError> {
+        let path = root.updates_dir().join("download.lock");
+        let io_err = |action: &'static str| {
+            let path = path.clone();
+            move |source| FetchError::Io {
+                action,
+                path,
+                source,
+            }
+        };
+        std::fs::create_dir_all(root.updates_dir()).map_err(io_err("creating"))?;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(io_err("opening"))?;
+        match file.try_lock() {
+            Ok(()) => Ok(Self { _lock: file }),
+            Err(std::fs::TryLockError::WouldBlock) => Err(UpdateError::Downloading),
+            Err(std::fs::TryLockError::Error(err)) => Err(io_err("locking")(err).into()),
+        }
+    }
 }

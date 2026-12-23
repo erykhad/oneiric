@@ -194,3 +194,51 @@ fn the_default_fetcher_refuses_plain_http() {
     assert!(matches!(err, FetchError::Http { .. }), "{err}");
     assert_eq!(release.server.hits("/manifest-stable.json"), 0);
 }
+
+/// The daemon checks every hour: what is staged is not downloaded again.
+#[test]
+fn a_version_staged_from_the_same_archive_is_not_downloaded_again() {
+    let release = publish();
+    let (_dir, root) = root();
+    let staged = StageOutcome::Staged {
+        version: Version::new(0, 2, 0),
+    };
+    assert_eq!(stage(&release, &root, "0.1.0").unwrap(), staged);
+    assert_eq!(stage(&release, &root, "0.1.0").unwrap(), staged);
+    assert_eq!(release.server.hits(ZIP_PATH), 1);
+
+    // One a program is missing from is.
+    std::fs::remove_file(root.program(&Version::new(0, 2, 0), APP)).unwrap();
+    assert_eq!(stage(&release, &root, "0.1.0").unwrap(), staged);
+    assert_eq!(release.server.hits(ZIP_PATH), 2);
+    root.check_complete(&Version::new(0, 2, 0)).unwrap();
+}
+
+/// What is on disk must have come from the archive the signed manifest
+/// names now, not just carry its version.
+#[test]
+fn a_version_staged_from_another_archive_is_downloaded_again() {
+    let release = publish();
+    let (_dir, root) = root();
+    stage(&release, &root, "0.1.0").unwrap();
+    let record = root.updates_dir().join("staged.json");
+    let text = std::fs::read_to_string(&record).unwrap();
+    let sha = &text[text.find("sha256").unwrap() + 10..][..64];
+    std::fs::write(&record, text.replace(sha, &"0".repeat(64))).unwrap();
+    stage(&release, &root, "0.1.0").unwrap();
+    assert_eq!(release.server.hits(ZIP_PATH), 2);
+}
+
+#[test]
+fn one_download_runs_at_a_time_per_install_root() {
+    let release = publish();
+    let (_dir, root) = root();
+    std::fs::create_dir_all(root.updates_dir()).unwrap();
+    let other = std::fs::File::create(root.updates_dir().join("download.lock")).unwrap();
+    other.try_lock().unwrap();
+    let err = stage(&release, &root, "0.1.0").unwrap_err();
+    assert!(matches!(err, UpdateError::Downloading), "{err}");
+    assert_eq!(release.server.hits(ZIP_PATH), 0);
+    drop(other);
+    stage(&release, &root, "0.1.0").unwrap();
+}

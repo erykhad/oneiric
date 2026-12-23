@@ -14,7 +14,9 @@
 //!    as a manual backup until the next update. Only that one is checked; an
 //!    older committed id may be used again, because the next commit pruned
 //!    what it left, and the run token means nothing an earlier run of the
-//!    id left behind is trusted.
+//!    id left behind is trusted. Once it is recorded, tell the daemon so
+//!    ([`ApplyRequest::report`]): it exits only then, so a daemon never
+//!    stops for an update that nothing will finish.
 //! 3. Wait for the old daemon (the PID it passed in) to exit, then take the
 //!    database lock ([`DbLock`]). Every `oneiricd` holds that
 //!    lock for its whole life, so holding it proves no daemon uses the
@@ -80,6 +82,7 @@ use oneiric_install::custody::{self, CustodyError, DbLock, Fence, Fencing, Role,
 use oneiric_install::launch::{self, DaemonLaunch, TrialLaunch};
 use oneiric_install::run::RunToken;
 use oneiric_install::trial::{Ready, TrialDir};
+use oneiric_install::updater::ApplyReport;
 use oneiric_store::StoreError;
 use semver::Version;
 
@@ -125,6 +128,10 @@ pub struct ApplyRequest {
     /// How long the trial has to report ready; `None` for
     /// [`default_ready_timeout`] of the database's size.
     pub ready_timeout: Option<Duration>,
+    /// Where to write [`ApplyReport::Recorded`] once the update is durably
+    /// pending, for the daemon that waits for it before it exits. An
+    /// absolute path.
+    pub report: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -269,7 +276,11 @@ pub fn apply<H: Host>(
     if !is_plain_file_name(&request.update_id) {
         return Err(ApplyError::BadId(request.update_id.clone()));
     }
-    for path in [root.path(), request.state_dir.as_path()] {
+    let report = request.report.as_deref();
+    for path in [root.path(), request.state_dir.as_path()]
+        .into_iter()
+        .chain(report)
+    {
         if !path.is_absolute() {
             return Err(ApplyError::RelativePath(path.to_owned()));
         }
@@ -328,6 +339,15 @@ pub fn apply<H: Host>(
         journal,
     };
     run.save()?;
+    if let Some(report) = &request.report {
+        let recorded = ApplyReport::Recorded {
+            update_id: request.update_id.clone(),
+        };
+        // The daemon would never exit: give up now, nothing changed.
+        if let Err(err) = recorded.write(report) {
+            return run.abort(format!("telling the daemon: {err}"), None);
+        }
+    }
     run.execute()
 }
 

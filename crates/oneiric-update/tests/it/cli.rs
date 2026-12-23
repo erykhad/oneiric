@@ -7,6 +7,9 @@ use oneiric_install::custody::Fencing as _;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use oneiric_install::updater::{
+    ApplyReport, Ask, EndedUpdate, ReleaseReport, UpdaterStatus, answer,
+};
 use oneiric_process::{Finished, Spawn};
 use oneiric_update::journal::{self, Phase, Snapshot, UpdateRecord};
 use oneiric_update::layout::{APP, InstallRoot, LAUNCHER, REQUIRED_PROGRAMS, exe};
@@ -521,4 +524,109 @@ fn help_lists_the_commands_their_options_and_the_exit_codes() {
     for option in ["--root", "--state-dir", "--trial-timeout-secs", "--abandon"] {
         assert!(stdout.contains(option), "lacks {option}: {stdout}");
     }
+}
+
+/// Run what the daemon runs, and read its answer.
+fn ask<T: serde::de::DeserializeOwned>(ask: Ask, root: &InstallRoot) -> T {
+    let run = Spawn::background(UPDATER_BIN)
+        .args(ask.to_args(root.path()))
+        .run()
+        .unwrap();
+    answer(&text(&run.stdout)).unwrap_or_else(|| panic!("{ask:?} answered {run:?}"))
+}
+
+#[test]
+fn the_daemon_is_told_how_the_install_stands() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = InstallRoot::new(dir.path().join("root"));
+    install(&root, "0.1.0");
+    let status: UpdaterStatus = ask(Ask::Status, &root);
+    assert_eq!((status.current, status.staged), (None, None));
+
+    root.activate(&Version::new(0, 1, 0)).unwrap();
+    install(&root, "0.2.0");
+    let record = |phase| UpdateRecord {
+        id: "u1".into(),
+        from: Version::new(0, 1, 0),
+        from_previous: None,
+        to: Version::new(0, 2, 0),
+        state_db: dir.path().join("state.sqlite"),
+        snapshot: Snapshot::NotTaken,
+        phase,
+        run: "r1".into(),
+    };
+    journal::testing::leave_pending(&root, &record(Phase::WaitingForOldDaemon)).unwrap();
+    std::fs::write(
+        root.updates_dir().join("staged.json"),
+        br#"{"version":"0.2.0","sha256":"00"}"#,
+    )
+    .unwrap();
+    let status: UpdaterStatus = ask(Ask::Status, &root);
+    assert_eq!(status.current.as_deref(), Some("0.1.0"));
+    assert_eq!(status.staged.as_deref(), Some("0.2.0"));
+    assert_eq!(status.pending.as_deref(), Some("0.2.0"));
+    assert_eq!(status.last, None);
+
+    // Its last phase is recorded: it has ended, though it is not cleared
+    // yet. (The daemon a rollback starts asks just then.)
+    let rolled_back = Phase::RolledBack {
+        reason: "the trial failed".into(),
+    };
+    journal::testing::leave_pending(&root, &record(rolled_back)).unwrap();
+    let status: UpdaterStatus = ask(Ask::Status, &root);
+    assert_eq!(status.pending, None);
+    assert_eq!(
+        status.last,
+        Some(EndedUpdate {
+            from: "0.1.0".into(),
+            to: "0.2.0".into(),
+            failure: Some("the trial failed".into()),
+        })
+    );
+}
+
+/// A failure is an answer too, not only words on stderr.
+#[test]
+fn a_check_and_a_stage_that_fail_answer_why() {
+    if option_env!("ONEIRIC_UPDATE_PUBLIC_KEY").is_some() {
+        // This build has a key and would ask GitHub.
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = InstallRoot::new(dir.path());
+    let status: UpdaterStatus = ask(Ask::Status, &root);
+    assert!(!status.has_key);
+    for what in [Ask::Check, Ask::Stage] {
+        let ReleaseReport::Failed { reason } = ask(what, &root) else {
+            panic!("{what:?} without a key did not fail");
+        };
+        assert!(reason.contains("ONEIRIC_UPDATE_PUBLIC_KEY"), "{reason}");
+    }
+}
+
+/// The daemon keeps running on this answer, so a refusal must reach it.
+#[test]
+fn an_apply_that_is_refused_reports_why() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = InstallRoot::new(dir.path().join("root"));
+    install(&root, "0.1.0");
+    root.activate(&Version::new(0, 1, 0)).unwrap();
+    let launch = oneiric_install::updater::ApplyLaunch {
+        root: root.path().to_owned(),
+        to: "0.2.0".into(),
+        state_dir: dir.path().join("state"),
+        config_dir: dir.path().join("config"),
+        listen: "127.0.0.1:1".into(),
+        wait_pid: std::process::id(),
+        report: dir.path().join("report.json"),
+    };
+    let run = Spawn::background(UPDATER_BIN)
+        .args(launch.to_args())
+        .run()
+        .unwrap();
+    assert_eq!(run.code, Some(1), "{}", text(&run.stderr));
+    let Some(ApplyReport::Refused { reason }) = ApplyReport::read(&launch.report) else {
+        panic!("no refusal reported");
+    };
+    assert!(reason.contains("0.2.0"), "{reason}");
 }
