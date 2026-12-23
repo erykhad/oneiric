@@ -262,10 +262,15 @@ pub enum ClientMessage {
     },
     /// Set one setting in the daemon's settings file. The reply is
     /// `accepted`, `conflict` (the file changed since `expected_version`),
-    /// `rejected` (no such setting, a value it cannot take, or a file that
-    /// must be fixed by hand) or `failed` (the file could not be written).
+    /// `rejected` (no such setting or project, a setting no project can
+    /// override, a value it cannot take, or a file that must be fixed by
+    /// hand) or `failed` (the file could not be written).
     WriteSetting {
         request_id: u64,
+        /// The project to override it for (ADR 0028), which only some
+        /// settings allow; left out, it is the user's own setting.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project_id: Option<ProjectId>,
         /// The setting, as a dotted path (`log.level`).
         key: String,
         value: serde_json::Value,
@@ -278,6 +283,10 @@ pub enum ClientMessage {
     /// `write_setting` is.
     ResetSetting {
         request_id: u64,
+        /// The project whose override to remove, so it follows the user's
+        /// setting again; left out, it is the user's own setting.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project_id: Option<ProjectId>,
         /// The setting, as a dotted path (`log.level`).
         key: String,
         /// The `version` of the settings the client saw, as for
@@ -494,7 +503,8 @@ pub enum ServerMessage {
     /// default, or, when the whole file could not be used, every setting is
     /// as it last was).
     Settings {
-        settings: settings::Settings,
+        // Boxed: far larger than most messages.
+        settings: Box<settings::Settings>,
         /// Which contents of the settings file these are; a write names it
         /// as its `expected_version`. Empty when there is no file.
         version: String,
@@ -504,6 +514,10 @@ pub enum ServerMessage {
         /// What concerns the whole file rather than one setting (it does
         /// not parse, cannot be read, or is not watched), for people.
         problems: Vec<String>,
+        /// Each project's settings, the user's with what the file overrides
+        /// for it (ADR 0028). Sent again when a project is added or
+        /// removed.
+        projects: Vec<settings::ProjectSettings>,
     },
     /// One provider's plan usage as it now is, to a client watching it:
     /// it replaces what the client knew of that provider's usage.

@@ -66,6 +66,13 @@ pub(crate) enum Request {
         project_id: ProjectId,
         reply: oneshot::Sender<Option<ProjectRoot>>,
     },
+    ProjectRootOf {
+        thread_id: ThreadId,
+        reply: oneshot::Sender<Option<ProjectRoot>>,
+    },
+    ProjectRoots {
+        reply: oneshot::Sender<Vec<(ProjectId, ProjectRoot)>>,
+    },
     /// Stop the engine (see [`crate::EngineHandle::shutdown`]); `reply`
     /// is answered once it has stopped and closed the store.
     Shutdown { reply: oneshot::Sender<()> },
@@ -228,6 +235,14 @@ impl<C: Clock> Actor<C> {
                 let root = self.state.projects.get(&project_id);
                 let _ = reply.send(root.map(|project| project.root.clone()));
             }
+            Request::ProjectRootOf { thread_id, reply } => {
+                let _ = reply.send(self.state.project_root_of(thread_id).cloned());
+            }
+            Request::ProjectRoots { reply } => {
+                let projects = self.state.projects.values();
+                let roots = projects.map(|project| (project.id, project.root.clone()));
+                let _ = reply.send(roots.collect());
+            }
             // `run` stops on it before handing requests here.
             Request::Shutdown { .. } => {}
         }
@@ -237,6 +252,9 @@ impl<C: Clock> Actor<C> {
         match message {
             Internal::Report { command, reply } => {
                 let _ = reply.send(self.execute(&command, None));
+            }
+            Internal::ProjectRootOf { thread_id, reply } => {
+                let _ = reply.send(self.state.project_root_of(thread_id).cloned());
             }
             Internal::Finished { id, command } => self.finish(id, command),
         }

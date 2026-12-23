@@ -4,18 +4,24 @@
 //! changes only the one value, through a concrete syntax tree that keeps
 //! comments, order and formatting, and only if the file is still the one
 //! the client saw. One write runs at a time.
+//!
+//! What a project overrides is written the same way, in the project's
+//! entry (ADR 0028), which is found however its folder is written there.
 
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use jsonc_parser::cst::{CstInputValue, CstRootNode};
+use jsonc_parser::cst::{CstInputValue, CstObject, CstObjectProp, CstRootNode};
+use oneiric_protocol::settings::PROJECTS_KEY;
 use serde_json::Value;
 use tokio::sync::watch;
 
+use crate::projects::{NOT_PER_PROJECT, merges, same_folder};
 use crate::watch::publish;
 use crate::{
-    Loaded, Problem, SCHEMA_REFERENCE, jsonc, lookup, parse, real_file, setting_keys, without_bom,
+    Loaded, Problem, Refusal, RefusedOverride, SCHEMA_REFERENCE, definitions, jsonc, lookup, parse,
+    real_file, without_bom,
 };
 
 const NOT_AN_OBJECT: &str = "the file must hold one JSON object";
@@ -27,6 +33,8 @@ pub enum WriteError {
     Conflict,
     /// No setting has this key (or it names a group, not a setting).
     UnknownKey(String),
+    /// The setting is not one a project can override.
+    NotPerProject(String),
     /// The setting cannot take this value.
     Invalid { key: String, message: String },
     /// The file does not parse; it must be fixed by hand first.
@@ -43,6 +51,7 @@ impl fmt::Display for WriteError {
                 "the settings file changed since it was read; read it again and retry"
             ),
             Self::UnknownKey(key) => write!(f, "there is no setting `{key}`"),
+            Self::NotPerProject(key) => write!(f, "`{key}`: {NOT_PER_PROJECT}"),
             Self::Invalid { key, message } => write!(f, "`{key}`: {message}"),
             Self::Unusable(message) => {
                 write!(
@@ -83,7 +92,27 @@ impl SettingsWriter {
     /// the caller saw). Blocks on file IO. Watchers see the new settings
     /// when it returns.
     pub fn set(&self, key: &str, value: &Value, expected_version: &str) -> Result<(), WriteError> {
-        self.change(expected_version, |text| edit(text, key, value))
+        self.change(expected_version, |text| edit(text, None, key, value))
+    }
+
+    /// [`Self::set`], for the project whose folder is `project` alone. A
+    /// setting that is merged by name (`terminal.env`) is overridden by the
+    /// names in `value`; with none left it is no longer overridden.
+    pub fn set_for_project(
+        &self,
+        project: &str,
+        key: &str,
+        value: &Value,
+        expected_version: &str,
+    ) -> Result<(), WriteError> {
+        let adds_nothing = value.as_object().is_some_and(serde_json::Map::is_empty)
+            && definitions().iter().any(|s| s.key == key && merges(s));
+        if adds_nothing {
+            return self.reset_for_project(project, key, expected_version);
+        }
+        self.change(expected_version, |text| {
+            edit(text, Some(project), key, value)
+        })
     }
 
     /// Remove the setting at the dotted `key` from the file, so it has its
@@ -91,7 +120,20 @@ impl SettingsWriter {
     /// file does not set is left as it is.
     /// Blocks on file IO. Watchers see the new settings when it returns.
     pub fn reset(&self, key: &str, expected_version: &str) -> Result<(), WriteError> {
-        self.change(expected_version, |text| remove_setting(text, key))
+        self.change(expected_version, |text| remove_setting(text, None, key))
+    }
+
+    /// [`Self::reset`], for the project whose folder is `project`: it has
+    /// the user's setting again.
+    pub fn reset_for_project(
+        &self,
+        project: &str,
+        key: &str,
+        expected_version: &str,
+    ) -> Result<(), WriteError> {
+        self.change(expected_version, |text| {
+            remove_setting(text, Some(project), key)
+        })
     }
 
     /// Edit the file with `edit`, one change at a time, if it is still at
@@ -155,51 +197,141 @@ impl SettingsWriter {
     }
 }
 
-/// The file's text with the setting at `key` set to `value`, everything
-/// else kept as it was.
-fn edit(text: &str, key: &str, value: &Value) -> Result<String, WriteError> {
-    let path: Vec<&str> = key.split('.').collect();
-    if !is_setting(&path) {
-        return Err(WriteError::UnknownKey(key.to_owned()));
+/// The way from the root of the file to a value.
+struct Way<'a> {
+    /// The groups on the way, outermost first.
+    groups: Vec<Step<'a>>,
+    /// The setting's own name.
+    name: &'a str,
+}
+
+#[derive(Clone, Copy)]
+enum Step<'a> {
+    Name(&'a str),
+    /// A project's entry, found by its folder.
+    Folder(&'a str),
+}
+
+impl<'a> Way<'a> {
+    /// The way to the setting at `key`, in `project`'s entry if given.
+    fn to(project: Option<&'a str>, key: &'a str) -> Result<Self, WriteError> {
+        let setting = definitions().iter().find(|setting| setting.key == key);
+        let mut names: Vec<&str> = key.split('.').collect();
+        let (Some(setting), Some(name)) = (setting, names.pop()) else {
+            return Err(WriteError::UnknownKey(key.to_owned()));
+        };
+        if project.is_some() && !setting.per_project {
+            return Err(WriteError::NotPerProject(key.to_owned()));
+        }
+        let entry = project.map(|folder| [Step::Name(PROJECTS_KEY), Step::Folder(folder)]);
+        Ok(Self {
+            groups: entry
+                .into_iter()
+                .flatten()
+                .chain(names.into_iter().map(Step::Name))
+                .collect(),
+            name,
+        })
     }
+}
+
+impl Step<'_> {
+    /// The property of `object` it goes to, if there is one.
+    fn find(self, object: &CstObject) -> Result<Option<CstObjectProp>, WriteError> {
+        match self {
+            Self::Name(name) => Ok(object.get(name)),
+            Self::Folder(folder) => {
+                let mut found = object.properties().into_iter().filter(|entry| {
+                    let written = entry.decoded_name();
+                    written.is_some_and(|written| same_folder(&written, folder))
+                });
+                let entry = found.next();
+                match found.next() {
+                    Some(_) => Err(WriteError::Unusable(format!(
+                        "`{PROJECTS_KEY}` has more than one entry for {folder}; keep one"
+                    ))),
+                    None => Ok(entry),
+                }
+            }
+        }
+    }
+
+    fn name(&self) -> &str {
+        match self {
+            Self::Name(name) | Self::Folder(name) => name,
+        }
+    }
+}
+
+/// The value `loaded` has at `key`, in `project`'s entry if given.
+fn value_in(loaded: &Loaded, project: Option<&str>, key: &str) -> Option<Value> {
+    match project {
+        None => {
+            let settings = serde_json::to_value(&loaded.settings).ok()?;
+            lookup(&settings, key).cloned()
+        }
+        Some(project) => loaded.overrides_for(project)?.value(key).cloned(),
+    }
+}
+
+/// Why `loaded` does not have the value the file gives the setting at `key`,
+/// in `project`'s entry if given.
+fn refusal(loaded: &Loaded, project: Option<&str>, key: &str) -> Option<String> {
+    let problems = match project {
+        None => &loaded.problems[..],
+        Some(project) => loaded.overrides_for(project)?.problems(),
+    };
+    problems.iter().find_map(|problem| match problem {
+        Problem::Invalid {
+            key: found,
+            message,
+        } if found == key => Some(message.clone()),
+        Problem::Override(RefusedOverride {
+            key: Some(found),
+            why: Refusal::Invalid(message),
+            ..
+        }) if found == key => Some(message.clone()),
+        _ => None,
+    })
+}
+
+/// The file's text with the setting at `key` set to `value` (for `project`
+/// alone, if given), everything else kept as it was.
+fn edit(text: &str, project: Option<&str>, key: &str, value: &Value) -> Result<String, WriteError> {
+    let way = Way::to(project, key)?;
     let root =
         CstRootNode::parse(text, &jsonc()).map_err(|err| WriteError::Unusable(err.to_string()))?;
-    let Some((name, groups)) = path.split_last() else {
-        return Err(WriteError::UnknownKey(key.to_owned()));
-    };
     // Never replace what the file holds when it is not an object: reading
     // it reports it, and it must be fixed by hand.
     let Some(mut object) = root.object_value_or_create() else {
         return Err(WriteError::Unusable(NOT_AN_OBJECT.to_owned()));
     };
-    for group in groups {
+    for step in way.groups {
+        let group = match step.find(&object)? {
+            Some(prop) => prop.object_value(),
+            None => object
+                .append(step.name(), CstInputValue::Object(Vec::new()))
+                .object_value(),
+        };
         // Likewise a group: `"log": "debug"` is reported, never replaced.
-        object = object.object_value_or_create(group).ok_or_else(|| {
-            WriteError::Unusable(format!("`{group}` must be an object to hold settings"))
+        object = group.ok_or_else(|| {
+            WriteError::Unusable(format!(
+                "`{}` must be an object to hold settings",
+                step.name()
+            ))
         })?;
     }
-    match object.get(name) {
+    match object.get(way.name) {
         Some(prop) => prop.set_value(input(value)),
         None => {
-            object.append(name, input(value));
+            object.append(way.name, input(value));
         }
     }
     let edited = root.to_string();
     let read_back = parse(&edited);
     // The value must be one the setting takes; other problems the file
     // already had are not this write's to fix.
-    let refused = read_back
-        .problems
-        .iter()
-        .cloned()
-        .find_map(|problem| match problem {
-            Problem::Invalid {
-                key: found,
-                message,
-            } if found == key => Some(message),
-            _ => None,
-        });
-    match refused {
+    match refusal(&read_back, project, key) {
         Some(message) => Err(WriteError::Invalid {
             key: key.to_owned(),
             message,
@@ -207,12 +339,7 @@ fn edit(text: &str, key: &str, value: &Value) -> Result<String, WriteError> {
         // A file that names a group or setting twice is read by its last
         // one, while the edit changed the first: refuse rather than report
         // a write that changed nothing.
-        None if serde_json::to_value(&read_back.settings)
-            .ok()
-            .as_ref()
-            .and_then(|settings| lookup(settings, key))
-            != Some(value) =>
-        {
+        None if value_in(&read_back, project, key).as_ref() != Some(value) => {
             Err(WriteError::Unusable(twice(key)))
         }
         None => Ok(edited),
@@ -224,18 +351,13 @@ fn twice(key: &str) -> String {
     format!("`{key}` (or a group holding it) appears more than once; keep one")
 }
 
-/// The file's text without the setting at `key`, and without the groups
-/// that held only it; everything else kept as it was.
-fn remove_setting(text: &str, key: &str) -> Result<String, WriteError> {
-    let path: Vec<&str> = key.split('.').collect();
-    if !is_setting(&path) {
-        return Err(WriteError::UnknownKey(key.to_owned()));
-    }
+/// The file's text without the setting at `key` (for `project` alone, if
+/// given), and without the groups that held only it; everything else kept
+/// as it was.
+fn remove_setting(text: &str, project: Option<&str>, key: &str) -> Result<String, WriteError> {
+    let way = Way::to(project, key)?;
     let root =
         CstRootNode::parse(text, &jsonc()).map_err(|err| WriteError::Unusable(err.to_string()))?;
-    let Some((name, groups)) = path.split_last() else {
-        return Err(WriteError::UnknownKey(key.to_owned()));
-    };
     let Some(mut object) = root.object_value() else {
         return match root.value() {
             None => Ok(text.to_owned()),
@@ -244,8 +366,8 @@ fn remove_setting(text: &str, key: &str) -> Result<String, WriteError> {
     };
     // Each group's property, outermost first, to drop the ones left empty.
     let mut group_props = Vec::new();
-    for group in groups {
-        let Some(prop) = object.get(group) else {
+    for step in way.groups {
+        let Some(prop) = step.find(&object)? else {
             return Ok(text.to_owned());
         };
         let Some(inner) = prop.object_value() else {
@@ -254,7 +376,7 @@ fn remove_setting(text: &str, key: &str) -> Result<String, WriteError> {
         group_props.push((prop, inner.clone()));
         object = inner;
     }
-    let Some(prop) = object.get(name) else {
+    let Some(prop) = object.get(way.name) else {
         return Ok(text.to_owned());
     };
     prop.remove();
@@ -271,16 +393,15 @@ fn remove_setting(text: &str, key: &str) -> Result<String, WriteError> {
         prop.remove();
     }
     let edited = root.to_string();
-    if parse(&edited).set_in_file.iter().any(|set| set == key) {
+    let read_back = parse(&edited);
+    let still_set = match project {
+        None => read_back.set_in_file.iter().any(|set| set == key),
+        Some(project) => value_in(&read_back, Some(project), key).is_some(),
+    };
+    if still_set {
         return Err(WriteError::Unusable(twice(key)));
     }
     Ok(edited)
-}
-
-/// Whether `path` names a setting, not a group of them.
-fn is_setting(path: &[&str]) -> bool {
-    let key = path.join(".");
-    setting_keys().contains(&key)
 }
 
 fn input(value: &Value) -> CstInputValue {
@@ -650,9 +771,181 @@ pub(crate) mod tests {
 
     #[test]
     fn strings_are_escaped() {
-        let text = edit("{}", "log.level", &json!("a\"b\\c")).unwrap_err();
+        let text = edit("{}", None, "log.level", &json!("a\"b\\c")).unwrap_err();
         // The value is refused (not a level), but only after it was
         // written as valid JSON and read back.
         assert!(matches!(text, WriteError::Invalid { message, .. } if message.contains("a\"b\\c")));
+    }
+
+    const ACME: &str = r"C:\code\acme";
+
+    #[test]
+    fn a_projects_override_is_written_into_its_entry() {
+        let f = fixture(Some(
+            "{\n  // mine\n  \"git\": { \"setupScript\": \"npm ci\" }\n}\n",
+        ));
+        f.writer
+            .set_for_project(ACME, "git.setupScript", &json!("pnpm i"), &f.version())
+            .unwrap();
+        let text = f.text();
+        assert!(text.contains("// mine"), "{text}");
+        assert!(text.contains(r#""C:\\code\\acme""#), "{text}");
+        let loaded = f.current.borrow().clone();
+        assert_eq!(loaded.settings.git.setup_script.as_deref(), Some("npm ci"));
+        let script = |root| loaded.settings_for(Some(root)).git.setup_script.clone();
+        assert_eq!(script(ACME).as_deref(), Some("pnpm i"));
+        assert_eq!(script(r"C:\code\other").as_deref(), Some("npm ci"));
+    }
+
+    /// The entry the user wrote is the one that changes, comments and all.
+    #[test]
+    fn an_entry_is_found_however_its_folder_is_written() {
+        let before = r#"{
+  "projects": {
+    // the shop
+    "C:/code/acme/": {
+      "git": { "setupScript": "pnpm i" }, // slow
+    },
+    "/elsewhere": { "git": { "setupScript": "make" } },
+  },
+}
+"#;
+        let f = fixture(Some(before));
+        f.writer
+            .set_for_project(ACME, "git.setupScript", &json!("bun i"), &f.version())
+            .unwrap();
+        assert_eq!(f.text(), before.replace("pnpm i", "bun i"));
+        f.writer
+            .set_for_project(ACME, "providers.claude.model", &json!("opus"), &f.version())
+            .unwrap();
+        let text = f.text();
+        assert!(!text.contains(r"C:\\code"), "{text}");
+        assert!(
+            text.contains("// the shop") && text.contains("// slow"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn resetting_a_projects_last_override_removes_its_empty_objects() {
+        let before = "{\n  // mine\n  \"log\": { \"level\": \"warn\" }\n}\n";
+        let f = fixture(Some(before));
+        let keys = ["git.setupScript", "providers.claude.model"];
+        for key in keys {
+            f.writer
+                .set_for_project(ACME, key, &json!("x"), &f.version())
+                .unwrap();
+        }
+        f.writer
+            .reset_for_project("C:/code/acme", keys[0], &f.version())
+            .unwrap();
+        let text = f.text();
+        assert!(!text.contains("git"), "{text}");
+        assert!(text.contains("providers"), "{text}");
+        f.writer
+            .reset_for_project(ACME, keys[1], &f.version())
+            .unwrap();
+        let text = f.text();
+        assert!(!text.contains("projects"), "{text}");
+        assert!(text.contains("// mine"), "{text}");
+        assert_eq!(
+            parse(&text),
+            Loaded {
+                version: parse(&text).version,
+                ..parse(before)
+            }
+        );
+        // Nothing left to remove: nothing is written.
+        f.writer
+            .reset_for_project(ACME, keys[1], &f.version())
+            .unwrap();
+        assert_eq!(f.text(), text);
+    }
+
+    /// Resetting the user's own setting leaves a project's alone, and the
+    /// other way round.
+    #[test]
+    fn the_users_setting_and_a_projects_are_reset_apart() {
+        let f = fixture(Some(
+            r#"{ "git": { "setupScript": "a" },
+                 "projects": { "/p": { "git": { "setupScript": "b" } } } }"#,
+        ));
+        f.writer.reset("git.setupScript", &f.version()).unwrap();
+        let loaded = f.current.borrow().clone();
+        assert_eq!(loaded.settings.git.setup_script, None);
+        let script = |root| loaded.settings_for(Some(root)).git.setup_script.clone();
+        assert_eq!(script("/p").as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn only_what_a_project_can_override_is_written_for_one() {
+        let f = fixture(Some("{}"));
+        let write =
+            |key: &str, value: Value| f.writer.set_for_project(ACME, key, &value, &f.version());
+        for key in ["providers.claude.path", "log.level", "terminal.restore"] {
+            assert_eq!(
+                write(key, json!("x")),
+                Err(WriteError::NotPerProject(key.into()))
+            );
+        }
+        assert_eq!(
+            write("git", json!({})),
+            Err(WriteError::UnknownKey("git".into()))
+        );
+        let refused = write("terminal.shell", json!("fish"));
+        assert!(
+            matches!(&refused, Err(WriteError::Invalid { message, .. }) if message.contains("fish")),
+            "{refused:?}"
+        );
+        let refused = write("terminal.env", json!({ "A": 1 }));
+        assert!(
+            matches!(refused, Err(WriteError::Invalid { .. })),
+            "{refused:?}"
+        );
+        assert_eq!(f.text(), "{}");
+    }
+
+    #[test]
+    fn a_projects_write_checks_the_version_and_never_guesses() {
+        let f = fixture(Some(
+            r#"{ "projects": { "/p": { "git": 3 }, "/q": {}, "/q/": {} } }"#,
+        ));
+        let before = f.text();
+        let write = |root: &str, version: &str| {
+            f.writer
+                .set_for_project(root, "git.setupScript", &json!("x"), version)
+        };
+        assert_eq!(write("/r", "stale"), Err(WriteError::Conflict));
+        for root in ["/p", "/q"] {
+            assert!(
+                matches!(write(root, &f.version()), Err(WriteError::Unusable(_))),
+                "{root}"
+            );
+        }
+        assert_eq!(f.text(), before);
+        let f = fixture(Some(r#"{ "projects": [] }"#));
+        assert!(matches!(
+            f.writer
+                .set_for_project("/p", "git.setupScript", &json!("x"), &f.version()),
+            Err(WriteError::Unusable(_))
+        ));
+    }
+
+    /// With no variable of its own left, a project overrides nothing.
+    #[test]
+    fn a_projects_last_variable_removed_removes_the_override() {
+        let f = fixture(Some(r#"{ "terminal": { "env": { "A": "a" } } }"#));
+        let before = f.text();
+        let write = |value: Value| {
+            f.writer
+                .set_for_project("/p", "terminal.env", &value, &f.version())
+                .unwrap();
+        };
+        write(json!({ "B": "b" }));
+        let loaded = f.current.borrow().clone();
+        assert_eq!(loaded.settings_for(Some("/p")).terminal.env.len(), 2);
+        write(json!({}));
+        assert_eq!(parse(&f.text()).projects, []);
+        assert_eq!(parse(&f.text()).settings, parse(&before).settings);
     }
 }

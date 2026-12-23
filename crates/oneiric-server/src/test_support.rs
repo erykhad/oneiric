@@ -382,13 +382,13 @@ impl TestDaemon {
         let mut daemon = Self::start_on_disk().await;
         // Threads start with the model and mode its settings file gives.
         let config = crate::DaemonSettings::of(&daemon.settings).claude_config();
-        daemon.claude_config = Some(config.clone());
+        daemon.claude_config = Some(config);
         daemon.drafter = Arc::new(claude.clone());
         daemon.commands = Arc::new(claude.clone());
-        daemon.executor = Some(
-            crate::ClaudeExecutor::with_config(claude, config)
-                .reading_settings(&crate::DaemonSettings::of(&daemon.settings)),
-        );
+        daemon.executor = Some(crate::ClaudeExecutor::with_settings(
+            claude,
+            &crate::DaemonSettings::of(&daemon.settings),
+        ));
         // Started again on the same log with the executor in place.
         daemon.restart().await;
         daemon

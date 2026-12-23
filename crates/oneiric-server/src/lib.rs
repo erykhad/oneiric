@@ -55,7 +55,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use oneiric_engine::{EngineError, EngineHandle, TaskChange, TranscriptChange};
-use oneiric_protocol::settings::{ClaudePermissionMode, SettingOverride};
+use oneiric_protocol::settings::{ClaudePermissionMode, SettingOverride, Settings};
 use oneiric_protocol::{ClientMessage, PROTOCOL_VERSION, ServerMessage};
 use oneiric_provider_claude::{
     ClaudeConfig, CommandLister, CommitDrafter, ConfigFeed, PermissionMode, StatusFeed,
@@ -73,6 +73,7 @@ mod composer;
 mod git_actions;
 mod git_status;
 mod github;
+mod overrides;
 mod pull_requests;
 mod setup;
 mod start_from;
@@ -127,8 +128,8 @@ impl DaemonSettings {
         }
     }
 
-    /// The settings for Claude as they change, for what starts a `claude`:
-    /// followed on the current tokio runtime for as long as anything
+    /// The user's settings for Claude as they change, for what starts a
+    /// `claude` for no project's thread: followed on the current tokio runtime for as long as anything
     /// holds the feed.
     pub fn claude_config(&self) -> ConfigFeed {
         claude_config(self.changes.clone())
@@ -154,11 +155,11 @@ pub struct ClaudeServices {
     pub images: std::path::PathBuf,
 }
 
-/// What the adapter needs of `loaded`: the path the settings give claude
+/// What the adapter needs of `settings`: the path they give claude
 /// (blank: claude is looked for), the model (blank: claude's own default),
 /// the permission mode and auto-resume.
-fn claude_config_of(loaded: &Loaded) -> ClaudeConfig {
-    let claude = &loaded.settings.providers.claude;
+fn claude_config_of(settings: &Settings) -> ClaudeConfig {
+    let claude = &settings.providers.claude;
     let given = |value: &Option<String>| {
         value
             .as_deref()
@@ -184,7 +185,8 @@ fn claude_config_of(loaded: &Loaded) -> ClaudeConfig {
 /// Follow `changes` into the settings for Claude, until the feed is
 /// dropped or the settings are no longer followed.
 fn claude_config(mut changes: watch::Receiver<Loaded>) -> ConfigFeed {
-    let (config, feed) = watch::channel(claude_config_of(&changes.borrow_and_update()));
+    let config_of = |loaded: &Loaded| claude_config_of(&loaded.settings);
+    let (config, feed) = watch::channel(config_of(&changes.borrow_and_update()));
     tokio::spawn(async move {
         loop {
             tokio::select! {
@@ -193,7 +195,7 @@ fn claude_config(mut changes: watch::Receiver<Loaded>) -> ConfigFeed {
                     if changed.is_err() {
                         return;
                     }
-                    let next = claude_config_of(&changes.borrow_and_update());
+                    let next = config_of(&changes.borrow_and_update());
                     config.send_if_modified(|current| {
                         let changed = *current != next;
                         *current = next;
@@ -250,6 +252,7 @@ pub async fn serve_until(
 ) -> std::io::Result<()> {
     let (closing, closed) = watch::channel(false);
     terminals.follow(engine.clone());
+    overrides::report(settings.changes.clone(), engine.clone());
     let gh = std::sync::Arc::clone(&github.gh);
     let github = github::monitor(github, engine.clone());
     let commands = composer::Commands::new(std::sync::Arc::clone(&claude.commands));
@@ -329,6 +332,8 @@ struct Connection {
     settings_overrides: Vec<(String, SettingOverride)>,
     /// The client asked for the settings and their changes.
     watching_settings: bool,
+    /// The projects whose settings it was last sent.
+    settings_projects: Vec<(oneiric_core::ProjectId, oneiric_core::ProjectRoot)>,
     usage_feed: UsageFeed,
     /// The plan usage and its changes, once the client asked for them.
     usage: Option<watch::Receiver<Option<UsageReport>>>,
@@ -440,6 +445,7 @@ impl Connection {
             settings_writer: shared.settings.writer,
             settings_overrides: shared.settings.overrides,
             watching_settings: false,
+            settings_projects: Vec::new(),
             usage_feed: shared.claude.usage,
             usage: None,
             providers_feed: shared.claude.providers,
@@ -548,6 +554,11 @@ impl Connection {
                             if let oneiric_engine::Change::ThreadUpserted { thread, .. } = &change {
                                 self.terminals_thread_changed(thread.id).await?;
                             }
+                            if let oneiric_engine::Change::ProjectUpserted { .. }
+                            | oneiric_engine::Change::ProjectRemoved { .. } = &change
+                            {
+                                self.settings_projects_changed().await?;
+                            }
                         }
                         None => return Ok(()),
                     }
@@ -626,7 +637,14 @@ impl Connection {
                 request_id,
                 command,
             }) => {
-                let command = wire::command(command, &self.settings.borrow());
+                let project = overrides::project_of(&command, &self.engine)
+                    .await
+                    .map_err(ConnectionError::Engine)?;
+                let command = {
+                    let loaded = self.settings.borrow();
+                    let project = project.as_ref().map(oneiric_core::ProjectRoot::as_str);
+                    wire::command(command, loaded.settings_for(project))
+                };
                 let reply = match self.engine.execute(command).await {
                     Ok(events) => ServerMessage::Accepted {
                         request_id,
@@ -649,27 +667,38 @@ impl Connection {
             }
             Ok(ClientMessage::WriteSetting {
                 request_id,
+                project_id,
                 key,
                 value,
                 expected_version,
             }) => {
-                let writer = self.settings_writer.clone();
-                let written = tokio::task::spawn_blocking(move || {
-                    writer.set(&key, &value, &expected_version)
-                })
-                .await;
-                self.reply_to_write(request_id, written).await
+                self.write_setting(
+                    request_id,
+                    project_id,
+                    move |writer, project| match project {
+                        Some(project) => {
+                            writer.set_for_project(project, &key, &value, &expected_version)
+                        }
+                        None => writer.set(&key, &value, &expected_version),
+                    },
+                )
+                .await
             }
             Ok(ClientMessage::ResetSetting {
                 request_id,
+                project_id,
                 key,
                 expected_version,
             }) => {
-                let writer = self.settings_writer.clone();
-                let written =
-                    tokio::task::spawn_blocking(move || writer.reset(&key, &expected_version))
-                        .await;
-                self.reply_to_write(request_id, written).await
+                self.write_setting(
+                    request_id,
+                    project_id,
+                    move |writer, project| match project {
+                        Some(project) => writer.reset_for_project(project, &key, &expected_version),
+                        None => writer.reset(&key, &expected_version),
+                    },
+                )
+                .await
             }
             Ok(ClientMessage::WatchSettings) => {
                 self.watching_settings = true;
@@ -1007,6 +1036,36 @@ impl Connection {
         self.send(&reply).await
     }
 
+    /// Write to the settings file with `write`, given the folder of project
+    /// `project_id` if the change is for one, and reply to it.
+    async fn write_setting(
+        &mut self,
+        request_id: u64,
+        project_id: Option<oneiric_protocol::ProjectId>,
+        write: impl FnOnce(&SettingsWriter, Option<&str>) -> Result<(), WriteError> + Send + 'static,
+    ) -> Result<(), ConnectionError> {
+        let project = match project_id {
+            None => None,
+            Some(id) => {
+                let root = self.engine.project_root(wire::project_id_from_wire(id));
+                let Some(root) = root.await.map_err(ConnectionError::Engine)? else {
+                    let reason = "the project does not exist".to_owned();
+                    return self
+                        .send(&ServerMessage::Rejected { request_id, reason })
+                        .await;
+                };
+                Some(root)
+            }
+        };
+        let writer = self.settings_writer.clone();
+        let written = tokio::task::spawn_blocking(move || {
+            let project = project.as_ref().map(oneiric_core::ProjectRoot::as_str);
+            write(&writer, project)
+        })
+        .await;
+        self.reply_to_write(request_id, written).await
+    }
+
     /// Reply to a settings write. A watching client first gets the settings
     /// the write left (changed, or as the file now is after a conflict), so
     /// its next write can name their version as soon as this reply is in.
@@ -1023,8 +1082,27 @@ impl Connection {
 
     /// Send the settings as they now are; a change before this is covered.
     async fn send_settings(&mut self) -> Result<(), ConnectionError> {
-        let message = wire::settings(&self.settings.borrow_and_update(), &self.settings_overrides);
+        let projects = self.engine.project_roots().await;
+        self.settings_projects = projects.map_err(ConnectionError::Engine)?;
+        let message = wire::settings(
+            &self.settings.borrow_and_update(),
+            &self.settings_overrides,
+            &self.settings_projects,
+        );
         self.send(&message).await
+    }
+
+    /// A project was added, changed or removed: the settings go again if
+    /// that makes them another list of projects.
+    async fn settings_projects_changed(&mut self) -> Result<(), ConnectionError> {
+        if !self.watching_settings {
+            return Ok(());
+        }
+        let projects = self.engine.project_roots().await;
+        if projects.map_err(ConnectionError::Engine)? == self.settings_projects {
+            return Ok(());
+        }
+        self.send_settings().await
     }
 
     /// Send the plan usage as it now is, if it has been read; a change
@@ -1343,7 +1421,7 @@ mod tests {
 
     #[test]
     fn a_blank_claude_path_means_look_for_it() {
-        let config = |text: &str| claude_config_of(&oneiric_settings::parse(text)).path;
+        let config = |text: &str| claude_config_of(&oneiric_settings::parse(text).settings).path;
         assert_eq!(config("{}"), None);
         assert_eq!(
             config(r#"{ "providers": { "claude": { "path": "  " } } }"#),
@@ -1359,10 +1437,10 @@ mod tests {
     fn the_model_and_mode_reach_what_starts_claude() {
         let config = claude_config_of(&oneiric_settings::parse(
             r#"{ "providers": { "claude": { "model": " opus ", "permissionMode": "bypassPermissions" } } }"#,
-        ));
+        ).settings);
         assert_eq!(config.model.as_deref(), Some("opus"));
         assert_eq!(config.permission_mode, PermissionMode::BypassPermissions);
-        let unset = claude_config_of(&oneiric_settings::parse("{}"));
+        let unset = claude_config_of(&oneiric_settings::parse("{}").settings);
         assert_eq!(
             (unset.model, unset.permission_mode),
             (None, PermissionMode::Default)

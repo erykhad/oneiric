@@ -231,6 +231,25 @@ impl EngineHandle {
             .await
     }
 
+    /// The folder of the project `thread_id` is in, as the projection now
+    /// says; `None` for a thread in none, or that does not exist.
+    pub async fn project_root_of(
+        &self,
+        thread_id: ThreadId,
+    ) -> Result<Option<oneiric_core::ProjectRoot>, EngineError> {
+        let (reply, rx) = oneshot::channel();
+        self.call(Request::ProjectRootOf { thread_id, reply }, rx)
+            .await
+    }
+
+    /// Every project's folder, archived or not, as the projection now says.
+    pub async fn project_roots(
+        &self,
+    ) -> Result<Vec<(oneiric_core::ProjectId, oneiric_core::ProjectRoot)>, EngineError> {
+        let (reply, rx) = oneshot::channel();
+        self.call(Request::ProjectRoots { reply }, rx).await
+    }
+
     pub(crate) async fn latest_seq(&self) -> Result<u64, EngineError> {
         let (reply, rx) = oneshot::channel();
         self.call(Request::LatestSeq { reply }, rx).await?
@@ -465,6 +484,25 @@ mod tests {
         );
         let missing = oneiric_core::ProjectId::new(2);
         assert_eq!(engine.project_root(missing).await.unwrap(), None);
+        // Every project's, and that of a thread's project.
+        let all = engine.project_roots().await.unwrap();
+        assert_eq!(all, [(project, found.clone())]);
+        for (thread, project_id, expected) in [(1, Some(project), Some(found)), (2, None, None)] {
+            engine
+                .execute(Command::CreateThread {
+                    setup: Default::default(),
+                    issue: None,
+                    model: None,
+                    title: "t".into(),
+                    project_id,
+                })
+                .await
+                .unwrap();
+            let thread = ThreadId::new(thread);
+            assert_eq!(engine.project_root_of(thread).await.unwrap(), expected);
+        }
+        let missing = engine.project_root_of(ThreadId::new(3)).await.unwrap();
+        assert_eq!(missing, None);
     }
 
     #[tokio::test]

@@ -7,7 +7,7 @@
 
 use oneiric_core::{
     AlwaysAllow, Answer, ApprovalDecision, Asker, Command, Event, GitAction, GitRun, GitRunState,
-    GitStep, IssueRef, PermissionMode, Project, ProjectId, RequestKind, SetupFailure,
+    GitStep, IssueRef, PermissionMode, Project, ProjectId, ProjectRoot, RequestKind, SetupFailure,
     SetupStepKind, SetupStepState, StartFrom, Thread, ThreadId, ThreadStatus, Worktree,
     WorktreeState,
 };
@@ -16,7 +16,7 @@ use oneiric_protocol::git::{WireGitAction, WireGitRun, WireGitRunState, WireGitS
 use oneiric_protocol::providers::{
     WireFoundBy, WireMissing, WireModel, WireProgram, WireProviderStatus, WireSignIn, WireVersion,
 };
-use oneiric_protocol::settings::{SettingOverride, SettingStatus};
+use oneiric_protocol::settings::{ProjectSettings, SettingOverride, SettingStatus, Settings};
 use oneiric_protocol::start::{WireIssueRef, WireStartFrom};
 use oneiric_protocol::usage::{WireProvider, WireUsage, WireUsageStatus, WireUsageWindow};
 use oneiric_protocol::{
@@ -30,15 +30,15 @@ use oneiric_provider_claude::{
     FindError, FoundBy, PlanWindow, Program, SignIn, StatusReport, UsageReport, VersionError,
     VersionStatus, WindowStatus, platform_label,
 };
-use oneiric_settings::Loaded;
+use oneiric_settings::{Loaded, SettingState};
 
 pub(crate) mod composer;
 pub(crate) mod transcript;
 
 /// `command` as the domain has it. The setup script a new worktree runs
-/// (ADR 0021) is the one `settings` give now, so a new thread in a worktree
+/// (ADR 0021) is the one `settings` (its project's) give now, so a new thread in a worktree
 /// and a retried setup carry it.
-pub(crate) fn command(command: WireCommand, settings: &Loaded) -> Command {
+pub(crate) fn command(command: WireCommand, settings: &Settings) -> Command {
     match command {
         WireCommand::CreateProject { root, name } => Command::CreateProject { root, name },
         WireCommand::RenameProject { project_id, name } => Command::RenameProject {
@@ -216,7 +216,7 @@ fn project_id_to_wire(id: ProjectId) -> protocol::ProjectId {
     protocol::ProjectId::new(id.get())
 }
 
-fn thread_id_from_wire(id: protocol::ThreadId) -> ThreadId {
+pub(crate) fn thread_id_from_wire(id: protocol::ThreadId) -> ThreadId {
     ThreadId::new(id.get())
 }
 
@@ -620,14 +620,15 @@ pub(crate) fn change(change: &Change) -> ServerMessage {
 }
 
 /// The settings message: the settings, each setting's status (with what
-/// outranks the file, from `overrides`), and the problems about the whole
-/// file.
-pub(crate) fn settings(loaded: &Loaded, overrides: &[(String, SettingOverride)]) -> ServerMessage {
-    ServerMessage::Settings {
-        settings: loaded.settings.clone(),
-        version: loaded.version.clone(),
-        status: loaded
-            .setting_states()
+/// outranks the file, from `overrides`), the problems about the whole
+/// file, and the same for each of `projects`.
+pub(crate) fn settings(
+    loaded: &Loaded,
+    overrides: &[(String, SettingOverride)],
+    projects: &[(ProjectId, ProjectRoot)],
+) -> ServerMessage {
+    let status = |states: Vec<SettingState>| -> Vec<SettingStatus> {
+        states
             .into_iter()
             .map(|state| SettingStatus {
                 overridden_by: overrides
@@ -638,12 +639,32 @@ pub(crate) fn settings(loaded: &Loaded, overrides: &[(String, SettingOverride)])
                 set_in_file: state.set_in_file,
                 key: state.key,
             })
-            .collect(),
+            .collect()
+    };
+    let project = |(id, root): &(ProjectId, ProjectRoot)| {
+        let entry = loaded.overrides_for(root.as_str());
+        ProjectSettings {
+            project_id: project_id_to_wire(*id),
+            settings: loaded.settings_for(Some(root.as_str())).clone(),
+            status: status(loaded.project_states(root.as_str())),
+            own_variables: entry.map(|entry| entry.own_variables()).unwrap_or_default(),
+            problems: entry
+                .into_iter()
+                .flat_map(|entry| entry.entry_problems())
+                .map(ToString::to_string)
+                .collect(),
+        }
+    };
+    ServerMessage::Settings {
+        settings: Box::new(loaded.settings.clone()),
+        version: loaded.version.clone(),
+        status: status(loaded.setting_states()),
         problems: loaded
             .file_problems()
             .iter()
             .map(ToString::to_string)
             .collect(),
+        projects: projects.iter().map(project).collect(),
     }
 }
 
@@ -804,7 +825,7 @@ mod tests {
 
     /// `wire` as the domain has it, with no settings.
     fn to_domain(wire: WireCommand) -> Command {
-        command(wire, &Loaded::default())
+        command(wire, &Settings::default())
     }
 
     #[test]
@@ -1183,7 +1204,7 @@ mod tests {
         };
         let ServerMessage::Settings {
             status, problems, ..
-        } = settings(&loaded, &[("log.level".into(), rust_log.clone())])
+        } = settings(&loaded, &[("log.level".into(), rust_log.clone())], &[])
         else {
             panic!("not settings");
         };
@@ -1206,7 +1227,7 @@ mod tests {
         let broken = oneiric_settings::parse(r#"{ "log": "#);
         let ServerMessage::Settings {
             status, problems, ..
-        } = settings(&broken, &[])
+        } = settings(&broken, &[], &[])
         else {
             panic!("not settings");
         };

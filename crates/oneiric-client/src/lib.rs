@@ -210,10 +210,11 @@ impl<K> Client<K> {
 
     /// Set one of the daemon's settings, if its settings are still at
     /// `expected_version` (the `version` of the last
-    /// [`ServerMessage::Settings`]). Its reply arrives as
-    /// [`Incoming::Reply`] with `key`, as a command's does.
+    /// [`ServerMessage::Settings`]): for project `project_id` alone, if given. Its
+    /// reply arrives as [`Incoming::Reply`] with `key`, as a command's does.
     pub async fn send_setting(
         &mut self,
+        project_id: Option<oneiric_protocol::ProjectId>,
         setting: &str,
         value: serde_json::Value,
         expected_version: String,
@@ -221,6 +222,7 @@ impl<K> Client<K> {
     ) -> Result<(), ClientError> {
         self.request(key, |request_id| ClientMessage::WriteSetting {
             request_id,
+            project_id,
             key: setting.to_owned(),
             value,
             expected_version,
@@ -229,16 +231,19 @@ impl<K> Client<K> {
     }
 
     /// Remove one of the daemon's settings from its file, so it has its
-    /// default, if its settings are still at `expected_version`. Its reply
-    /// arrives as [`Incoming::Reply`] with `key`.
+    /// default (or project `project_id`, if given, has the user's own again), if its
+    /// settings are still at `expected_version`. Its reply arrives as
+    /// [`Incoming::Reply`] with `key`.
     pub async fn reset_setting(
         &mut self,
+        project_id: Option<oneiric_protocol::ProjectId>,
         setting: &str,
         expected_version: String,
         key: K,
     ) -> Result<(), ClientError> {
         self.request(key, |request_id| ClientMessage::ResetSetting {
             request_id,
+            project_id,
             key: setting.to_owned(),
             expected_version,
         })
