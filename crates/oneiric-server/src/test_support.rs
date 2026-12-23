@@ -677,9 +677,10 @@ impl TestDaemon {
     }
 }
 
-/// Where test daemons listen: under the ports the system gives out by
-/// itself (from 32768 on Linux, 49152 on Windows and macOS).
-const PORTS: std::ops::Range<u16> = 20_000..32_000;
+/// Where test daemons listen: under the ports a daemon gives its threads
+/// (from 20000) and those the system gives out by itself (from 32768 on
+/// Linux, 49152 on Windows and macOS).
+const PORTS: std::ops::Range<u16> = 10_000..20_000;
 
 /// Listen on a port of [`PORTS`]. A restarted daemon comes back on its
 /// port, and one the system had given it could meanwhile be any other

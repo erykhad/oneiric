@@ -71,7 +71,9 @@ purge the transcript) are effects of the same kind.
   (`EffectContext::stopping`). The engine keeps committing what they report
   and return until the last has ended or 10 s have passed (an agent gets
   5 s to end its turn and 5 s to exit, as the Agent SDK allows), then drops
-  the rest, which stay pending for the next start to report. It starts no
+  the rest, which stay pending for the next start to report. A request
+  made meanwhile is refused at once, so an effect that asks the engine
+  something never holds up the engine that waits for it. It starts no
   effect while stopping: one that a report or result asks for then is
   committed and stays pending likewise. So a long-lived effect says
   "interrupted by shutdown" by returning a command when it sees the
