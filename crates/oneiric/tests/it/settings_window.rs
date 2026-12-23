@@ -19,12 +19,14 @@ use oneiric::AppView;
 use oneiric::app::OPEN_SETTINGS_KEY;
 use oneiric::preferences::FILE_NAME;
 use oneiric::test_support::{Daemon, click, open_root, wait_for_app};
+use oneiric_protocol::{ProjectId, WireCommand};
 use oneiric_ui::elements::selector;
 use oneiric_ui::preferences::preferences;
 use oneiric_ui::theme::{self, ActiveColors as _};
 use oneiric_ui::view_model::ThemeId;
 use oneiric_ui::view_model::git_panel::{FileView, GitPanelPreferences};
 use oneiric_ui::view_model::settings::card::CardList;
+use oneiric_ui::view_model::settings::scope::{ALL_PROJECTS, SettingsScope};
 use oneiric_ui::view_model::settings::{
     ClientPreferences, RowControl, SectionId, SettingsChange, THEME_KEY,
 };
@@ -164,6 +166,111 @@ fn reset_removes_the_setting_from_the_file(cx: &mut TestAppContext) {
             .debug_bounds(leak(selector::settings_reset(GUARD)))
             .is_none()
     );
+}
+
+/// The settings window's scope, by what its bar says.
+fn scope(app: &AppView, cx: &gpui::App) -> String {
+    app.settings().read(cx).scope_bar().label
+}
+
+/// Make `folder` a project called `name`, as another client would.
+fn create_project(daemon: &Daemon, folder: &std::path::Path, name: &str) {
+    daemon.send(WireCommand::CreateProject {
+        root: folder.to_str().unwrap().to_owned(),
+        name: Some(name.to_owned()),
+    });
+}
+
+/// A project chosen in the bar over the page has its own settings: a
+/// switch turned there is written for it alone, the user's row then names
+/// it and goes to it, and Reset takes the override out again.
+#[gpui::test]
+fn a_project_overrides_a_setting(cx: &mut TestAppContext) {
+    let daemon = Daemon::start();
+    let folder = tempfile::tempdir().unwrap();
+    create_project(&daemon, folder.path(), "acme-web");
+    let (app, cx) = open_root(cx, &daemon);
+    wait_for_app(cx, &app, "the project's settings", |app, cx| {
+        shown_guard(app, cx) == Some(true) && app.settings().read(cx).scope_bar().options.len() == 2
+    });
+    cx.simulate_keystrokes(OPEN_SETTINGS_KEY);
+    let mut settings = settings_window(cx, &app);
+    open_source_control(&mut settings);
+
+    // All projects, then acme-web.
+    click(&mut settings, selector::SETTINGS_SCOPE);
+    settings.run_until_parked();
+    settings.simulate_keystrokes("down down enter");
+    wait_for_app(cx, &app, "the project's scope", |app, cx| {
+        scope(app, cx) == "acme-web"
+    });
+    click(&mut settings, leak(selector::settings_switch(GUARD)));
+    wait_for_file(&daemon, "\"confirmDefaultBranchCommit\": false");
+    wait_for_app(cx, &app, "the switch to turn", |app, cx| {
+        shown_guard(app, cx) == Some(false)
+    });
+
+    // Back to all projects, where the user's own is as it was.
+    click(&mut settings, selector::SETTINGS_SCOPE);
+    settings.run_until_parked();
+    settings.simulate_keystrokes("down enter");
+    wait_for_app(cx, &app, "all projects", |app, cx| {
+        shown_guard(app, cx) == Some(true)
+    });
+    click(&mut settings, leak(selector::settings_reach(GUARD)));
+    wait_for_app(cx, &app, "the project's scope again", |app, cx| {
+        scope(app, cx) == "acme-web"
+    });
+    click(&mut settings, leak(selector::settings_reset(GUARD)));
+    wait_for_app(cx, &app, "the user's setting again", |app, cx| {
+        shown_guard(app, cx) == Some(true)
+    });
+    let file = std::fs::read_to_string(daemon.settings_file()).unwrap();
+    assert!(!file.contains("projects"), "{file}");
+
+    // The project goes, and its scope with it.
+    daemon.send(WireCommand::DeleteProject {
+        project_id: ProjectId::new(1),
+        thread_ids: Vec::new(),
+    });
+    wait_for_app(cx, &app, "all projects again", |app, cx| {
+        scope(app, cx) == ALL_PROJECTS
+    });
+}
+
+/// Text typed for one scope is not carried into another.
+#[gpui::test]
+fn what_is_typed_stays_in_its_scope(cx: &mut TestAppContext) {
+    let daemon = Daemon::start();
+    let folder = tempfile::tempdir().unwrap();
+    create_project(&daemon, folder.path(), "acme-web");
+    let (app, cx) = open_root(cx, &daemon);
+    wait_for_app(cx, &app, "the project's settings", |app, cx| {
+        shown_guard(app, cx) == Some(true) && app.settings().read(cx).scope_bar().options.len() == 2
+    });
+    cx.simulate_keystrokes(OPEN_SETTINGS_KEY);
+    let mut settings = settings_window(cx, &app);
+    open_source_control(&mut settings);
+    click(
+        &mut settings,
+        leak(selector::settings_field("git.setupScript")),
+    );
+    settings.simulate_input("npm ci");
+    // The scope changes under the field, with nothing else clicked.
+    let project = SettingsScope::Project(ProjectId::new(1));
+    cx.update(|_, cx| {
+        app.read(cx).settings().clone().update(cx, |model, cx| {
+            model.set_scope(project);
+            cx.notify();
+        });
+    });
+    settings.run_until_parked();
+    settings.simulate_keystrokes("enter");
+    settings.run_until_parked();
+    // A write that is made, so there is a file to look at.
+    click(&mut settings, leak(selector::settings_switch(GUARD)));
+    let file = wait_for_file(&daemon, "\"confirmDefaultBranchCommit\": false");
+    assert!(!file.contains("npm ci"), "{file}");
 }
 
 #[gpui::test]

@@ -33,13 +33,18 @@ use crate::theme::{
 };
 use crate::view_model::settings::card::{CardList, CardMark, StatusCard};
 use crate::view_model::settings::providers::names;
+use crate::view_model::settings::scope::SettingsScope;
 use crate::view_model::settings::{
     CLAUDE, ChoiceOption, ClientPreferences, GroupItem, OWN_VARIABLES, Page, PathValue, Row,
     RowControl, SOURCE_CONTROL_PROVIDERS, SectionId, SectionItem, SettingsChange, SettingsModel,
-    ThemeOption, VERSION_CONTROL,
+    ThemeOption, VERSION_CONTROL, Variables,
 };
 use crate::view_model::{AgentKind, CommandOutcome, SubmissionId};
 use oneiric_protocol::usage::WireProvider;
+
+mod scope;
+
+use scope::READ_ONLY;
 
 /// What the settings window asks of its owner, which sends changes to the
 /// daemon, applies and keeps the theme, and closes the window.
@@ -124,6 +129,8 @@ pub struct SettingsView {
     /// The fields of the rows that take text, by what each is for
     /// ([`Self::sync_fields`]).
     fields: HashMap<FieldId, Field>,
+    /// Whom the fields' values are for.
+    fields_scope: SettingsScope,
     /// Where the page is scrolled to, and the heading to scroll it to as it
     /// is drawn next.
     scroll: ScrollHandle,
@@ -182,6 +189,7 @@ impl SettingsView {
             model,
             search,
             fields: HashMap::new(),
+            fields_scope: SettingsScope::default(),
             section: SectionId::default(),
             group: None,
             expanded: HashSet::new(),
@@ -283,6 +291,16 @@ impl SettingsView {
     /// Give every field on the page the value its row has, making those
     /// that are not there yet and dropping the rest.
     fn sync_fields(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let scope = self.model.read(cx).scope();
+        if self.fields_scope != scope {
+            self.fields_scope = scope;
+            // What is typed into one was meant for the scope it was in.
+            let typing = |field: &Field| field.input.read(cx).focus_handle(cx).is_focused(window);
+            if self.fields.values().any(typing) {
+                window.focus(&self.focus, cx);
+            }
+            self.fields.clear();
+        }
         let query = self.query(cx);
         let page = self
             .model
@@ -310,7 +328,7 @@ impl SettingsView {
                 }
                 RowControl::Variables(variables) => {
                     let key = row.key;
-                    for (name, value) in variables.unwrap_or_default() {
+                    for (name, value) in variables.unwrap_or_default().own {
                         let id = FieldId::Variable(key.clone(), name);
                         wanted.push((id, value, String::new()));
                     }
@@ -463,6 +481,7 @@ impl SettingsView {
             prompt: Some(CHOOSE_PROGRAM.into()),
         });
         let key = key.to_owned();
+        let scope = self.model.read(cx).scope();
         cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(paths))) = picked.await else {
                 return;
@@ -473,8 +492,13 @@ impl SettingsView {
             else {
                 return;
             };
-            // The window may be gone by the time the dialog closes.
-            let _ = this.update(cx, |this, cx| this.choose(&key, &path, cx));
+            // The window may be gone by the time the dialog closes, or show
+            // the settings for another project, which this is not for.
+            let _ = this.update(cx, |this, cx| {
+                if this.model.read(cx).scope() == scope {
+                    this.choose(&key, &path, cx);
+                }
+            });
         })
         .detach();
     }
@@ -708,6 +732,7 @@ impl SettingsView {
         let Page {
             title,
             intro,
+            note,
             problems,
             notice,
             providers,
@@ -733,6 +758,15 @@ impl SettingsView {
             );
         let plain = |element: AnyElement| -> Part { (None, element) };
         let mut parts = vec![plain(header.into_any_element())];
+        if let Some(note) = note {
+            let shown = div()
+                .pb_3()
+                .typography(TextSize::Ui, cx)
+                .text_color(colors.text_muted)
+                .child(note)
+                .tagged(Tag::new(selector::SETTINGS_PAGE_NOTE, Role::Status, note));
+            parts.push(plain(shown.into_any_element()));
+        }
         if !problems.is_empty() {
             parts.push(plain(
                 problem_banner(&problems, colors, cx).into_any_element(),
@@ -808,7 +842,7 @@ impl SettingsView {
             .id("settings-content")
             .track_scroll(&self.scroll)
             .flex_1()
-            .min_w_0()
+            .min_h_0()
             .overflow_y_scroll()
             .flex()
             .flex_col()
@@ -992,8 +1026,13 @@ impl SettingsView {
     /// A row: its text and Reset, and its control: a choice beside them,
     /// or the theme cards under them, across the row.
     fn row(&self, row: Row, colors: &OneiricColors, cx: &mut Context<Self>) -> AnyElement {
+        let read_only = self.model.read(cx).is_for_every_project(&row.key);
+        let reach = self.reach(&row, colors, cx);
         let (beside, below) = match &row.control {
-            RowControl::Theme(options) => (None, Some(self.themes(&row.key, options, colors, cx))),
+            RowControl::Theme(options) => (
+                None,
+                Some(self.themes(&row.key, options, row.enabled, colors, cx)),
+            ),
             RowControl::Path(value) => (
                 Some(self.path(&row.key, value, row.enabled, colors, cx)),
                 None,
@@ -1033,7 +1072,7 @@ impl SettingsView {
                 None,
                 Some(self.variables(
                     &row.key,
-                    variables.as_deref().unwrap_or_default(),
+                    variables.clone().unwrap_or_default(),
                     row.enabled,
                     colors,
                     cx,
@@ -1055,6 +1094,7 @@ impl SettingsView {
             .flex()
             .items_center()
             .gap_2()
+            .when(read_only, |controls| controls.opacity(READ_ONLY))
             // Shown while it is not at its default, so the row does not jump
             // while a write is on its way; it acts only when a change can be
             // sent.
@@ -1081,9 +1121,12 @@ impl SettingsView {
                     line.border_color(colors.border)
                 }
             })
-            .child(about(&row, colors, cx))
+            .child(about(&row, reach, colors, cx))
             .child(controls)
-            .when_some(below, |line, below| line.child(div().w_full().child(below)));
+            .when_some(below, |line, below| {
+                let below = div().w_full().child(below);
+                line.child(below.when(read_only, |below| below.opacity(READ_ONLY)))
+            });
         line.into_any_element()
     }
 
@@ -1176,12 +1219,13 @@ impl SettingsView {
             .into_any_element()
     }
 
-    /// Names with values (board 5): the user's, each to change or remove,
-    /// a line to add one, and those oneiricd sets.
+    /// Names with values (board 5): the user's (or the project's own, with
+    /// the user's it has besides), each to change or remove, a line to add
+    /// one, and those oneiricd sets.
     fn variables(
         &self,
         key: &str,
-        variables: &[(String, String)],
+        variables: Variables,
         enabled: bool,
         colors: &OneiricColors,
         cx: &mut Context<Self>,
@@ -1214,6 +1258,7 @@ impl SettingsView {
             .child(div().w(NAME_WIDTH).flex_none().child("Name"))
             .child("Value");
         let own: Vec<AnyElement> = variables
+            .own
             .iter()
             .map(|(variable, _)| {
                 let id = FieldId::Variable(key.to_owned(), variable.clone());
@@ -1256,6 +1301,29 @@ impl SettingsView {
                 colors,
                 cx,
             ));
+        let heading = |text: &'static str| {
+            line()
+                .bg(colors.window_background)
+                .typography(TextSize::Meta, cx)
+                .text_color(colors.text_muted)
+                .child(text)
+        };
+        let inherited: Vec<_> = variables
+            .inherited
+            .into_iter()
+            .map(|(variable, value)| {
+                line()
+                    .text_color(colors.text_muted)
+                    .child(name(variable))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .typography(TextSize::CodeSmall, cx)
+                            .child(value),
+                    )
+            })
+            .collect();
         let set_by_us = OWN_VARIABLES.iter().map(|(variable, about)| {
             line()
                 .text_color(colors.text_muted)
@@ -1270,13 +1338,11 @@ impl SettingsView {
             .child(titles)
             .children(own)
             .child(add)
-            .child(
-                line()
-                    .bg(colors.window_background)
-                    .typography(TextSize::Meta, cx)
-                    .text_color(colors.text_muted)
-                    .child("Set by oneiricd in every terminal and script"),
-            )
+            .when(!inherited.is_empty(), |list| {
+                list.child(heading("Set by you for every project"))
+                    .children(inherited)
+            })
+            .child(heading("Set by oneiricd in every terminal and script"))
             .children(set_by_us)
             .into_any_element()
     }
@@ -1385,6 +1451,7 @@ impl SettingsView {
         &self,
         key: &str,
         options: &[ThemeOption],
+        enabled: bool,
         colors: &OneiricColors,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -1426,6 +1493,8 @@ impl SettingsView {
                     .map(|card| {
                         if option.selected {
                             card.border_color(colors.accent).bg(colors.element_selected)
+                        } else if !enabled {
+                            card.border_color(colors.border_variant)
                         } else {
                             card.border_color(colors.border_variant)
                                 .cursor_pointer()
@@ -1480,9 +1549,14 @@ impl SettingsView {
 }
 
 /// A row's text: its section (in search results), its title with where it
-/// applies and whether it is modified, what it does, what outranks it, and
-/// its key.
-fn about(row: &Row, colors: &OneiricColors, cx: &App) -> impl IntoElement {
+/// applies and whether it is modified, what it does, what outranks it,
+/// which projects it reaches (`reach`), and its key.
+fn about(
+    row: &Row,
+    reach: Option<AnyElement>,
+    colors: &OneiricColors,
+    cx: &App,
+) -> impl IntoElement {
     let name = div()
         .flex()
         .flex_wrap()
@@ -1547,6 +1621,7 @@ fn about(row: &Row, colors: &OneiricColors, cx: &App) -> impl IntoElement {
                     )),
             )
         })
+        .children(reach)
         .child(
             div()
                 .typography(TextSize::CodeSmall, cx)
@@ -1848,6 +1923,7 @@ impl Render for SettingsView {
         let query = self.query(cx);
         let title_bar = self.title_bar(&colors, cx).into_any_element();
         let sidebar = self.sidebar(&colors, &query, cx);
+        let scope_bar = self.scope_bar(&colors, cx);
         let content = self.content(&colors, &query, cx);
         div()
             .track_focus(&self.focus)
@@ -1864,12 +1940,15 @@ impl Render for SettingsView {
             .typography(TextSize::Ui, cx)
             .child(title_bar)
             .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .child(sidebar)
-                    .child(content),
+                div().flex_1().min_h_0().flex().child(sidebar).child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .child(scope_bar)
+                        .child(content),
+                ),
             )
     }
 }

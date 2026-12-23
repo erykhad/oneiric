@@ -38,7 +38,7 @@ use oneiric_protocol::providers::WireProviderStatus;
 use oneiric_protocol::pull_requests::{
     WireDetailOptions, WirePullRequestChanges, WirePullRequestList, WirePullRequestView,
 };
-use oneiric_protocol::settings::{SettingStatus, Settings};
+use oneiric_protocol::settings::{ProjectSettings, SettingStatus, Settings};
 use oneiric_protocol::start::WireStartKind;
 use oneiric_protocol::terminal::{TerminalId, WireBlock, WireScript, WireTerminal};
 use oneiric_protocol::transcript::{
@@ -132,6 +132,8 @@ pub enum Update {
         status: Vec<SettingStatus>,
         /// What concerns the whole file.
         problems: Vec<String>,
+        /// What applies in each project.
+        projects: Vec<ProjectSettings>,
     },
     /// What became of a setting write the UI handed over.
     SettingOutcome(SubmissionId, CommandOutcome),
@@ -875,7 +877,8 @@ async fn serve(
                         version,
                         status,
                         problems,
-                    })) => Update::Settings { settings, version, status, problems },
+                        projects,
+                    })) => Update::Settings { settings: *settings, version, status, problems, projects },
                     Ok(Incoming::Message(ServerMessage::Usage(usage))) => Update::Usage(usage),
                     Ok(Incoming::Message(ServerMessage::Providers { providers })) => {
                         Update::Providers(providers)
@@ -1063,12 +1066,23 @@ async fn serve(
                         match write.value {
                             Some(value) => {
                                 client
-                                    .send_setting(&write.key, value, write.expected_version, origin)
+                                    .send_setting(
+                                        write.project,
+                                        &write.key,
+                                        value,
+                                        write.expected_version,
+                                        origin,
+                                    )
                                     .await
                             }
                             None => {
                                 client
-                                    .reset_setting(&write.key, write.expected_version, origin)
+                                    .reset_setting(
+                                        write.project,
+                                        &write.key,
+                                        write.expected_version,
+                                        origin,
+                                    )
                                     .await
                             }
                         }

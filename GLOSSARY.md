@@ -111,7 +111,7 @@
   up again (ADR 0012).
 - **Auto-resume**: whether a turn a usage limit stops waits for the reset
   and goes on by itself (a usage wait) or ends usage-limited: the
-  thread's own choice (on, off) or, while it has none, the user's setting
+  thread's own choice (on, off) or, while it has none, its project's setting
   `providers.claude.autoResume`, on by default. After a restart, a usage
   wait is taken up again only within a day of its reset.
 - **Provider**: a coding agent backend (Claude Code, Codex, an ACP agent).
@@ -150,7 +150,7 @@
   default.
 - **Model (thread's)**: the model a thread's provider runs, picked in its
   composer by the name the provider lists it under; a thread with none of
-  its own follows the user's setting. It changes with the next turn.
+  its own follows its project's setting. It changes with the next turn.
 - **Git status (thread's)**: what git says of a thread's working folder
   now: its branch, how far it is from its upstream, and each file that
   differs from the last commit (modified, added, deleted, renamed,
@@ -406,14 +406,24 @@
   `settings.json` over them. Clients read and change them only through the
   protocol.
 - **Layer**: one source of settings, lowest first: built-in defaults, the
-  user file, then overrides from outside the file (`RUST_LOG`); later
-  project, command-line or managed. A higher layer outranks a lower one key
+  user file, the project's overrides, then overrides from outside the file
+  (`RUST_LOG`); later a repository's file, command-line or managed. A higher layer outranks a lower one key
   by key.
 - **Effective settings**: what all layers add up to; what the daemon acts
   on. Clients get the settings (defaults and file) and, per setting, what
   outranks the file.
 - **Scope**: where a setting belongs, `machine` or `user`
   (`x-oneiric-scope` in the settings schema).
+- **Override (project's)**: a value `settings.json` gives a setting for one
+  project, under `projects` by the project's folder (ADR 0028). It wins over
+  the user's setting in that project's threads. Only settings marked
+  `x-oneiric-project` have one; `terminal.env` alone is merged with the
+  user's, by variable.
+- **Project's settings**: what applies in a project's threads: the user's
+  settings with the project's overrides. The daemon puts them together and
+  sends them.
+- **Settings scope (window's)**: whom the settings window shows and changes
+  settings for: all projects (the user's own settings) or one project.
 - **Machine setting**: a setting whose scope is `machine`: it belongs to
   one daemon's machine (a binary path, environment variables) and never
   leaves it.

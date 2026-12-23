@@ -17,6 +17,7 @@ use oneiric_ui::preferences::set_preferences;
 use oneiric_ui::terminal::{self, GridSize};
 use oneiric_ui::theme;
 use oneiric_ui::view_model::git_panel::GitPanelPreferences;
+use oneiric_ui::view_model::settings::scope::SettingsScope;
 use oneiric_ui::view_model::settings::{SettingsChange, SettingsModel};
 use oneiric_ui::view_model::terminal_preferences::TerminalPreferences;
 use oneiric_ui::view_model::title_bar::TitleBarPreferences;
@@ -206,6 +207,8 @@ impl AppView {
         // Closed from its title bar: start again.
         self.settings_window = None;
         let model = self.settings.clone();
+        // It opens on the user's own settings, whatever it last showed.
+        model.update(cx, |model, _| model.set_scope(SettingsScope::AllProjects));
         let bounds = Bounds::centered(None, SETTINGS_WINDOW, cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -344,26 +347,21 @@ impl AppView {
                 version,
                 status,
                 problems,
+                projects,
             } => {
-                // What a thread following the setting does, for its menus.
-                let auto_resume = settings.providers.claude.auto_resume;
-                let model = settings.providers.claude.model.clone();
-                let mode = settings.providers.claude.permission_mode;
-                let commit_guard = settings.git.confirm_default_branch_commit;
-                self.workspace.update(cx, |view, cx| {
-                    view.set_auto_resume_setting(Some(auto_resume), cx);
-                    view.set_model_setting(model, cx);
-                    view.set_mode_setting(mode, cx);
-                    view.set_commit_guard_setting(commit_guard, cx);
-                });
+                self.workspace
+                    .update(cx, |view, cx| view.set_settings(&settings, &projects, cx));
                 self.settings.update(cx, |model, cx| {
                     model.show(settings, version, status, problems);
+                    model.show_projects(projects);
                     cx.notify();
                 });
             }
             Update::SettingOutcome(id, outcome) => write_outcome(&self.settings, id, outcome, cx),
             Update::Connecting => self.set_status(ConnectionStatus::Connecting, cx),
             Update::Connected { reset, machine } => {
+                let host = machine.host.clone();
+                self.settings.update(cx, |model, _| model.set_machine(host));
                 self.workspace
                     .update(cx, |view, cx| view.connected(reset, machine, cx));
                 self.set_settings_status(ConnectionStatus::Connected, cx);
@@ -371,18 +369,25 @@ impl AppView {
             Update::Disconnected(reason) => {
                 self.set_status(ConnectionStatus::Disconnected(reason), cx);
             }
-            Update::Snapshot { projects, threads } => self.workspace.update(cx, |view, cx| {
-                view.show_snapshot(&projects, &threads, window, cx)
-            }),
-            Update::ProjectUpserted(project) => self
-                .workspace
-                .update(cx, |view, cx| view.upsert_project(&project, cx)),
+            Update::Snapshot { projects, threads } => {
+                self.workspace.update(cx, |view, cx| {
+                    view.show_snapshot(&projects, &threads, window, cx)
+                });
+                self.list_projects(cx);
+            }
+            Update::ProjectUpserted(project) => {
+                self.workspace
+                    .update(cx, |view, cx| view.upsert_project(&project, cx));
+                self.list_projects(cx);
+            }
             Update::ThreadUpserted(thread) => self
                 .workspace
                 .update(cx, |view, cx| view.upsert_thread(&thread, window, cx)),
-            Update::ProjectRemoved(id) => self
-                .workspace
-                .update(cx, |view, cx| view.remove_project(id, cx)),
+            Update::ProjectRemoved(id) => {
+                self.workspace
+                    .update(cx, |view, cx| view.remove_project(id, cx));
+                self.list_projects(cx);
+            }
             Update::ThreadRemoved(id) => self
                 .workspace
                 .update(cx, |view, cx| view.remove_thread(id, cx)),
@@ -556,6 +561,15 @@ impl AppView {
                 .workspace
                 .update(cx, |view, cx| view.scripts(thread_id, scripts, problem, cx)),
         }
+    }
+
+    /// The projects changed: the settings window offers those there are now.
+    fn list_projects(&mut self, cx: &mut Context<Self>) {
+        let projects = self.workspace.read(cx).model().projects().to_vec();
+        self.settings.update(cx, |model, cx| {
+            model.set_projects(&projects);
+            cx.notify();
+        });
     }
 
     fn set_status(&mut self, status: ConnectionStatus, cx: &mut Context<Self>) {

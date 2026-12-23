@@ -100,6 +100,7 @@ use oneiric_ui::elements::{frame_root, selector};
 use oneiric_ui::preferences::set_preferences;
 use oneiric_ui::view_model::changes::fixture_status;
 use oneiric_ui::view_model::git_panel::{CommitEditor, DateFormat, FileView, GitPanelPreferences};
+use oneiric_ui::view_model::settings::scope::SettingsScope;
 use oneiric_ui::view_model::settings::{
     ClientPreferences, SETTINGS_CHANGED, SectionId, SettingsChange, SettingsModel,
 };
@@ -151,6 +152,10 @@ const COMPONENTS: &str = "workspace, workspace-empty, first-run, project-without
                           changes-list, changes-tree, changes-base, changes-clean, changes-not-a-repository, changes-many, \
                           changes-git-running, changes-git-failed, \
                           history-commits, history-empty, history-many, \
+                          settings-project, settings-project-overridden, \
+                          settings-project-overridden-in-several, \
+                          settings-project-source-control, settings-project-appearance, \
+                          settings-project-terminal, \
                           settings-terminal, settings-terminal-arguments, \
                           settings-terminal-behavior, \
                           terminal-panel, terminal-agent-commands, terminal-split, \
@@ -395,6 +400,29 @@ fn component(name: &str) -> Option<Component> {
         }
         _ if name.starts_with("terminal-") => WorkspaceModel::fixture_terminals(name)
             .map(|(model, shown)| Component::Terminals(Box::new(model), Box::new(shown))),
+        "settings-project" => projects_settings(
+            SettingsScope::Project(ProjectId::new(1)),
+            SectionId::Providers,
+        ),
+        "settings-project-overridden" => {
+            projects_settings(SettingsScope::AllProjects, SectionId::SourceControl)
+        }
+        "settings-project-overridden-in-several" => {
+            projects_settings(SettingsScope::AllProjects, SectionId::Providers)
+        }
+        "settings-project-source-control" => projects_settings(
+            SettingsScope::Project(ProjectId::new(1)),
+            SectionId::SourceControl,
+        ),
+        "settings-project-appearance" => projects_settings(
+            SettingsScope::Project(ProjectId::new(1)),
+            SectionId::Appearance,
+        ),
+        "settings-project-terminal" => {
+            let mut model = SettingsModel::fixture_with_projects();
+            model.set_scope(SettingsScope::Project(ProjectId::new(1)));
+            Some(Component::TerminalSettings(Box::new(model), "Environment"))
+        }
         "settings-appearance" => Some(Component::Settings(
             Box::new(SettingsModel::fixture(LogLevel::Info)),
             "",
@@ -475,6 +503,15 @@ fn component(name: &str) -> Option<Component> {
         .map(|model| Component::Workspace(Box::new(model), "")),
         _ => fixture(name).map(|(model, text)| Component::Workspace(Box::new(model), text)),
     }
+}
+
+/// The settings window with projects that override some of them, on
+/// `section` for `scope`.
+fn projects_settings(scope: SettingsScope, section: SectionId) -> Option<Component> {
+    let mut model = SettingsModel::fixture_with_projects();
+    model.show_providers(vec![claude_with_models()]);
+    model.set_scope(scope);
+    Some(Component::Settings(Box::new(model), "", Some(section)))
 }
 
 /// The window root around a workspace whose elements the driver finds.
@@ -747,7 +784,9 @@ fn draft(component: &str) -> Option<(WorkspaceModel, Option<StartList>)> {
     };
     let mut model = WorkspaceModel::fixture_with_projects();
     model.set_providers(&[claude_with_models()]);
-    model.set_model_setting(Some("opus".into()));
+    let mut settings = oneiric_protocol::settings::Settings::default();
+    settings.providers.claude.model = Some("opus".into());
+    model.set_settings(&settings, &[]);
     model.start_draft(Group::Project(ProjectId::new(1)));
     model.set_draft_worktree(component != "draft-checkout");
     if component == "draft-no-git"

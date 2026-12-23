@@ -29,7 +29,7 @@ WebSocket protocol to it. This is the shape T3 Code uses; see
 | `oneiric-store` | The SQLite event log and its outbox, their on-disk formats (pinned by tests) and every SQL statement, including snapshot and restore under the database lock | Know about the network or updates |
 | `oneiric-engine` | The orchestrator thread; command ordering; publishing; the effect worker and the `Executor` interface real executors implement; each client's resume stream (where it starts, what it missed, live changes); threads' transcripts, a page of turns at a time and each change as it is committed; threads' tasks and subagents' conversations | Open sockets, depend on UI |
 | `oneiric-server` | WebSocket protocol and handshake, the one mapping between domain and wire types; the Claude provider's executor (`ClaudeExecutor`: runs `Effect::RunTurn` and `Effect::ResumeTurn` on a thread's `claude`, the one mapping between adapter events and commands); the daemon's executor (`DaemonExecutor`: making threads' worktrees from their start point and removing them through `oneiric-git`, reading an issue for a first message through `oneiric-github`, git actions, the rest on `ClaudeExecutor`); drafting a thread's commit message (a query: its working folder from the engine, its changes through `oneiric-git`, the message from the adapter's `CommitDrafter`; ADR 0016); reading the followed thread's git status for each connection (`git_status`); every thread's terminals and scripts (`Terminals`, ADR 0027), kept in the state directory's `terminals`; the daemon-wide GitHub monitor (`github`: every shown thread's pull request in one query through `oneiric-github`, while clients watch, with `gh`'s setup and the user's `git` found and its version through `oneiric-git`; ADR 0020); the Pull requests panel's follower for each connection (`pull_requests`: the pull requests of the branches one thread works on, and one pull request in full, on demand) and what a client does to a pull request (ADR 0023); the `oneiricd` binary and its graceful shutdown; `TestDaemon` (optionally on a fake `claude`) behind `test-support` | Decide anything itself |
-| `oneiric-settings` | The daemon's `settings.json`: reading it as JSONC into `oneiric_protocol::settings::Settings`, a default for whatever it cannot use, and a problem for each; watching it and keeping the last good settings when a change leaves it unusable; writing one setting while keeping the rest of the file (ADR 0006) | Know about the protocol's messages or the engine |
+| `oneiric-settings` | The daemon's `settings.json`: reading it as JSONC into `oneiric_protocol::settings::Settings`, a default for whatever it cannot use, and a problem for each; watching it and keeping the last good settings when a change leaves it unusable; writing one setting while keeping the rest of the file (ADR 0006); what the file overrides for a project, by its folder, laid over the user's settings (ADR 0028) | Know about the protocol's messages or the engine |
 | `oneiric-loopback` | The local-only request policy (no `Origin`, loopback `Host`) for every HTTP surface | Know about the protocol or GPUI |
 | `oneiric-client` | Rust protocol client used by the desktop app and tests | Depend on the engine |
 | `oneiric-ui` | GPUI views, view-models | Talk to the daemon directly |
@@ -114,7 +114,7 @@ refusal, and the thread's row shows the worktree being made, ready or
 failed. Messages sent meanwhile wait in the queue; once it is ready every
 turn runs there. The project row remembers whether its last new thread
 asked for one (`docs/adr/0014-thread-worktrees.md`). The setup script
-the settings give when the thread is made (`git.setupScript`) is recorded
+the settings give its project when the thread is made (`git.setupScript`) is recorded
 with the request and carried by the effect; the executor reports each
 step as it starts (`StartWorktreeCopy` once git made it, then
 `StartWorktreeSetup` instead of `RecordWorktree` when there is a script),
@@ -323,8 +323,8 @@ A thread runs turns on its provider, Claude, one at a time (ADR 0008):
    from "always allow"; ADR 0013), else the mode the settings choose
    (`providers.claude.permissionMode`; `default`, supervised, unless they
    choose another), before writing the message. The executor
-   (`ClaudeExecutor::with_config`) reads the settings as each `claude`
-   starts, so a change applies to the next start of every thread that
+   (`ClaudeExecutor::with_settings`) reads the settings, as the thread's
+   project has them (ADR 0028), as each `claude` starts, so a change applies to the next start of every thread that
    keeps no mode of its own. A `claude` that cannot
    start fails the turn, with why; a mode it refuses (`auto` where it is
    not offered) fails the start with its reason and never falls back to
@@ -540,7 +540,7 @@ waits for the reset and goes on (`autoContinueAtUsageLimit`); oneiric adds
 no timer and no "continue" prompt. Whether it waits is the thread's own
 choice (`set_auto_resume { thread_id, auto_resume }`: `true`, `false`, or
 `null` to follow the setting; `AutoResumeSet`, the row's `auto_resume`),
-else the user's setting `providers.claude.autoResume` (on by default).
+else its project's setting `providers.claude.autoResume` (on by default).
 The executor passes it at each start and, when either changes while the
 thread's `claude` runs, sends `apply_flag_settings`
 (`Effect::ApplyAutoResume`, or the settings feed). Turned off while a turn
@@ -956,7 +956,14 @@ whatever `WorkspaceModel::set_usage` was given, and is hidden without it.
 
 The settings window is a second OS window (`oneiric_ui::views::settings`),
 opened from the account menu or `Ctrl+,` (`Cmd+,` on macOS);
-opening it again brings it forward. It shows its title bar, a sidebar with search and the sections, and one row per
+opening it again brings it forward. A bar over its page says "Applying
+settings for ‹machine› / ‹project›" and chooses the project
+(`view_model::settings::scope`, ADR 0028). The model keeps the choice, and
+every row, write and Reset goes by it: with a project chosen, the values
+and statuses the daemon sent for it. What no project can override, and the
+client preferences, then only show, and the row or the page says that it
+applies to every project. With all projects, a row some override names
+them and goes there. It shows its title bar, a sidebar with search and the sections, and one row per
 setting: title, scope, a dot and Reset when the file sets it, description,
 key and control. A setting with choices has them in a menu. The page is on
 base and the sidebar on mantle, as Zed's are. `log.level` is in
@@ -1102,15 +1109,27 @@ too. Each problem is logged, and the log
 level (`log.level`, unless `RUST_LOG` is set) follows the file live; at
 `debug` and `trace` the libraries oneiricd uses still log `info` at most.
 
+The file's `projects` key holds what projects override, by folder
+(`docs/adr/0028-project-settings.md`): settings whose schema carries
+`x-oneiric-project`. `oneiric_settings` lays each entry over the user's
+settings as it reads the file (`Loaded::settings_for`), and whatever runs
+in a thread asks for those of the thread's project. Problems with an entry
+are that project's, and logged (`overrides::report`) only if there is such
+a project. The desktop's workspace likewise goes by the thread's project
+(`view_model::workspace::settings`) for the pickers' defaults, the
+auto-resume menu and the commit guard.
+
 A client that sends `watch_settings` gets a `settings` message (the
-settings, the file's `version`, every setting's `status` and the problems
-about the whole file) at once and after every change; clients that do not
-ask get none. A setting's status says whether the file sets it, what could
+settings, the file's `version`, every setting's `status`, the problems
+about the whole file, and the settings and statuses of each project, already
+put together) at once, after every change, and when a project is added or
+removed; clients that do not ask get none. A setting's status says whether the file sets it, what could
 not be used for it (the daemon decides which setting a problem concerns,
 not the client), and what outranks the file for it: `oneiricd` reports
 `RUST_LOG` as overriding `log.level` (`DaemonSettings::overridden`).
 `reset_setting` removes one setting from the file (and a group it leaves
-empty), so it has its default. `write_setting` sets one setting by its
+empty), so it has its default. With a `project_id`, it and `write_setting`
+change the project's override instead. `write_setting` sets one setting by its
 dotted key, if the file is still at the `version` the client names (a
 SHA-256 of the file's bytes, empty when there is none; clients treat it
 as opaque): the daemon edits the file through a concrete syntax tree, so
@@ -1272,9 +1291,9 @@ as data (ADR 0010), like the plan usage.
 - **Settings.** Each provider has its own group, `providers.<id>`. Today
   there is `providers.claude.path` (machine): the native `claude` to run;
   unset, the daemon looks on `PATH`, then in `~/.local/bin`.
-  `DaemonSettings::claude_config` follows the settings file into a
+  `DaemonSettings::claude_config` follows the user's settings into a
   `tokio::sync::watch` of `oneiric_provider_claude::ClaudeConfig`, which
-  the run's launcher (`UsersClaude`), the usage probe (`ClaudeUsage`) and
+  the run's launcher (`UsersClaude`, for the path), the usage probe (`ClaudeUsage`) and
   the status check read at each start, so a new path applies to the next
   start.
 - **Check.** `oneiric_provider_claude::check_claude` finds `claude` (and

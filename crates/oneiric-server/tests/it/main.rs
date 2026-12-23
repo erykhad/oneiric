@@ -13,6 +13,7 @@ mod git_actions;
 mod git_commits;
 mod git_status;
 mod github;
+mod project_settings;
 mod pull_requests;
 mod settings;
 mod start_from;

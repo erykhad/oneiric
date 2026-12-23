@@ -4,7 +4,9 @@
 //! Every field has a default, so a file sets only what it changes. Every
 //! setting's schema carries `x-oneiric-scope`: `machine` for a setting that
 //! belongs to the daemon's machine and never leaves it, `user` for a
-//! personal preference that may later sync between daemons.
+//! personal preference that may later sync between daemons. One that a
+//! project can override also carries `x-oneiric-project: true`
+//! (`docs/adr/0028-project-settings.md`); no other can be set for one.
 //!
 //! The schema is also where a client finds what it shows for a setting:
 //! its title, its description, its scope, the values it can take (each
@@ -21,6 +23,8 @@ use std::collections::BTreeMap;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+
+use crate::ProjectId;
 
 /// Every setting, as all layers add up to.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -43,14 +47,14 @@ pub struct TerminalSettings {
     /// The shell new terminals open with.
     #[schemars(
         title = "Shell",
-        extend("x-oneiric-scope" = "machine", "x-oneiric-control" = "menu")
+        extend("x-oneiric-scope" = "machine", "x-oneiric-project" = true, "x-oneiric-control" = "menu")
     )]
     pub shell: TerminalShell,
     /// The shell to run.
     #[schemars(
         title = "Program",
         extend(
-            "x-oneiric-scope" = "machine",
+            "x-oneiric-scope" = "machine", "x-oneiric-project" = true,
             "x-oneiric-control" = "program",
             "x-oneiric-under" = { "setting": "terminal.shell", "values": ["program", "withArguments"] }
         )
@@ -60,7 +64,7 @@ pub struct TerminalSettings {
     #[schemars(
         title = "Arguments",
         extend(
-            "x-oneiric-scope" = "machine",
+            "x-oneiric-scope" = "machine", "x-oneiric-project" = true,
             "x-oneiric-under" = { "setting": "terminal.shell", "values": ["withArguments"] }
         )
     )]
@@ -68,28 +72,28 @@ pub struct TerminalSettings {
     /// Where new terminals open.
     #[schemars(
         title = "Working directory",
-        extend("x-oneiric-scope" = "user", "x-oneiric-control" = "menu")
+        extend("x-oneiric-scope" = "user", "x-oneiric-project" = true, "x-oneiric-control" = "menu")
     )]
     pub working_directory: TerminalFolder,
     /// Activates a Python virtual environment in the working directory:
     /// .venv, venv, .env or env.
     #[schemars(
         title = "Detect virtual environment",
-        extend("x-oneiric-scope" = "user")
+        extend("x-oneiric-scope" = "user", "x-oneiric-project" = true)
     )]
     pub detect_venv: bool,
     /// Added to every terminal, script and command Claude runs. Values can
     /// use the variables oneiricd sets itself.
     #[schemars(
         title = "Environment variables",
-        extend("x-oneiric-scope" = "machine", "x-oneiric-control" = "variables")
+        extend("x-oneiric-scope" = "machine", "x-oneiric-project" = true, "x-oneiric-control" = "variables")
     )]
     pub env: BTreeMap<String, String>,
     /// Sets what the .env file in the project's folder does in its threads'
     /// terminals and scripts.
     #[schemars(
         title = "Load .env from the project root",
-        extend("x-oneiric-scope" = "user")
+        extend("x-oneiric-scope" = "user", "x-oneiric-project" = true)
     )]
     pub load_dot_env: bool,
     /// Lines kept in each new terminal; 0 keeps none.
@@ -164,14 +168,14 @@ pub struct GitSettings {
     /// .worktreeinclude files are copied in. Messages wait until it ends.
     #[schemars(
         title = "Setup script",
-        extend("x-oneiric-scope" = "user", "x-oneiric-control" = "command")
+        extend("x-oneiric-scope" = "user", "x-oneiric-project" = true, "x-oneiric-control" = "command")
     )]
     pub setup_script: Option<String>,
     /// Ask before the git button commits to the default branch in a
     /// project's own folder.
     #[schemars(
         title = "Confirm before committing to the default branch",
-        extend("x-oneiric-scope" = "user")
+        extend("x-oneiric-scope" = "user", "x-oneiric-project" = true)
     )]
     pub confirm_default_branch_commit: bool,
 }
@@ -206,18 +210,18 @@ pub struct ClaudeSettings {
     /// claude picks its own default.
     #[schemars(
         title = "Default model",
-        extend("x-oneiric-scope" = "user", "x-oneiric-control" = "model")
+        extend("x-oneiric-scope" = "user", "x-oneiric-project" = true, "x-oneiric-control" = "model")
     )]
     pub model: Option<String>,
     /// Which tool calls need your approval. Applies the next time a
     /// thread's claude starts.
-    #[schemars(title = "Default permission mode", extend("x-oneiric-scope" = "user"))]
+    #[schemars(title = "Default permission mode", extend("x-oneiric-scope" = "user", "x-oneiric-project" = true))]
     pub permission_mode: ClaudePermissionMode,
     /// When your plan's usage limit stops a turn, Claude goes on by itself
     /// once the limit resets. A thread can choose for itself.
     #[schemars(
         title = "Auto-resume after usage limit",
-        extend("x-oneiric-scope" = "user")
+        extend("x-oneiric-scope" = "user", "x-oneiric-project" = true)
     )]
     pub auto_resume: bool,
 }
@@ -297,12 +301,15 @@ impl LogLevel {
 }
 
 /// How one setting stands, beyond its value: what a client shows next to
-/// it. The daemon sends one for every setting.
+/// it. The daemon sends one for every setting, for the user's settings and
+/// again for each project.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SettingStatus {
     /// The setting, as a dotted path (`log.level`).
     pub key: String,
-    /// The settings file sets it; otherwise it has its default.
+    /// The settings file sets it; otherwise it has its default. In a
+    /// project's settings: the file sets it for that project; otherwise it
+    /// is as the user has it.
     pub set_in_file: bool,
     /// What the daemon could not use from the file for this setting, and
     /// what it does instead, for people.
@@ -321,9 +328,82 @@ pub struct SettingOverride {
     pub value: String,
 }
 
-/// JSON Schema of `settings.json`, for editors.
+/// One project's settings (ADR 0028): the user's, with what the settings
+/// file overrides for its folder, already put together.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ProjectSettings {
+    pub project_id: ProjectId,
+    /// What applies in the project's threads.
+    pub settings: Settings,
+    /// Every setting's status for this project.
+    pub status: Vec<SettingStatus>,
+    /// The variables of `terminal.env` the project sets itself; the others
+    /// it has are the user's. A write of `terminal.env` for the project
+    /// holds these alone.
+    pub own_variables: Vec<String>,
+    /// What concerns the project's whole entry in the file rather than one
+    /// setting, for people.
+    pub problems: Vec<String>,
+}
+
+/// The key of `settings.json` that holds what each project overrides, by
+/// its folder. It is no setting: [`Settings`] does not have it.
+pub const PROJECTS_KEY: &str = "projects";
+
+/// JSON Schema of `settings.json`, for editors: the settings, and what a
+/// project can override of them ([`PROJECTS_KEY`]).
 pub fn json_schema() -> serde_json::Value {
+    let mut schema = settings_schema();
+    let overrides = overridable(&schema, &schema, "#");
+    if let Some(properties) = schema
+        .get_mut("properties")
+        .and_then(|properties| properties.as_object_mut())
+    {
+        properties.insert(
+            PROJECTS_KEY.to_owned(),
+            serde_json::json!({
+                "type": "object",
+                "description": "What a project has instead of the settings above, by the \
+                                project's folder.",
+                "additionalProperties": overrides.unwrap_or_default(),
+            }),
+        );
+    }
+    schema
+}
+
+fn settings_schema() -> serde_json::Value {
     serde_json::json!(schemars::schema_for!(Settings))
+}
+
+/// The groups of `node` (at `pointer` in `root`) with only the settings a
+/// project can override, each a reference to the setting itself; `None` if
+/// it holds none.
+fn overridable(
+    root: &serde_json::Value,
+    node: &serde_json::Value,
+    pointer: &str,
+) -> Option<serde_json::Value> {
+    let (node, pointer) = match node.get("$ref").and_then(|reference| reference.as_str()) {
+        Some(reference) => (resolve(root, node), reference),
+        None => (node, pointer),
+    };
+    let mut found = serde_json::Map::new();
+    for (name, property) in node.get("properties")?.as_object()? {
+        let at = format!("{pointer}/properties/{name}");
+        let schema = if property.get("x-oneiric-scope").is_none() {
+            overridable(root, property, &at)
+        } else {
+            per_project(property).then(|| serde_json::json!({ "$ref": at }))
+        };
+        found.extend(schema.map(|schema| (name.clone(), schema)));
+    }
+    (!found.is_empty()).then(|| serde_json::json!({ "type": "object", "properties": found }))
+}
+
+/// Whether a project can override the setting `property` describes.
+fn per_project(property: &serde_json::Value) -> bool {
+    property.get("x-oneiric-project").and_then(|v| v.as_bool()) == Some(true)
 }
 
 /// Where a setting applies: its `x-oneiric-scope`.
@@ -345,6 +425,8 @@ pub struct SettingDefinition {
     /// What it does, for people, as one paragraph.
     pub description: String,
     pub scope: Scope,
+    /// A project can override it (`x-oneiric-project`).
+    pub per_project: bool,
     /// The values it can take, in the schema's order, when it takes one of
     /// a fixed few; empty otherwise.
     pub choices: Vec<SettingChoice>,
@@ -417,12 +499,12 @@ pub enum SettingControl {
     Command,
 }
 
-/// Every setting, sorted by key: each property of [`json_schema`] that
+/// Every setting, sorted by key: each property of [`Settings`]' schema that
 /// carries `x-oneiric-scope`. Any other property is a group of settings,
 /// so a setting may hold an object or a map and still be one setting.
 pub fn definitions() -> Vec<SettingDefinition> {
     let mut found = Found::default();
-    let schema = json_schema();
+    let schema = settings_schema();
     walk(&schema, &schema, "", &mut found);
     found.settings.sort_by(|a, b| a.key.cmp(&b.key));
     found.settings
@@ -461,6 +543,7 @@ fn walk(root: &serde_json::Value, node: &serde_json::Value, prefix: &str, found:
                 title: text(property, target, "title").unwrap_or_else(|| key.clone()),
                 description: text(property, target, "description").unwrap_or_default(),
                 scope,
+                per_project: per_project(property),
                 choices: choices(target),
                 under: property.get("x-oneiric-under").and_then(under),
                 control: match property.get("x-oneiric-control").and_then(|v| v.as_str()) {
@@ -602,6 +685,7 @@ mod tests {
                               log info at most. RUST_LOG, when set, wins over this."
                     .into(),
                 scope: Scope::Machine,
+                per_project: false,
                 choices: ["error", "warn", "info", "debug", "trace"]
                     .map(SettingChoice::plain)
                     .into(),
@@ -722,13 +806,51 @@ mod tests {
     #[test]
     fn every_property_is_a_setting_or_a_group_of_them() {
         let mut found = Found::default();
-        let schema = json_schema();
+        let schema = settings_schema();
         walk(&schema, &schema, "", &mut found);
         assert_eq!(
             found.unscoped,
             Vec::<String>::new(),
             "give each setting an x-oneiric-scope"
         );
+    }
+
+    /// A project overrides what its code and its threads need; what belongs
+    /// to the machine's programs or the whole daemon applies to them all.
+    #[test]
+    fn some_settings_can_be_overridden_by_a_project() {
+        let shared: Vec<String> = definitions()
+            .into_iter()
+            .filter(|def| !def.per_project)
+            .map(|def| def.key)
+            .collect();
+        assert_eq!(
+            shared,
+            [
+                "log.level",
+                "providers.claude.path",
+                "terminal.maxScrollHistoryLines",
+                "terminal.restore",
+            ]
+        );
+    }
+
+    /// Editors are told what goes under a project's folder: the settings it
+    /// can override, each as it is described for the user.
+    #[test]
+    fn the_schema_describes_what_a_project_overrides() {
+        let schema = json_schema();
+        let project = schema
+            .pointer("/properties/projects/additionalProperties/properties")
+            .unwrap();
+        let claude = project.pointer("/providers/properties/claude/properties");
+        let claude = claude.unwrap().as_object().unwrap();
+        let mut keys: Vec<&str> = claude.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["autoResume", "model", "permissionMode"]);
+        let script = project.pointer("/git/properties/setupScript").unwrap();
+        assert_eq!(resolve(&schema, script)["title"], "Setup script");
+        assert!(project.get("log").is_none());
     }
 
     #[test]

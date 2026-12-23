@@ -11,7 +11,9 @@
 #![allow(clippy::unwrap_used)]
 
 use oneiric_client::{Client, Incoming, Reply, Resume};
-use oneiric_protocol::settings::{LogLevel, SettingOverride, SettingStatus, Settings};
+use oneiric_protocol::settings::{
+    LogLevel, ProjectSettings, SettingOverride, SettingStatus, Settings,
+};
 use oneiric_protocol::{ProjectId, ServerMessage, ThreadId, WireCommand};
 use oneiric_server::test_support::TestDaemon;
 
@@ -618,12 +620,13 @@ fn versioned_settings_of(message: ServerMessage) -> (Settings, Vec<String>, Stri
             problems,
             version,
             status,
+            ..
         } => {
             let problems = problems
                 .into_iter()
                 .chain(status.into_iter().flat_map(|status| status.problems))
                 .collect();
-            (settings, problems, version)
+            (*settings, problems, version)
         }
         other => panic!("expected settings, got {other:?}"),
     }
@@ -687,6 +690,154 @@ async fn a_client_watching_settings_gets_them_now_and_on_every_change() {
     assert_eq!(problems, Vec::<String>::new());
 }
 
+/// The settings of each project in a settings message, and its version.
+fn projects_of(message: ServerMessage) -> (Vec<ProjectSettings>, String) {
+    match message {
+        ServerMessage::Settings {
+            projects, version, ..
+        } => (projects, version),
+        other => panic!("expected settings, got {other:?}"),
+    }
+}
+
+/// The next settings message, skipping rows and replies.
+async fn next_projects(client: &mut Client<()>) -> (Vec<ProjectSettings>, String) {
+    let wait = async {
+        loop {
+            if let Incoming::Message(message @ ServerMessage::Settings { .. }) =
+                client.next_message().await.unwrap()
+            {
+                return projects_of(message);
+            }
+        }
+    };
+    let next = tokio::time::timeout(std::time::Duration::from_secs(10), wait);
+    next.await
+        .unwrap_or_else(|_| panic!("no settings within 10 s"))
+}
+
+/// A client is told what applies in each project, already put together:
+/// for a new project at once, and after a write for one.
+#[tokio::test]
+async fn a_project_has_settings_of_its_own_over_the_users() {
+    let daemon = TestDaemon::start().await;
+    let root = tempfile::tempdir().unwrap();
+    let folder = root.path().to_str().unwrap().replace('\\', "/");
+    let before = serde_json::json!({
+        "git": { "setupScript": "npm ci" },
+        "projects": {
+            folder: { "log": { "level": "debug" }, "terminal": { "env": { "A": "a" } } },
+            "/no/such/project": { "git": 3 },
+        },
+    });
+    std::fs::write(daemon.settings_file(), before.to_string()).unwrap();
+    daemon
+        .until_settings(|settings| settings.git.setup_script.is_some())
+        .await;
+    let (mut client, _) = Client::connect(&daemon.url(), "test", Resume::LiveOnly)
+        .await
+        .unwrap();
+    client.watch_settings().await.unwrap();
+    let message = next_within(&mut client).await;
+    // An entry for a folder that is no project is nobody's problem.
+    assert_eq!(settings_of(message.clone()).1, Vec::<String>::new());
+    assert_eq!(projects_of(message).0, []);
+
+    let create = WireCommand::CreateProject {
+        root: root.path().to_str().unwrap().to_owned(),
+        name: None,
+    };
+    client.send_command(create, ()).await.unwrap();
+    let (projects, version) = next_projects(&mut client).await;
+    let [project] = &projects[..] else {
+        panic!("{projects:?}");
+    };
+    let id = ProjectId::new(1);
+    assert_eq!(project.project_id, id);
+    let script = |project: &ProjectSettings| project.settings.git.setup_script.clone();
+    assert_eq!(script(project).as_deref(), Some("npm ci"));
+    assert_eq!(project.own_variables, ["A"]);
+    let status = |project: &ProjectSettings, key: &str| {
+        let status = project.status.iter().find(|status| status.key == key);
+        status.unwrap().clone()
+    };
+    assert!(!status(project, "git.setupScript").set_in_file);
+    let level = status(project, "log.level");
+    assert!(!level.set_in_file);
+    assert!(
+        level.problems[0].contains("applies to every project"),
+        "{level:?}"
+    );
+
+    // Written for the project alone, into the entry the file has.
+    let write = |value: &str| serde_json::Value::from(value);
+    client
+        .send_setting(Some(id), "git.setupScript", write("pnpm i"), version, ())
+        .await
+        .unwrap();
+    let (sent, reply) = until_reply(&mut client).await;
+    assert_eq!(reply, Reply::Accepted);
+    let message = sent.into_iter().next_back().unwrap();
+    let users = settings_of(message.clone()).0;
+    assert_eq!(users.git.setup_script.as_deref(), Some("npm ci"));
+    let (projects, version) = projects_of(message);
+    assert_eq!(script(&projects[0]).as_deref(), Some("pnpm i"));
+    assert!(status(&projects[0], "git.setupScript").set_in_file);
+    let file = std::fs::read_to_string(daemon.settings_file()).unwrap();
+    assert_eq!(entries(&file), 2, "{file}");
+
+    // And back to the user's.
+    client
+        .reset_setting(Some(id), "git.setupScript", version, ())
+        .await
+        .unwrap();
+    let (sent, reply) = until_reply(&mut client).await;
+    assert_eq!(reply, Reply::Accepted);
+    let (projects, _) = projects_of(sent.into_iter().next_back().unwrap());
+    assert_eq!(script(&projects[0]).as_deref(), Some("npm ci"));
+}
+
+/// How many projects' entries the settings file `text` has.
+fn entries(text: &str) -> usize {
+    let file: serde_json::Value = serde_json::from_str(text).unwrap();
+    file["projects"].as_object().unwrap().len()
+}
+
+#[tokio::test]
+async fn a_write_for_a_project_that_cannot_be_is_rejected() {
+    let daemon = TestDaemon::start().await;
+    let root = tempfile::tempdir().unwrap();
+    let (mut client, _) = Client::connect(&daemon.url(), "test", Resume::LiveOnly)
+        .await
+        .unwrap();
+    let create = WireCommand::CreateProject {
+        root: root.path().to_str().unwrap().to_owned(),
+        name: None,
+    };
+    client.send_command(create, ()).await.unwrap();
+    assert_eq!(reply_within(&mut client).await, Reply::Accepted);
+    for (project, setting, says) in [
+        (1, "log.level", "applies to every project"),
+        (2, "git.setupScript", "the project does not exist"),
+    ] {
+        client
+            .send_setting(
+                Some(ProjectId::new(project)),
+                setting,
+                "debug".into(),
+                String::new(),
+                (),
+            )
+            .await
+            .unwrap();
+        match reply_within(&mut client).await {
+            Reply::Rejected(reason) => assert!(reason.contains(says), "{reason}"),
+            other => panic!("{setting}: {other:?}"),
+        }
+    }
+    assert!(!daemon.settings_file().exists());
+}
+
 #[tokio::test]
 async fn a_client_that_does_not_watch_settings_gets_none() {
     let daemon = TestDaemon::start().await;
@@ -727,7 +878,7 @@ async fn a_written_setting_reaches_the_file_and_every_watcher() {
         .await
         .unwrap();
     writer
-        .send_setting("log.level", "debug".into(), version.clone(), ())
+        .send_setting(None, "log.level", "debug".into(), version.clone(), ())
         .await
         .unwrap();
     assert_eq!(reply_within(&mut writer).await, Reply::Accepted);
@@ -752,7 +903,7 @@ async fn a_write_the_daemon_cannot_make_is_rejected() {
         ("log.level", "loud", "loud"),
     ] {
         client
-            .send_setting(setting, value.into(), String::new(), ())
+            .send_setting(None, setting, value.into(), String::new(), ())
             .await
             .unwrap();
         match reply_within(&mut client).await {
@@ -779,7 +930,7 @@ async fn a_write_against_an_old_version_is_a_conflict_after_the_settings_as_they
         }
     }
     client
-        .send_setting("log.level", "debug".into(), "stale".into(), ())
+        .send_setting(None, "log.level", "debug".into(), "stale".into(), ())
         .await
         .unwrap();
     let (before, reply) = until_reply(&mut client).await;
@@ -813,7 +964,7 @@ async fn a_reset_removes_the_setting_and_watchers_see_its_default() {
     };
 
     client
-        .reset_setting("log.level", version, ())
+        .reset_setting(None, "log.level", version, ())
         .await
         .unwrap();
     // The settings the reset left come before its reply.

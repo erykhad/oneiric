@@ -25,14 +25,18 @@
 //! the caller passes those in effect ([`ClientPreferences`]) to what shows
 //! or changes them, so each lives in one place. Each one's row, choices and
 //! reset are its [`ClientPreference`] variant's.
+//!
+//! What is shown and changed is the user's own settings or, with a project
+//! chosen, what that project overrides ([`scope`]).
 
 use std::collections::HashSet;
 
+use oneiric_protocol::ProjectId;
 use oneiric_protocol::github::WireGithub;
 use oneiric_protocol::providers::WireProviderStatus;
 use oneiric_protocol::settings::{
-    ClaudeSettings, GitSettings, LogLevel, SettingControl, SettingDefinition, SettingOverride,
-    SettingStatus, Settings, TerminalSettings, definitions,
+    ClaudeSettings, GitSettings, LogLevel, ProjectSettings, SettingControl, SettingDefinition,
+    SettingOverride, SettingStatus, Settings, TerminalSettings, definitions,
 };
 use oneiric_protocol::usage::WireProvider;
 
@@ -40,13 +44,17 @@ use super::git_panel::GitPanelPreferences;
 use super::preferences::{PreferenceControl, PreferenceGroup, PreferenceRow};
 use super::terminal_preferences::{CUSTOM_LINE_HEIGHT, TerminalPreferences};
 use super::title_bar::TitleBarPreferences;
-use super::{CommandOutcome, ConnectionStatus, NOT_CONNECTED, SubmissionId, ThemeId, Tone};
+use super::{
+    CommandOutcome, ConnectionStatus, NOT_CONNECTED, ProjectRow, SubmissionId, ThemeId, Tone,
+};
 
 pub mod card;
 pub mod providers;
+pub mod scope;
 pub mod source_control;
 
 use card::CardList;
+use scope::{Choice, ProjectShown, Reach, SettingsScope};
 use source_control::SourceControl;
 
 pub use oneiric_protocol::settings::Scope;
@@ -88,6 +96,8 @@ pub struct SettingWrite {
     pub key: String,
     /// The new value; `None` removes the setting from the file.
     pub value: Option<serde_json::Value>,
+    /// The project it is for; `None`: the user's own setting.
+    pub project: Option<ProjectId>,
     /// The version of the settings this window last showed.
     pub expected_version: String,
 }
@@ -353,6 +363,7 @@ impl ClientPreference {
             overridden: None,
             control,
             note: None,
+            reach: None,
             enabled: true,
         }
     }
@@ -545,6 +556,8 @@ pub struct Row {
     pub control: RowControl,
     /// What the value chosen means, when the schema says.
     pub note: Option<ChoiceNote>,
+    /// Which projects it reaches, where that needs saying.
+    pub reach: Option<Reach>,
     /// It can be changed now.
     pub enabled: bool,
 }
@@ -569,7 +582,16 @@ pub enum RowControl {
     Number(NumberField),
     Text(TextField),
     /// Names, each with a value; `None` until the daemon has sent them.
-    Variables(Option<Vec<(String, String)>>),
+    Variables(Option<Variables>),
+}
+
+/// Names with values, each list sorted by name.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Variables {
+    /// Those to change here.
+    pub own: Vec<(String, String)>,
+    /// With a project chosen, those it has from the user's settings.
+    pub inherited: Vec<(String, String)>,
 }
 
 /// A number to type.
@@ -644,6 +666,8 @@ pub enum PathValue {
 pub struct Page {
     pub title: String,
     pub intro: String,
+    /// With a project chosen, that nothing here can be changed for it.
+    pub note: Option<&'static str>,
     /// Problems the daemon reported about this page's settings and, when
     /// it shows any, about the whole file; shown above the rows.
     pub problems: Vec<String>,
@@ -661,13 +685,28 @@ pub struct Page {
 /// The settings as the daemon last sent them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Shown {
-    settings: Settings,
-    /// `settings` as the file spells it, to read a setting by its key.
+    /// As the file spells them, to read a setting by its key.
     values: serde_json::Value,
     version: String,
     status: Vec<SettingStatus>,
     /// About the whole file.
     problems: Vec<String>,
+    /// What applies in each project.
+    projects: Vec<ProjectShown>,
+}
+
+impl Shown {
+    fn project(&self, id: ProjectId) -> Option<&ProjectShown> {
+        self.projects.iter().find(|project| project.id == id)
+    }
+
+    /// The values in `scope`: the user's, or a project's.
+    fn values_in(&self, scope: SettingsScope) -> Option<&serde_json::Value> {
+        match scope {
+            SettingsScope::AllProjects => Some(&self.values),
+            SettingsScope::Project(id) => Some(&self.project(id)?.values),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -675,9 +714,15 @@ pub struct SettingsModel {
     status: ConnectionStatus,
     /// `None` until the daemon has sent its settings on this connection.
     shown: Option<Shown>,
-    /// The values it sent last, on this connection or an earlier one: rows
-    /// that go with one stay while there is none.
-    last: serde_json::Value,
+    /// What it sent on an earlier connection: rows that go with a value
+    /// stay while there is none.
+    last: Option<Shown>,
+    /// Whom the settings shown are for.
+    scope: SettingsScope,
+    /// The projects to choose from.
+    projects: Vec<Choice>,
+    /// The daemon's machine, once known.
+    machine: Option<String>,
     /// Every setting the schema defines.
     definitions: Vec<SettingDefinition>,
     /// The write sent and not yet answered.
@@ -700,7 +745,10 @@ impl Default for SettingsModel {
         Self {
             status: ConnectionStatus::Connecting,
             shown: None,
-            last: serde_json::Value::Null,
+            last: None,
+            scope: SettingsScope::default(),
+            projects: Vec::new(),
+            machine: None,
             definitions: definitions(),
             pending: None,
             notice: None,
@@ -726,7 +774,9 @@ impl SettingsModel {
         // reports unanswered writes before it reports the loss); none is
         // left waiting, so the window cannot stay disabled.
         if status != ConnectionStatus::Connected {
-            self.shown = None;
+            if let Some(shown) = self.shown.take() {
+                self.last = Some(shown);
+            }
             self.pending = None;
             self.providers = None;
             self.github = None;
@@ -743,14 +793,12 @@ impl SettingsModel {
         status: Vec<SettingStatus>,
         problems: Vec<String>,
     ) {
-        let values = serde_json::to_value(&settings).unwrap_or_default();
-        self.last.clone_from(&values);
         self.shown = Some(Shown {
-            settings,
-            values,
+            values: serde_json::to_value(&settings).unwrap_or_default(),
             version,
             status,
             problems,
+            projects: Vec::new(),
         });
     }
 
@@ -810,18 +858,49 @@ impl SettingsModel {
             .map(|reason| format!("{what} not saved: {reason}"));
     }
 
-    /// The daemon's status of the setting at `key`, once it has sent one.
+    /// The daemon's status of the setting at `key` in the scope shown, once
+    /// it has sent one.
     fn status_of(&self, key: &str) -> Option<&SettingStatus> {
-        self.shown
-            .as_ref()?
-            .status
-            .iter()
-            .find(|status| status.key == key)
+        match self.scope {
+            SettingsScope::AllProjects => self.users_status_of(key),
+            SettingsScope::Project(_) => self.chosen_project()?.status_of(key),
+        }
     }
 
-    /// The value of the setting at dotted `key`, once the daemon has sent it.
+    fn users_status_of(&self, key: &str) -> Option<&SettingStatus> {
+        let status = &self.shown.as_ref()?.status;
+        status.iter().find(|status| status.key == key)
+    }
+
+    /// What the daemon could not use for the setting at `key`: for the user,
+    /// unless a project is chosen, and for the projects in the scope shown.
+    fn problems_of<'a>(&'a self, key: &'a str) -> impl Iterator<Item = &'a String> {
+        let users = self
+            .users_status_of(key)
+            .filter(|_| self.scope.project().is_none());
+        let projects = self.projects_in_scope();
+        users
+            .into_iter()
+            .chain(projects.filter_map(|project| project.status_of(key)))
+            .flat_map(|status| status.problems.iter())
+    }
+
+    /// Every value in the scope shown, once the daemon has sent them.
+    fn values(&self) -> Option<&serde_json::Value> {
+        self.shown.as_ref()?.values_in(self.scope)
+    }
+
+    /// The value of the setting at dotted `key` in the scope shown, once the
+    /// daemon has sent it.
     fn value_of(&self, key: &str) -> Option<&serde_json::Value> {
-        value_in(&self.shown.as_ref()?.values, key)
+        value_in(self.values()?, key)
+    }
+
+    /// The same, or what it was on an earlier connection while the daemon
+    /// has sent none on this one.
+    fn last_value_of(&self, key: &str) -> Option<&serde_json::Value> {
+        let shown = self.shown.as_ref().or(self.last.as_ref())?;
+        value_in(shown.values_in(self.scope)?, key)
     }
 
     fn definition(&self, key: &str) -> Option<&SettingDefinition> {
@@ -831,7 +910,9 @@ impl SettingsModel {
     /// Whether a change can be sent now: connected, the settings are in,
     /// and no write is waiting for its reply.
     pub fn can_change(&self) -> bool {
-        self.status == ConnectionStatus::Connected && self.shown.is_some() && self.pending.is_none()
+        self.status == ConnectionStatus::Connected
+            && self.values().is_some()
+            && self.pending.is_none()
     }
 
     /// Why the last write did not go through.
@@ -880,10 +961,10 @@ impl SettingsModel {
                     id,
                     label: section.label,
                     selected: is((id, None)),
-                    has_problem: section.keys.iter().any(|key| {
-                        self.status_of(key)
-                            .is_some_and(|status| !status.problems.is_empty())
-                    }),
+                    has_problem: section
+                        .keys
+                        .iter()
+                        .any(|key| self.problems_of(key).next().is_some()),
                     groups: groups
                         .map(|(label, _)| GroupItem {
                             label,
@@ -964,33 +1045,37 @@ impl SettingsModel {
             1 => "1 match".to_owned(),
             n => format!("{n} matches"),
         };
-        self.page_of("Search".to_owned(), intro, rows)
+        let nothing = rows.is_empty();
+        let mut page = self.page_of("Search".to_owned(), intro, rows);
+        if nothing {
+            page.note = None;
+        }
+        page
     }
 
     /// A page of `rows`, with what the daemon and this window have to say
     /// about them: problems and notices about settings where it shows a
     /// setting, the theme's notice where it shows a client preference.
-    fn page_of(&self, title: String, intro: String, rows: Vec<Row>) -> Page {
+    fn page_of(&self, title: String, intro: String, mut rows: Vec<Row>) -> Page {
+        let note = self.page_note(&mut rows);
         let shows_setting = rows
             .iter()
             .any(|row| row.scope != RowScope::ClientPreference);
         let shows_preference = rows
             .iter()
             .any(|row| row.scope == RowScope::ClientPreference);
-        let left_out = FILE_ONLY
-            .iter()
-            .filter_map(|key| self.status_of(key))
-            .flat_map(|status| status.problems.iter());
+        let left_out = FILE_ONLY.iter().flat_map(|key| self.problems_of(key));
+        let entries = self
+            .projects_in_scope()
+            .flat_map(|project| project.problems.iter());
         let file = self
             .shown
             .iter()
             .flat_map(|shown| shown.problems.iter())
+            .chain(entries)
             .chain(left_out)
             .filter(|_| shows_setting);
-        let settings = rows
-            .iter()
-            .filter_map(|row| self.status_of(&row.key))
-            .flat_map(|status| status.problems.iter());
+        let settings = rows.iter().flat_map(|row| self.problems_of(&row.key));
         let mut problems: Vec<String> = Vec::new();
         for problem in file.chain(settings) {
             if !problems.contains(problem) {
@@ -1007,6 +1092,7 @@ impl SettingsModel {
         Page {
             title,
             intro,
+            note,
             problems,
             notice: (!notices.is_empty()).then(|| notices.join("\n")),
             providers: None,
@@ -1016,8 +1102,18 @@ impl SettingsModel {
     }
 
     /// The row at `key`, a client preference or a setting the schema
-    /// defines; `None` for any other key.
+    /// defines, in the scope shown; `None` for any other key.
     fn row(
+        &self,
+        key: &str,
+        section: Option<&'static str>,
+        current: &ClientPreferences,
+    ) -> Option<Row> {
+        let row = self.row_at(key, section, current)?;
+        Some(self.in_scope(row))
+    }
+
+    fn row_at(
         &self,
         key: &str,
         section: Option<&'static str>,
@@ -1032,7 +1128,7 @@ impl SettingsModel {
         let def = self.definition(key).cloned()?;
         // One that means nothing now is not there.
         if let Some(under) = &def.under {
-            let other = value_in(&self.last, &under.setting)?.as_str()?;
+            let other = self.last_value_of(&under.setting)?.as_str()?;
             if !under.values.iter().any(|value| value == other) {
                 return None;
             }
@@ -1040,22 +1136,20 @@ impl SettingsModel {
         let value = self.value_of(key).and_then(|value| value.as_str());
         let mut note = None;
         let control = match def.control {
-            SettingControl::Program => RowControl::Path(match (&self.shown, value) {
+            SettingControl::Program => RowControl::Path(match (self.values(), value) {
                 (None, _) => PathValue::Unknown,
                 (Some(_), None) => PathValue::Unset,
                 (Some(_), Some(path)) => PathValue::Set(path.to_owned()),
             }),
             SettingControl::Model => self.model_control(key, value),
-            SettingControl::Command => RowControl::Command(match (&self.shown, value) {
+            SettingControl::Command => RowControl::Command(match (self.values(), value) {
                 (None, _) => PathValue::Unknown,
                 (Some(_), None) => PathValue::Unset,
                 (Some(_), Some(line)) => PathValue::Set(line.to_owned()),
             }),
-            SettingControl::Switch => RowControl::Switch(
-                self.value_of(key)
-                    .and_then(serde_json::Value::as_bool)
-                    .filter(|_| self.shown.is_some()),
-            ),
+            SettingControl::Switch => {
+                RowControl::Switch(self.value_of(key).and_then(serde_json::Value::as_bool))
+            }
             SettingControl::Number { max, unit } => RowControl::Number(NumberField {
                 value: self.value_of(key).and_then(serde_json::Value::as_u64),
                 min: 0,
@@ -1110,6 +1204,7 @@ impl SettingsModel {
                 .map(overridden),
             control,
             note,
+            reach: None,
             enabled: self.can_change(),
         })
     }
@@ -1118,7 +1213,7 @@ impl SettingsModel {
     /// the provider's program offers, as the daemon last sent them, the
     /// one set (or, unset, the program's own default) selected.
     fn model_control(&self, key: &str, value: Option<&str>) -> RowControl {
-        if self.shown.is_none() {
+        if self.values().is_none() {
             return RowControl::Note("Unknown".to_owned());
         }
         let status = self.provider_of(key);
@@ -1178,6 +1273,9 @@ impl SettingsModel {
         value: &str,
         current: ClientPreferences,
     ) -> Option<SettingsChange> {
+        if self.is_for_every_project(key) {
+            return None;
+        }
         if let Some(preference) = ClientPreference::at(key) {
             return preference.with(value.into(), &current);
         }
@@ -1193,7 +1291,7 @@ impl SettingsModel {
                     .any(|model| model.default && model.value == value)
             });
         if own_pick {
-            return self.reset(key, current);
+            return self.unset(key);
         }
         if self.can_change() && self.value_of(key).and_then(|v| v.as_str()) == Some(value) {
             return None;
@@ -1202,12 +1300,12 @@ impl SettingsModel {
     }
 
     /// The change for the text typed into the field at `key`, trimmed;
-    /// blank resets the setting. `None` if it already holds that, or
+    /// blank unsets the setting. `None` if it already holds that, or
     /// nothing can be sent now.
     pub fn set_text(&mut self, key: &str, text: &str) -> Option<SettingsChange> {
         let text = text.trim();
         if text.is_empty() {
-            return self.reset(key, ClientPreferences::default());
+            return self.unset(key);
         }
         if self.can_change() && self.value_of(key).and_then(|v| v.as_str()) == Some(text) {
             return None;
@@ -1223,6 +1321,9 @@ impl SettingsModel {
         on: bool,
         current: &ClientPreferences,
     ) -> Option<SettingsChange> {
+        if self.is_for_every_project(key) {
+            return None;
+        }
         if let Some(preference) = ClientPreference::at(key) {
             return preference.with(on.into(), current);
         }
@@ -1242,6 +1343,9 @@ impl SettingsModel {
         typed: &str,
         current: &ClientPreferences,
     ) -> Option<SettingsChange> {
+        if self.is_for_every_project(key) {
+            return None;
+        }
         let row = self.row(key, None, current)?;
         let value: serde_json::Value = match row.control {
             RowControl::Number(field) => field.read(typed)?.into(),
@@ -1259,15 +1363,20 @@ impl SettingsModel {
         self.write(key, Some(value))
     }
 
-    /// The names and values the setting at `key` holds, sorted by name.
-    fn variables(&self, key: &str) -> Option<Vec<(String, String)>> {
-        let variables = self.value_of(key)?.as_object()?;
-        let mut variables: Vec<(String, String)> = variables
+    /// The names and values the setting at `key` holds.
+    fn variables(&self, key: &str) -> Option<Variables> {
+        let mut variables: Vec<(String, String)> = self
+            .value_of(key)?
+            .as_object()?
             .iter()
             .map(|(name, value)| (name.clone(), value.as_str().unwrap_or_default().to_owned()))
             .collect();
         variables.sort();
-        Some(variables)
+        let project = self.chosen_project();
+        let (own, inherited) = variables
+            .into_iter()
+            .partition(|(name, _)| project.is_none_or(|project| project.owns(name)));
+        Some(Variables { own, inherited })
     }
 
     /// The change that gives the variable `name` of the setting at `key`
@@ -1283,7 +1392,9 @@ impl SettingsModel {
         if name.is_empty() || name.contains(['=', '\0']) {
             return None;
         }
-        let before = self.value_of(key)?.as_object()?.clone();
+        let own = self.variables(key)?.own.into_iter();
+        let before: serde_json::Map<String, serde_json::Value> =
+            own.map(|(name, value)| (name, value.into())).collect();
         let mut after = before.clone();
         match value {
             Some(value) => after.insert(name.to_owned(), value.into()),
@@ -1295,11 +1406,29 @@ impl SettingsModel {
         self.write(key, Some(serde_json::Value::Object(after)))
     }
 
+    /// The change that leaves the setting at `key` without a value. With a
+    /// project chosen the file must say so where the user has one:
+    /// resetting it would bring that back.
+    fn unset(&mut self, key: &str) -> Option<SettingsChange> {
+        let shown = self.shown.as_ref();
+        let users = shown.and_then(|shown| value_in(&shown.values, key));
+        if self.scope.project().is_none() || users.is_none_or(serde_json::Value::is_null) {
+            return self.reset(key, ClientPreferences::default());
+        }
+        if self.can_change() && self.value_of(key).is_some_and(serde_json::Value::is_null) {
+            return None;
+        }
+        self.write(key, Some(serde_json::Value::Null))
+    }
+
     /// The change that puts the row at `key` back to its default, with
-    /// `current` client preferences in effect; `None` if it is at its
-    /// default (for a setting: the file does not set it), or nothing can be
-    /// sent now.
+    /// `current` client preferences in effect, or, with a project chosen,
+    /// to the user's setting; `None` if it is so already (for a setting:
+    /// the file does not set it), or nothing can be sent now.
     pub fn reset(&mut self, key: &str, current: ClientPreferences) -> Option<SettingsChange> {
+        if self.is_for_every_project(key) {
+            return None;
+        }
         if let Some(preference) = ClientPreference::at(key) {
             return preference.reset(&current);
         }
@@ -1322,6 +1451,7 @@ impl SettingsModel {
         let write = SettingWrite {
             key: key.to_owned(),
             value,
+            project: self.scope.project(),
             expected_version: shown.version.clone(),
         };
         self.notice = None;
@@ -1397,6 +1527,71 @@ impl SettingsModel {
             })
             .into();
         model.show(settings, "v1".into(), status, Vec::new());
+        model
+    }
+
+    /// [`Self::fixture`] on the machine "STUDIO", with two projects. The
+    /// user has a setup script, no guard on the default branch and a
+    /// variable; "acme-web" overrides the script and the model and adds a
+    /// variable, "billing-api" the model alone; for the gallery and tests.
+    pub fn fixture_with_projects() -> Self {
+        let mut users = Settings::default();
+        users.git.setup_script = Some("npm ci".to_owned());
+        users.git.confirm_default_branch_commit = false;
+        let editor = ("EDITOR".to_owned(), "zed --wait".to_owned());
+        users.terminal.env.extend([editor]);
+        let mut web = users.clone();
+        web.git.setup_script = Some("pnpm install".to_owned());
+        web.providers.claude.model = Some("opus".to_owned());
+        let node = ("NODE_ENV".to_owned(), "development".to_owned());
+        web.terminal.env.extend([node]);
+        let mut api = users.clone();
+        api.providers.claude.model = Some("sonnet".to_owned());
+        let status = |set: &[&str]| -> Vec<SettingStatus> {
+            let all = definitions().into_iter();
+            all.map(|def| SettingStatus {
+                set_in_file: set.contains(&def.key.as_str()),
+                key: def.key,
+                problems: Vec::new(),
+                overridden_by: None,
+            })
+            .collect()
+        };
+        let project = |id, settings, set: &[&str], own: &[&str]| ProjectSettings {
+            project_id: ProjectId::new(id),
+            settings,
+            status: status(set),
+            own_variables: own.iter().map(|name| (*name).to_owned()).collect(),
+            problems: Vec::new(),
+        };
+        let projects = vec![
+            project(
+                1,
+                web,
+                &["git.setupScript", "providers.claude.model", "terminal.env"],
+                &["NODE_ENV"],
+            ),
+            project(2, api, &["providers.claude.model"], &[]),
+        ];
+        let users_status = status(&[
+            "git.setupScript",
+            "git.confirmDefaultBranchCommit",
+            "terminal.env",
+        ]);
+        let mut model = Self::default();
+        model.set_status(ConnectionStatus::Connected);
+        model.set_machine("STUDIO".to_owned());
+        model.set_projects(
+            &[(1, "acme-web"), (2, "billing-api")].map(|(id, name)| ProjectRow {
+                id: ProjectId::new(id),
+                name: name.to_owned(),
+                root: format!("C:\\code\\{name}"),
+                archived: false,
+                new_threads_in_worktree: false,
+            }),
+        );
+        model.show(users, "v1".into(), users_status, Vec::new());
+        model.show_projects(projects);
         model
     }
 
@@ -1705,6 +1900,7 @@ mod tests {
             SettingWrite {
                 key: "git.setupScript".into(),
                 value: Some(serde_json::Value::String("pnpm i".into())),
+                project: None,
                 expected_version: "v1".into(),
             }
         );
@@ -1770,6 +1966,7 @@ mod tests {
             SettingWrite {
                 key: "log.level".into(),
                 value: Some("trace".into()),
+                project: None,
                 expected_version: "v1".into(),
             }
         );

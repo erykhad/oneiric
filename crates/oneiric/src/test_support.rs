@@ -17,8 +17,8 @@ use std::time::{Duration, Instant};
 
 use gpui::{AppContext as _, Entity, TestAppContext, VisualTestContext, px, size};
 use gpui_component::Root;
-use oneiric_client::{Client, Incoming, Resume};
-use oneiric_protocol::{ServerMessage, WireThread};
+use oneiric_client::{Client, Incoming, Reply, Resume};
+use oneiric_protocol::{ServerMessage, WireCommand, WireThread};
 use oneiric_server::test_support::{FakeClaude, FakeUsage, TestDaemon};
 use oneiric_ui::view_model::ConnectionStatus;
 use oneiric_ui::views::WorkspaceView;
@@ -71,6 +71,22 @@ impl Daemon {
     /// The daemon's `settings.json`, which it follows as `oneiricd` does.
     pub fn settings_file(&self) -> std::path::PathBuf {
         self.daemon.settings_file()
+    }
+
+    /// Have a separate client send `command`; panics unless it is accepted.
+    pub fn send(&self, command: WireCommand) {
+        self.runtime.block_on(async {
+            let (mut client, _) = Client::<()>::connect(&self.url(), "other", Resume::LiveOnly)
+                .await
+                .unwrap();
+            client.send_command(command, ()).await.unwrap();
+            loop {
+                if let Incoming::Reply((), reply) = client.next_message().await.unwrap() {
+                    assert_eq!(reply, Reply::Accepted);
+                    return;
+                }
+            }
+        });
     }
 
     /// The daemon's threads, read by a separate client.
