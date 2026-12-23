@@ -3,7 +3,7 @@
 //! once, and the card goes when the daemon's row no longer lists it.
 //!
 //! The test subscribes to the view's events and only records them; the
-//! daemon's side is covered by `crates/oneiric-server/tests/turns.rs`.
+//! daemon's side is covered by `crates/oneiric-server/tests/it/turns.rs`.
 
 // Test helpers may panic on setup failure; clippy only exempts #[test] fns.
 #![allow(clippy::unwrap_used, clippy::expect_used)]

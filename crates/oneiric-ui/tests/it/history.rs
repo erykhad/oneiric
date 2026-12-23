@@ -3,7 +3,7 @@
 //! the daemon for them.
 //!
 //! What the daemon reads for a commit is covered by
-//! `crates/oneiric-server/tests/change_sources.rs`; the rows themselves by
+//! `crates/oneiric-server/tests/it/change_sources.rs`; the rows themselves by
 //! `oneiric_ui::view_model::commits`' unit tests.
 
 // Test helpers may panic on setup failure; clippy only exempts #[test] fns.

@@ -4,7 +4,7 @@
 //! and a comment being written stays with its pull request.
 //!
 //! What the daemon reads and does is covered by
-//! `crates/oneiric-server/tests/pull_requests.rs`; what each row says by
+//! `crates/oneiric-server/tests/it/pull_requests.rs`; what each row says by
 //! `oneiric_ui::view_model::pull_request_panel`'s unit tests.
 
 // Test helpers may panic on setup failure; clippy only exempts #[test] fns.

@@ -1007,7 +1007,7 @@ and the connection thread retries as usual. Such a command is not retried;
 the daemon's log is the source of truth: if it committed the command, its
 row arrives when the connection resumes.
 
-`crates/oneiric/tests/click_through.rs` drives exactly this path: a GPUI
+`crates/oneiric/tests/it/click_through.rs` drives exactly this path: a GPUI
 test window with the real root view and connection thread against an
 in-process daemon, clicking elements found by their debug selectors.
 

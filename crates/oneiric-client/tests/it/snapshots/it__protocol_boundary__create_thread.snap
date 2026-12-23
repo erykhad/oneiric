@@ -1,5 +1,5 @@
 ---
-source: crates/oneiric-client/tests/protocol_boundary.rs
+source: crates/oneiric-client/tests/it/protocol_boundary.rs
 expression: event.unwrap()
 ---
 {

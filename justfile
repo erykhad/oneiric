@@ -25,6 +25,11 @@ fix:
     cargo clippy --fix --allow-dirty --allow-staged --workspace --all-targets
     cargo fmt --all
 
+# Cargo never removes old copies of what it built: run this when target/ grows.
+# Delete our own crates' build output; keep the compiled dependencies.
+clean-own:
+    cargo clean --workspace
+
 # List pending insta snapshots (needs cargo-insta); review each before accepting.
 snapshots:
     cargo insta pending-snapshots

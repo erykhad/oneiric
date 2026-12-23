@@ -6,21 +6,27 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+# No tests in these binaries (they go in the library or tests/it), so no second,
+# empty test program to link on every build. Remove `test` to add some.
 [[bin]]
 name = "oneiric-dev"
 path = "src/bin/oneiric-dev.rs"
+test = false
 
 [[bin]]
 name = "gallery"
 path = "src/bin/gallery.rs"
+test = false
 
 [[bin]]
 name = "brand-icon"
 path = "src/bin/brand-icon.rs"
+test = false
 
 [[bin]]
 name = "record-claude"
 path = "src/bin/record-claude.rs"
+test = false
 
 [dependencies]
 anyhow.workspace = true

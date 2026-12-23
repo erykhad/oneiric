@@ -3,11 +3,9 @@
 // Test helpers outside #[test] fns may panic on setup failure.
 #![allow(clippy::unwrap_used)]
 
-mod common;
-
 use std::time::{Duration, SystemTime};
 
-use common::{TestServer, release_zip, sign, test_key};
+use crate::common::{TestServer, release_zip, sign, test_key};
 use oneiric_update::fetch::{FetchError, Fetcher};
 use oneiric_update::layout::{APP, InstallRoot};
 use oneiric_update::release::{ReleaseFile, ReleaseInfo, build_manifest};

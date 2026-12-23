@@ -102,7 +102,10 @@ fn ignores_what_only_looks_like_a_colour() {
 fn no_colour_literal_outside_the_theme() {
     let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let theme_dir = crate_dir.join("src").join("theme");
-    let this_file = crate_dir.join("tests").join("no_colour_literals.rs");
+    let this_file = crate_dir
+        .join("tests")
+        .join("it")
+        .join("no_colour_literals.rs");
     let mut offences = Vec::new();
     for dir in ["src", "tests"] {
         let dir = crate_dir.join(dir);
