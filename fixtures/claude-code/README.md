@@ -152,7 +152,7 @@ checks each file) on each line and each streamed block's joined text: no
 literal it hid may be left, and none of the generic leaks below. If one is,
 the file is not written and the error names the line and the placeholder.
 
-`crates/oneiric-automation/tests/claude_fixtures.rs` checks every committed
+`crates/oneiric-automation/tests/it/claude_fixtures.rs` checks every committed
 file again, on each line and on each streamed block's joined text, with
 generic rules that do not depend on who recorded it: no email address but a
 public one, UUID, id, workflow run id, hex token, named user folder, `DESKTOP-`/`LAPTOP-`

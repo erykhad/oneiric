@@ -3,7 +3,7 @@
 //! typing goes through key dispatch and the focused input handler.
 //!
 //! The test subscribes to the view's events and only records them; the same view against a real
-//! daemon is covered by `crates/oneiric/tests/click_through.rs`.
+//! daemon is covered by `crates/oneiric/tests/it/click_through.rs`.
 
 // Test helpers may panic on setup failure; clippy only exempts #[test] fns.
 #![allow(clippy::unwrap_used, clippy::expect_used)]

@@ -6,7 +6,7 @@
 //! stops it alone, by pointer and keyboard.
 //!
 //! What the daemon sends is covered by
-//! `crates/oneiric-server/tests/transcripts.rs`; the rows themselves by
+//! `crates/oneiric-server/tests/it/transcripts.rs`; the rows themselves by
 //! `oneiric_ui::view_model::subagents`' unit tests.
 
 // Test helpers may panic on setup failure; clippy only exempts #[test] fns.

@@ -15,8 +15,8 @@ test-group = "process-heavy"
 [[profile.default.overrides]]
 filter = """
 (package(oneiric-pty) & binary(shells))
-| (package(oneiric-server) & binary(terminals))
-| (package(oneiric) & binary(terminal))
+| (package(oneiric-server) & binary(it) & test(/^terminals::/))
+| (package(oneiric) & binary(it) & test(/^terminal::/))
 """
 test-group = "process-heavy"
 

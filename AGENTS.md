@@ -7,8 +7,8 @@ a later iOS app are thin clients of its WebSocket protocol.
 ## Commands
 
 - `just check -p <crate>`: fmt check, clippy (warnings are errors) and tests for
-  one crate. Run it before saying you are done, and show the summary lines.
-- `just check`: the same for the whole workspace. Run once at the end.
+  one crate. Before saying you are done, run it for each crate you changed, and
+  for the crates that use it if you changed a shared one. Show the summary lines.
 - `just test -p <crate> <filter>`: run specific tests. Never run bare `cargo test`.
 - `just gallery <component>`: render a UI component to `.dev/shots/<component>.png`.
   Read the image before claiming a UI change works.
@@ -49,9 +49,11 @@ a later iOS app are thin clients of its WebSocket protocol.
   test window, child processes it starts). A crate as others see it (public
   API only), a real daemon (`TestDaemon`, a clippy error outside `tests/`) or
   a built binary (`CARGO_BIN_EXE_*`, which Cargo sets only there) goes in the
-  crate's `tests/`. A binary's tests live in the package that owns it; if
-  they assert another crate's behaviour, the file header says so. Never add
-  `#[doc(hidden)] pub` items just so `tests/` can reach internals.
+  crate's `tests/it/`, as a module of its `main.rs`: a file directly in
+  `tests/` is one more program to link on every build. A binary's tests live
+  in the package that owns it; if they assert another crate's behaviour, the
+  file header says so. Never add `#[doc(hidden)] pub` items just so `tests/`
+  can reach internals.
 - UI logic lives in `oneiric_ui::view_model` with plain unit tests. Views stay
   thin. Long lists are always virtualized (`uniform_list` or gpui-component lists).
 - Provider adapters declare only capabilities the provider really has and never

@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex};
 use oneiric_update::trust::TrustedKey;
 
 /// The committed test-only keypair (see `test-fixtures/README.md`).
-const TEST_PUBLIC: &str = include_str!("../../test-fixtures/test-update-key.pub");
-const TEST_SECRET: &str = include_str!("../../test-fixtures/test-update-key.key");
+const TEST_PUBLIC: &str = include_str!("../../../test-fixtures/test-update-key.pub");
+const TEST_SECRET: &str = include_str!("../../../test-fixtures/test-update-key.key");
 
 pub fn test_key() -> TrustedKey {
     TrustedKey::from_base64(TEST_PUBLIC.lines().nth(1).unwrap()).unwrap()

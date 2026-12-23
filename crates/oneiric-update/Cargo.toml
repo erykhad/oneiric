@@ -10,9 +10,12 @@ publish.workspace = true
 name = "oneiric-updater"
 path = "src/bin/oneiric-updater.rs"
 
+# No tests in the binary (they go in the library or tests/it), so no second,
+# empty test program to link on every build. Remove `test` to add some.
 [[bin]]
 name = "oneiric-launcher"
 path = "src/bin/oneiric-launcher.rs"
+test = false
 
 [dependencies]
 anyhow.workspace = true
