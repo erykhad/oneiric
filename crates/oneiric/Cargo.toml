@@ -1,0 +1,23 @@
+[package]
+name = "oneiric"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "oneiric"
+path = "src/main.rs"
+test = false
+
+[features]
+# Lets `cargo xtask drive` control the app. Never on in a release.
+driver = ["oneiric-ui/driver"]
+
+[dependencies]
+env_logger.workspace = true
+gpui-kit.workspace = true
+log.workspace = true
+oneiric-ui.workspace = true
+
+[lints]
+workspace = true

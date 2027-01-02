@@ -1,0 +1,44 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace.dependencies]
+oneiric-core = { path = "crates/oneiric-core" }
+oneiric-ui = { path = "crates/oneiric-ui" }
+
+anyhow = "1"
+env_logger = { version = "0.11", default-features = false }
+# GPUI and its components. Exact, because gpui-kit pins the matching gpui itself.
+gpui-kit = { version = "=1.2.0", default-features = false, features = ["gpui-pre", "component", "assets"] }
+log = "0.4"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+allow_attributes_without_reason = "warn"
+dbg_macro = "warn"
+disallowed_methods = "warn"
+expect_used = "warn"
+todo = "warn"
+unwrap_used = "warn"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+# Windows scans each new program before its first start, and a smaller one is
+# sooner done: 2 s less for every edit, one minute more for a first build.
+[profile.dev.package]
+gpui = { debug = false, opt-level = "s" }
+gpui-base = { debug = false, opt-level = "s" }
+gpui-component = { debug = false, opt-level = "s" }
+gpui-kit = { debug = false, opt-level = "s" }

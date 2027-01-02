@@ -1,0 +1,24 @@
+[package]
+name = "oneiric-ui"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[features]
+driver = ["gpui-kit/driver"]
+
+[lib]
+doctest = false
+# Its tests are all in tests/it, so that only one program is linked for them.
+test = false
+
+[dependencies]
+anyhow.workspace = true
+gpui-kit.workspace = true
+oneiric-core.workspace = true
+
+[dev-dependencies]
+gpui-kit = { workspace = true, features = ["test-support"] }
+
+[lints]
+workspace = true

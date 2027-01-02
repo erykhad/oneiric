@@ -1,0 +1,9 @@
+[alias]
+xtask = "run --quiet --package xtask --"
+
+# link.exe took 13 s for each edit of the UI, rust-lld 5.5 s.
+[target.x86_64-pc-windows-msvc]
+linker = "rust-lld.exe"
+
+[env]
+MACOSX_DEPLOYMENT_TARGET = "12.0"

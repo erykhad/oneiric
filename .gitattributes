@@ -1,0 +1,8 @@
+* text=auto eol=lf
+*.png binary
+Cargo.lock linguist-generated
+
+# Lists of modules. Where two branches each add one, a local merge keeps both.
+# GitHub does not do so by itself.
+crates/*/src/lib.rs merge=union
+crates/*/tests/it/main.rs merge=union
