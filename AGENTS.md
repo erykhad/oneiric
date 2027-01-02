@@ -5,7 +5,7 @@ A desktop app in Rust and GPUI, for Windows first and macOS too.
 ## Commands
 
 - `cargo xtask setup`: once in every new clone or worktree, before the first build. It copies built dependencies from another checkout, which saves minutes, and makes Git check what you push.
-- `cargo xtask check`: formats, lints and tests everything. About 6 s after an edit, 15 s the first time in a worktree. Run it before you commit and before you say that you are done. CI runs the same, `cargo xtask drive` and `cargo xtask check-release`. The last one you need only if you used something that exists for tests.
+- `cargo xtask check`: formats, lints and tests everything. About 6 s after an edit, 15 s the first time in a worktree. Run it before you commit and before you say that you are done. CI runs the same, `cargo xtask drive` and `cargo xtask check-release`, on macOS only after a merge to `main`. The last one you need only if you used something that exists for tests.
 - `cargo xtask test <filter>`: only the tests whose names contain the filter.
 - `cargo xtask drive [<script>]`: builds the real app, uses it as the script says and takes screenshots, in about 5 s. After a change that a user can see, extend or add a script in `crates/oneiric/drive/`, run it, and look at the images in `target/xtask/`. [drive.rs](crates/xtask/src/drive.rs) lists what a script can say.
 - `cargo xtask source <crate>..`: prints where the source of dependencies is.
