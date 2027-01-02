@@ -1,0 +1,10 @@
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+avoid-breaking-exported-api = false
+
+disallowed-methods = [
+    { path = "std::thread::sleep", reason = "blocks the thread and makes tests slow or flaky; await cx.background_executor().timer(duration)" },
+    { path = "std::thread::spawn", reason = "GPUI's test scheduler cannot see it; use cx.background_spawn(future)" },
+    { path = "std::process::Command::output", reason = "blocks the calling thread, which may be the UI thread; run it inside cx.background_spawn" },
+    { path = "std::process::Command::status", reason = "blocks the calling thread, which may be the UI thread; run it inside cx.background_spawn" },
+]

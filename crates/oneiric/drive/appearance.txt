@@ -1,0 +1,8 @@
+# The button in the main window cycles through the appearances.
+expect role:button label:"Appearance: System"
+click id:appearance
+expect label:"Appearance: Light"
+screenshot light
+click id:appearance
+expect label:"Appearance: Dark"
+screenshot dark
